@@ -28,9 +28,6 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     timeout-minutes: 8
-    defaults:
-      run:
-        working-directory: ipo-data-sync
 
     steps:
       - name: Checkout repository

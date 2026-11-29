@@ -2,16 +2,23 @@ import { FirebaseAdminStore, FIRESTORE_DATABASE_ID } from "./firestore.js";
 import { GeminiFallbackExtractor } from "./geminiFallback.js";
 import { PoliteHttpClient } from "./http.js";
 import { fetchAllEnabledSources } from "./sources.js";
-import { parseRunMode, runSyncPipeline } from "./syncRunner.js";
+import {
+  isManualWorkflowDispatch,
+  parseRunMode,
+  runSyncPipeline
+} from "./syncRunner.js";
 
 async function main(): Promise<void> {
   const runMode = parseRunMode(process.env.RUN_MODE);
+  const manualDispatch = isManualWorkflowDispatch(process.env.GITHUB_EVENT_NAME);
   const nowMs = Date.now();
 
   console.log(
     JSON.stringify({
       event: "sync_start",
       runMode,
+      githubEvent: process.env.GITHUB_EVENT_NAME ?? "local",
+      isManualDispatch: manualDispatch,
       databaseId: FIRESTORE_DATABASE_ID,
       timestamp: new Date(nowMs).toISOString()
     })
@@ -24,6 +31,7 @@ async function main(): Promise<void> {
   const summary = await runSyncPipeline({
     store,
     runMode,
+    isManualDispatch: manualDispatch,
     nowMs,
     fetchSources: (phases) => fetchAllEnabledSources(httpClient, gemini, phases, nowMs),
     getGeminiCallsUsed: () => gemini.getCallsUsed()

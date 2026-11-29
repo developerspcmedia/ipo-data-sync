@@ -1,7 +1,4 @@
-import {
-  isSubscriptionWindowIst,
-  shouldRunCatalogInAllMode
-} from "./dates.js";
+import { isSubscriptionWindowIst } from "./dates.js";
 import type { SyncStore } from "./firestore.js";
 import {
   computeIposHash,
@@ -13,6 +10,7 @@ import {
 } from "./merge.js";
 import type { SyncPhases } from "./sources.js";
 import type {
+  CatalogTriggerReason,
   IpoLiveBundleDoc,
   RawIpoRecord,
   RawSubscriptionRecord,
@@ -24,11 +22,23 @@ import type {
 /** Refresh unchanged bundle on catalog runs at least every 12h so lastSeenAtMs stays inside the 24h merge window. */
 const LAST_SEEN_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
+/** Re-run catalog in "all" mode if lastCatalogRunAt is older than 60 minutes. */
+export const CATALOG_STALE_WINDOW_MS = 60 * 60 * 1000;
+
+/** Force catalog phase in "all" mode if the stored bundle has fewer than 8 IPOs. */
+export const MIN_STORED_IPOS_FOR_CATALOG = 8;
+
+export interface ResolvedSyncPhases extends SyncPhases {
+  catalogReason: CatalogTriggerReason;
+}
+
 export interface SyncRunSummary {
   runMode: RunMode;
   phases: SyncPhases;
+  catalogReason: CatalogTriggerReason;
   sourcesOk: string[];
   sourcesFailed: string[];
+  sourceErrors: Record<string, string>;
   wroteBundle: boolean;
   skippedUnchanged: boolean;
   abortedByDataLossGuard: boolean;
@@ -52,26 +62,178 @@ export function parseRunMode(raw: string | undefined): RunMode {
   return "all";
 }
 
-export function resolvePhasesForRun(
-  runMode: RunMode,
-  lastCatalogSyncAtMs: number | undefined,
-  nowMs: number
-): SyncPhases {
-  if (runMode === "catalog") {
-    return { runCatalog: true, runGmp: false, runSubscription: false };
+export function isManualWorkflowDispatch(
+  eventName: string | undefined = process.env.GITHUB_EVENT_NAME
+): boolean {
+  return (eventName ?? "").trim().toLowerCase() === "workflow_dispatch";
+}
+
+/**
+ * Parses a timestamp stored in Firestore meta (`lastCatalogRunAt` or `lastCatalogSyncAtMs`),
+ * supporting Firestore Timestamp (`toMillis()`), `{ seconds: number }`, `Date`, epoch ms, or ISO string.
+ */
+export function parseTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? raw : undefined;
   }
-  if (runMode === "gmp") {
-    return { runCatalog: false, runGmp: true, runSubscription: false };
+  if (raw instanceof Date) {
+    const ms = raw.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined;
   }
-  if (runMode === "subscription") {
-    return { runCatalog: false, runGmp: false, runSubscription: true };
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+  }
+  if (raw && typeof raw === "object") {
+    const candidate = raw as {
+      toMillis?: () => unknown;
+      seconds?: unknown;
+      _seconds?: unknown;
+    };
+    if (typeof candidate.toMillis === "function") {
+      const ms = candidate.toMillis();
+      if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
+        return ms;
+      }
+    }
+    const sec =
+      typeof candidate.seconds === "number"
+        ? candidate.seconds
+        : typeof candidate._seconds === "number"
+          ? candidate._seconds
+          : undefined;
+    if (sec !== undefined && Number.isFinite(sec) && sec > 0) {
+      return sec * 1000;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Formats a concise, sanitized per-source diagnostic string for `ipo_live_meta/sync.sourceErrors`.
+ * Never includes secrets, URLs, or HTML payloads.
+ */
+export function formatSourceDiagnostic(result: SourceFetchResult): string {
+  if (result.ok) {
+    const rows = result.ipoRecords.length + result.subscriptionRecords.length;
+    return `ok (${rows} rows)`;
   }
 
-  // "all" mode: decide by IST time
+  const raw = (result.error ?? "").trim();
+
+  // Check for non-2xx HTTP status codes (e.g., HTTP 403, HTTP 429, HTTP 503)
+  const httpMatch = raw.match(/\bHTTP\s*([345]\d{2})\b/i);
+  if (httpMatch) {
+    return `HTTP ${httpMatch[1]}`;
+  }
+
+  // Timeout / abort errors
+  if (/timeout|timed\s*out|aborted|ETIMEDOUT|TimeoutError|AbortError/i.test(raw)) {
+    return "timeout";
+  }
+
+  // HTTP 200 empty response or 0 rows parsed
+  if (
+    /0\s+valid|0\s+rows|empty\s+.*payload|empty\s+response|HTTP\s*200\s*\/\s*empty/i.test(raw)
+  ) {
+    return "0 rows parsed";
+  }
+
+  // Sanitized short fallback (strip HTML, URLs, and key/token/secret patterns)
+  const sanitized = raw
+    .replace(/<[^>]*>/g, " ")
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/(?:bearer|token|api[_-]?key|secret|password|authorization|cookie)\s*[:=]\s*\S+/gi, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 60);
+
+  return sanitized || "fetch error";
+}
+
+export function buildSourceErrorsMap(
+  results: SourceFetchResult[]
+): Record<string, string> {
+  const entries = [...results]
+    .sort((a, b) => a.sourceName.localeCompare(b.sourceName))
+    .map((r) => [r.sourceName, formatSourceDiagnostic(r)] as const);
+  return Object.fromEntries(entries);
+}
+
+export interface ResolvePhasesOptions {
+  isManualDispatch?: boolean;
+  storedIpoCount?: number;
+}
+
+/**
+ * Resolves which phases run and records the exact `catalogReason`:
+ * - RUN_MODE === "catalog" -> runCatalog: true ("run_mode_catalog")
+ * - RUN_MODE === "gmp" | "subscription" -> runCatalog: false ("skipped_non_catalog_mode")
+ * - RUN_MODE === "all" -> runCatalog: true if ANY of:
+ *   1. Manual workflow_dispatch ("manual_workflow_dispatch")
+ *   2. lastCatalogRunAt is missing ("last_catalog_missing")
+ *   3. lastCatalogRunAt is older than 60 minutes ("last_catalog_stale")
+ *   4. Stored bundle has fewer than 8 IPOs ("bundle_below_min_ipos")
+ */
+export function resolvePhasesForRun(
+  runMode: RunMode,
+  lastCatalogRunAtMs: number | undefined,
+  nowMs: number,
+  options: ResolvePhasesOptions = {}
+): ResolvedSyncPhases {
+  if (runMode === "catalog") {
+    return {
+      runCatalog: true,
+      runGmp: false,
+      runSubscription: false,
+      catalogReason: "run_mode_catalog"
+    };
+  }
+  if (runMode === "gmp") {
+    return {
+      runCatalog: false,
+      runGmp: true,
+      runSubscription: false,
+      catalogReason: "skipped_non_catalog_mode"
+    };
+  }
+  if (runMode === "subscription") {
+    return {
+      runCatalog: false,
+      runGmp: false,
+      runSubscription: true,
+      catalogReason: "skipped_non_catalog_mode"
+    };
+  }
+
+  // "all" mode
+  let runCatalog = false;
+  let catalogReason: CatalogTriggerReason = "skipped_recent_catalog";
+
+  if (options.isManualDispatch) {
+    runCatalog = true;
+    catalogReason = "manual_workflow_dispatch";
+  } else if (lastCatalogRunAtMs === undefined || lastCatalogRunAtMs <= 0) {
+    runCatalog = true;
+    catalogReason = "last_catalog_missing";
+  } else if (nowMs - lastCatalogRunAtMs >= CATALOG_STALE_WINDOW_MS) {
+    runCatalog = true;
+    catalogReason = "last_catalog_stale";
+  } else if (
+    options.storedIpoCount !== undefined &&
+    options.storedIpoCount < MIN_STORED_IPOS_FOR_CATALOG
+  ) {
+    runCatalog = true;
+    catalogReason = "bundle_below_min_ipos";
+  }
+
   return {
-    runCatalog: shouldRunCatalogInAllMode(lastCatalogSyncAtMs, nowMs),
+    runCatalog,
     runGmp: true,
-    runSubscription: isSubscriptionWindowIst(nowMs)
+    runSubscription: isSubscriptionWindowIst(nowMs),
+    catalogReason
   };
 }
 
@@ -80,6 +242,7 @@ export interface RunSyncDependencies {
   fetchSources: (phases: SyncPhases) => Promise<SourceFetchResult[]>;
   getGeminiCallsUsed?: () => number;
   runMode?: RunMode;
+  isManualDispatch?: boolean;
   nowMs?: number;
   maxBundleBytes?: number;
   maxIpos?: number;
@@ -89,17 +252,21 @@ export interface RunSyncDependencies {
 /**
  * Orchestrates read-before-write sync:
  * 1. Always loads existing ipo_live_bundle/current ipos array as the base list.
- * 2. When runCatalog is false (GMP-only / subscription-only), patches ONLY matched
+ * 2. Decides whether to run catalog based on RUN_MODE, manual workflow_dispatch,
+ *    lastCatalogRunAt staleness (>60m or missing), and stored bundle size (<8 IPOs).
+ * 3. When runCatalog is false (GMP-only / subscription-only), patches ONLY matched
  *    base items' GMP or subscription fields without re-filtering or shrinking the base list.
- * 3. When runCatalog is true, runs full selection (20-IPO cap and IST windows).
- * 4. Enforces data-loss guard before writing: aborts if new ipos is empty or < 50% of existing count.
- * 5. Emits single-line JSON logs with status, boardType, drop reasons, field coverage, and item source counts.
+ * 4. When runCatalog is true, runs full selection (20-IPO cap and IST windows) and stores
+ *    lastCatalogRunAt in ipo_live_meta/sync whenever the catalog phase completes (even if unchanged).
+ * 5. Enforces data-loss guard before writing: aborts if new ipos is empty or < 50% of existing count.
+ * 6. Writes sanitized per-source diagnostics (sourceErrors) to ipo_live_meta/sync.
  */
 export async function runSyncPipeline(
   deps: RunSyncDependencies
 ): Promise<SyncRunSummary> {
   const nowMs = deps.nowMs ?? Date.now();
-  const runMode = deps.runMode ?? "all";
+  const runMode = deps.runMode ?? parseRunMode(process.env.RUN_MODE);
+  const manualDispatch = deps.isManualDispatch ?? isManualWorkflowDispatch();
   const maxBundleBytes = deps.maxBundleBytes ?? MAX_BUNDLE_BYTES;
   const maxIpos = parseMaxIpos(deps.maxIpos ?? process.env.MAX_IPOS);
   const log = deps.log ?? console.log;
@@ -110,12 +277,20 @@ export async function runSyncPipeline(
     deps.store.readMeta()
   ]);
   const baseList = existingBundle?.ipos ?? [];
+  const lastCatalogRunAtMs =
+    parseTimestampMs(existingMeta?.lastCatalogRunAt) ??
+    parseTimestampMs(existingMeta?.lastCatalogSyncAtMs);
 
-  const phases = resolvePhasesForRun(
-    runMode,
-    existingMeta?.lastCatalogSyncAtMs,
-    nowMs
-  );
+  const resolvedPhases = resolvePhasesForRun(runMode, lastCatalogRunAtMs, nowMs, {
+    isManualDispatch: manualDispatch,
+    storedIpoCount: baseList.length
+  });
+  const phases: SyncPhases = {
+    runCatalog: resolvedPhases.runCatalog,
+    runGmp: resolvedPhases.runGmp,
+    runSubscription: resolvedPhases.runSubscription
+  };
+  const catalogReason = resolvedPhases.catalogReason;
 
   const results = await deps.fetchSources(phases);
   const sourcesOk = results.filter((r) => r.ok).map((r) => r.sourceName).sort();
@@ -123,15 +298,16 @@ export async function runSyncPipeline(
     .filter((r) => !r.ok)
     .map((r) => r.sourceName)
     .sort();
+  const sourceErrors = buildSourceErrorsMap(results);
 
   const geminiCallsUsed = deps.getGeminiCallsUsed?.() ?? 0;
 
   // If every source fails, write NOTHING to ipo_live_bundle/current.
-  // Only update sourcesFailed and lastError in ipo_live_meta/sync.
+  // Only update sourcesFailed, sourceErrors, and lastError in ipo_live_meta/sync.
   if (sourcesOk.length === 0) {
     const errorSummary = results
       .filter((r) => !r.ok)
-      .map((r) => `${r.sourceName}: ${r.error ?? "failed"}`)
+      .map((r) => `${r.sourceName}: ${formatSourceDiagnostic(r)}`)
       .join("; ")
       .slice(0, 1000);
 
@@ -139,8 +315,11 @@ export async function runSyncPipeline(
       lastRunMode: runMode,
       sourcesOk: [],
       sourcesFailed,
+      sourceErrors,
       lastError: errorSummary || "All sources failed",
       lastEvent: "sync_all_sources_failed",
+      lastCatalogReason: catalogReason,
+      lastCatalogRunAt: existingMeta?.lastCatalogRunAt,
       lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
       lastBundleHash: existingMeta?.lastBundleHash,
       geminiCallsUsed
@@ -149,8 +328,10 @@ export async function runSyncPipeline(
     return {
       runMode,
       phases,
+      catalogReason,
       sourcesOk: [],
       sourcesFailed,
+      sourceErrors,
       wroteBundle: false,
       skippedUnchanged: false,
       abortedByDataLossGuard: false,
@@ -179,6 +360,7 @@ export async function runSyncPipeline(
     JSON.stringify({
       event: "ipo_selection",
       runCatalog: phases.runCatalog,
+      catalogReason,
       maxIpos: selectionStats.maxIpos,
       beforeCap: selectionStats.beforeCap,
       afterCap: selectionStats.afterCap,
@@ -213,7 +395,8 @@ export async function runSyncPipeline(
         existingCount,
         newCount,
         runMode,
-        runCatalog: phases.runCatalog
+        runCatalog: phases.runCatalog,
+        catalogReason
       })
     );
 
@@ -221,14 +404,17 @@ export async function runSyncPipeline(
       lastRunMode: runMode,
       sourcesOk,
       sourcesFailed,
+      sourceErrors,
       lastError: `sync_aborted_data_loss_guard: existingCount=${existingCount}, newCount=${newCount}`,
       lastEvent: "sync_aborted_data_loss_guard",
+      lastCatalogReason: catalogReason,
       lastDataLossGuard: {
         event: "sync_aborted_data_loss_guard",
         existingCount,
         newCount,
         atMs: nowMs
       },
+      lastCatalogRunAt: existingMeta?.lastCatalogRunAt,
       lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
       lastBundleHash: existingMeta?.lastBundleHash,
       geminiCallsUsed
@@ -237,8 +423,10 @@ export async function runSyncPipeline(
     return {
       runMode,
       phases,
+      catalogReason,
       sourcesOk,
       sourcesFailed,
+      sourceErrors,
       wroteBundle: false,
       skippedUnchanged: false,
       abortedByDataLossGuard: true,
@@ -253,9 +441,11 @@ export async function runSyncPipeline(
   const prevHash = existingBundle ? computeIposHash(existingBundle.ipos) : "";
   const nextHash = computeIposHash(trimmedDoc.ipos);
 
-  const catalogSucceeded =
-    phases.runCatalog && results.some((r) => r.kind === "catalog" && r.ok);
-  const nextCatalogSyncAtMs = catalogSucceeded
+  // Store lastCatalogRunAt after every catalog phase that completes (even if data is unchanged)
+  const nextCatalogRunAt = phases.runCatalog
+    ? new Date(nowMs)
+    : existingMeta?.lastCatalogRunAt;
+  const nextCatalogSyncAtMs = phases.runCatalog
     ? nowMs
     : existingMeta?.lastCatalogSyncAtMs;
 
@@ -274,8 +464,11 @@ export async function runSyncPipeline(
       lastRunMode: runMode,
       sourcesOk,
       sourcesFailed,
+      sourceErrors,
       lastError: "",
       lastEvent: "sync_skipped_unchanged",
+      lastCatalogReason: catalogReason,
+      lastCatalogRunAt: nextCatalogRunAt,
       lastCatalogSyncAtMs: nextCatalogSyncAtMs,
       lastBundleHash: nextHash,
       geminiCallsUsed
@@ -284,8 +477,10 @@ export async function runSyncPipeline(
     return {
       runMode,
       phases,
+      catalogReason,
       sourcesOk,
       sourcesFailed,
+      sourceErrors,
       wroteBundle: false,
       skippedUnchanged: true,
       abortedByDataLossGuard: false,
@@ -303,8 +498,11 @@ export async function runSyncPipeline(
     lastRunMode: runMode,
     sourcesOk,
     sourcesFailed,
+    sourceErrors,
     lastError: "",
     lastEvent: "sync_complete",
+    lastCatalogReason: catalogReason,
+    lastCatalogRunAt: nextCatalogRunAt,
     lastCatalogSyncAtMs: nextCatalogSyncAtMs,
     lastBundleHash: nextHash,
     geminiCallsUsed
@@ -313,8 +511,10 @@ export async function runSyncPipeline(
   return {
     runMode,
     phases,
+    catalogReason,
     sourcesOk,
     sourcesFailed,
+    sourceErrors,
     wroteBundle: true,
     skippedUnchanged: false,
     abortedByDataLossGuard: false,
@@ -325,3 +525,4 @@ export async function runSyncPipeline(
     selectionStats
   };
 }
+

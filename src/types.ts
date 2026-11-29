@@ -89,14 +89,26 @@ export interface DataLossGuardRecord {
   atMs: number;
 }
 
+export type CatalogTriggerReason =
+  | "run_mode_catalog"
+  | "manual_workflow_dispatch"
+  | "last_catalog_missing"
+  | "last_catalog_stale"
+  | "bundle_below_min_ipos"
+  | "skipped_non_catalog_mode"
+  | "skipped_recent_catalog";
+
 export interface IpoLiveMetaDoc {
   updatedAt: unknown;
   lastRunMode: RunMode;
   sourcesOk: string[];
   sourcesFailed: string[];
+  sourceErrors?: Record<string, string>;
   lastError?: string;
   lastEvent?: string;
   lastDataLossGuard?: DataLossGuardRecord;
+  lastCatalogRunAt?: unknown;
+  lastCatalogReason?: CatalogTriggerReason;
   lastCatalogSyncAtMs?: number;
   lastBundleHash?: string;
   geminiCallsUsed?: number;

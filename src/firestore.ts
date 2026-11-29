@@ -94,12 +94,18 @@ export class FirebaseAdminStore implements SyncStore {
   }
 
   async writeMeta(doc: Omit<IpoLiveMetaDoc, "updatedAt">): Promise<void> {
+    const cleanDoc: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(doc)) {
+      if (value !== undefined) {
+        cleanDoc[key] = value;
+      }
+    }
     await this.db
       .collection(META_COLLECTION)
       .doc(META_DOC_ID)
       .set(
         {
-          ...doc,
+          ...cleanDoc,
           updatedAt: FieldValue.serverTimestamp()
         },
         { merge: true }

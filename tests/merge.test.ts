@@ -21,7 +21,15 @@ import {
   trimBundleToByteLimit
 } from "../src/merge.js";
 import { areSameCompany, tokenizeCompanyName } from "../src/normalize.js";
-import { runSyncPipeline } from "../src/syncRunner.js";
+import {
+  CATALOG_STALE_WINDOW_MS,
+  formatSourceDiagnostic,
+  MIN_STORED_IPOS_FOR_CATALOG,
+  parseRunMode,
+  parseTimestampMs,
+  resolvePhasesForRun,
+  runSyncPipeline
+} from "../src/syncRunner.js";
 import type {
   IpoBundleItem,
   IpoLiveBundleDoc,
@@ -96,11 +104,24 @@ class InMemorySyncStore implements SyncStore {
 }
 
 const originalMaxIposEnv = process.env.MAX_IPOS;
+const originalRunModeEnv = process.env.RUN_MODE;
+const originalGithubEventEnv = process.env.GITHUB_EVENT_NAME;
+
 afterEach(() => {
   if (originalMaxIposEnv === undefined) {
     delete process.env.MAX_IPOS;
   } else {
     process.env.MAX_IPOS = originalMaxIposEnv;
+  }
+  if (originalRunModeEnv === undefined) {
+    delete process.env.RUN_MODE;
+  } else {
+    process.env.RUN_MODE = originalRunModeEnv;
+  }
+  if (originalGithubEventEnv === undefined) {
+    delete process.env.GITHUB_EVENT_NAME;
+  } else {
+    process.env.GITHUB_EVENT_NAME = originalGithubEventEnv;
   }
 });
 
@@ -326,7 +347,7 @@ describe("GMP & field agreement merge rules", () => {
 });
 
 describe("IST Selection Windows & Eligibility", () => {
-  it("keeps LIVE, upcoming <=21d, max 3 undated with price band, awaiting listing <=10d, and recently listed <=7d while dropping everything else", () => {
+  it("keeps LIVE, upcoming <=30d, max 3 undated with price band, awaiting listing <=14d, and recently listed <=14d while dropping everything else", () => {
     const candidates: IpoBundleItem[] = [
       // 1. LIVE today
       makeExistingItem({
@@ -337,23 +358,23 @@ describe("IST Selection Windows & Eligibility", () => {
         closeDate: istDateOffset(1),
         listingDate: istDateOffset(5)
       }),
-      // 2. Upcoming exactly 21 days away -> KEEP
+      // 2. Upcoming exactly 30 days away -> KEEP
       makeExistingItem({
-        id: "upcoming-21d-mainboard",
-        companyName: "Upcoming 21D Ltd",
-        normalizedKey: "upcoming 21d",
-        openDate: istDateOffset(21),
-        closeDate: istDateOffset(23),
-        listingDate: istDateOffset(28)
+        id: "upcoming-30d-mainboard",
+        companyName: "Upcoming 30D Ltd",
+        normalizedKey: "upcoming 30d",
+        openDate: istDateOffset(30),
+        closeDate: istDateOffset(32),
+        listingDate: istDateOffset(37)
       }),
-      // 3. Upcoming 22 days away -> DROP (tooFarFuture)
+      // 3. Upcoming 31 days away -> DROP (tooFarFuture)
       makeExistingItem({
-        id: "upcoming-22d-mainboard",
-        companyName: "Upcoming 22D Ltd",
-        normalizedKey: "upcoming 22d",
-        openDate: istDateOffset(22),
-        closeDate: istDateOffset(24),
-        listingDate: istDateOffset(29)
+        id: "upcoming-31d-mainboard",
+        companyName: "Upcoming 31D Ltd",
+        normalizedKey: "upcoming 31d",
+        openDate: istDateOffset(31),
+        closeDate: istDateOffset(33),
+        listingDate: istDateOffset(38)
       }),
       // 4. Undated with price band (5 items -> keep max 3, drop 2 as overCap)
       ...Array.from({ length: 5 }, (_, idx) =>
@@ -391,45 +412,45 @@ describe("IST Selection Windows & Eligibility", () => {
         priceHigh: 0,
         lotSize: 0
       }),
-      // 6. Awaiting listing: closed 10 days ago, listing in 2 days -> KEEP
+      // 6. Awaiting listing: closed 14 days ago, listing in 2 days -> KEEP
       makeExistingItem({
-        id: "awaiting-10d-mainboard",
-        companyName: "Awaiting 10D Ltd",
-        normalizedKey: "awaiting 10d",
+        id: "awaiting-14d-mainboard",
+        companyName: "Awaiting 14D Ltd",
+        normalizedKey: "awaiting 14d",
         status: "CLOSED",
-        openDate: istDateOffset(-12),
-        closeDate: istDateOffset(-10),
+        openDate: istDateOffset(-16),
+        closeDate: istDateOffset(-14),
         listingDate: istDateOffset(2)
       }),
-      // 7. Closed 11 days ago, listing still not passed -> DROP (tooOld)
+      // 7. Closed 15 days ago, listing still not passed -> DROP (tooOld)
       makeExistingItem({
-        id: "awaiting-11d-mainboard",
-        companyName: "Awaiting 11D Ltd",
-        normalizedKey: "awaiting 11d",
+        id: "awaiting-15d-mainboard",
+        companyName: "Awaiting 15D Ltd",
+        normalizedKey: "awaiting 15d",
         status: "CLOSED",
-        openDate: istDateOffset(-13),
-        closeDate: istDateOffset(-11),
+        openDate: istDateOffset(-17),
+        closeDate: istDateOffset(-15),
         listingDate: istDateOffset(2)
       }),
-      // 8. Recently listed 7 days ago -> KEEP
+      // 8. Recently listed 14 days ago -> KEEP
       makeExistingItem({
-        id: "listed-7d-mainboard",
-        companyName: "Listed 7D Ltd",
-        normalizedKey: "listed 7d",
+        id: "listed-14d-mainboard",
+        companyName: "Listed 14D Ltd",
+        normalizedKey: "listed 14d",
         status: "CLOSED",
-        openDate: istDateOffset(-12),
-        closeDate: istDateOffset(-10),
-        listingDate: istDateOffset(-7)
+        openDate: istDateOffset(-19),
+        closeDate: istDateOffset(-17),
+        listingDate: istDateOffset(-14)
       }),
-      // 9. Listed 8 days ago -> DROP (tooOld)
+      // 9. Listed 15 days ago -> DROP (tooOld)
       makeExistingItem({
-        id: "listed-8d-mainboard",
-        companyName: "Listed 8D Ltd",
-        normalizedKey: "listed 8d",
+        id: "listed-15d-mainboard",
+        companyName: "Listed 15D Ltd",
+        normalizedKey: "listed 15d",
         status: "CLOSED",
-        openDate: istDateOffset(-14),
-        closeDate: istDateOffset(-12),
-        listingDate: istDateOffset(-8)
+        openDate: istDateOffset(-21),
+        closeDate: istDateOffset(-19),
+        listingDate: istDateOffset(-15)
       }),
       // 10. Withdrawn IPO -> DROP (withdrawn)
       makeExistingItem({
@@ -453,19 +474,19 @@ describe("IST Selection Windows & Eligibility", () => {
     const ids = ipos.map((i) => i.id);
 
     expect(ids).toContain("live-today-mainboard");
-    expect(ids).toContain("upcoming-21d-mainboard");
-    expect(ids).toContain("awaiting-10d-mainboard");
-    expect(ids).toContain("listed-7d-mainboard");
+    expect(ids).toContain("upcoming-30d-mainboard");
+    expect(ids).toContain("awaiting-14d-mainboard");
+    expect(ids).toContain("listed-14d-mainboard");
 
     // Undated with price band capped at exactly 3
     const undatedKept = ids.filter((id) => id.startsWith("undated-priced-"));
     expect(undatedKept).toHaveLength(MAX_UNDATED_PRICE_BAND_IPOS);
 
     // Dropped entries
-    expect(ids).not.toContain("upcoming-22d-mainboard");
+    expect(ids).not.toContain("upcoming-31d-mainboard");
     expect(ids).not.toContain("drhp-only-mainboard");
-    expect(ids).not.toContain("awaiting-11d-mainboard");
-    expect(ids).not.toContain("listed-8d-mainboard");
+    expect(ids).not.toContain("awaiting-15d-mainboard");
+    expect(ids).not.toContain("listed-15d-mainboard");
     expect(ids).not.toContain("withdrawn-corp-mainboard");
     expect(ids).not.toContain("company-name-mainboard");
 
@@ -817,6 +838,7 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
     const summary = await runSyncPipeline({
       store,
       runMode: "all",
+      isManualDispatch: false,
       nowMs: NOW_MS,
       maxIpos: 20,
       log: (line) => loggedLines.push(line),
@@ -881,6 +903,7 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
     });
 
     expect(summary.wroteBundle).toBe(true);
+    expect(summary.catalogReason).toBe("last_catalog_missing");
     expect(store.bundle?.ipos).toHaveLength(2);
     expect(loggedLines).toHaveLength(1);
     expect(loggedLines[0]).not.toContain("\n");
@@ -889,6 +912,7 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
     expect(parsed).toEqual({
       event: "ipo_selection",
       runCatalog: true,
+      catalogReason: "last_catalog_missing",
       maxIpos: 20,
       beforeCap: 2,
       afterCap: 2,
@@ -1512,3 +1536,493 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
     expect(shouldRunCatalogInAllMode(friMidday - 61 * 60 * 1000, friMidday)).toBe(true);
   });
 });
+
+describe("Catalog trigger rules, lastCatalogRunAt persistence, RUN_MODE env, and sourceErrors diagnostics", () => {
+  it("evaluates every catalog trigger rule and logs the exact catalogReason", () => {
+    const freshTs = NOW_MS - 15 * 60 * 1000; // 15 min ago (< 60 min)
+    const staleTs = NOW_MS - CATALOG_STALE_WINDOW_MS - 1_000; // > 60 min ago
+
+    // 1. RUN_MODE === "catalog" -> always runs catalog
+    expect(
+      resolvePhasesForRun("catalog", freshTs, NOW_MS, {
+        isManualDispatch: false,
+        storedIpoCount: 15
+      })
+    ).toMatchObject({
+      runCatalog: true,
+      runGmp: false,
+      runSubscription: false,
+      catalogReason: "run_mode_catalog"
+    });
+
+    // 2. Manual workflow_dispatch with RUN_MODE === "all" -> always runs catalog even when bundle >= 8 and fresh
+    expect(
+      resolvePhasesForRun("all", freshTs, NOW_MS, {
+        isManualDispatch: true,
+        storedIpoCount: 15
+      })
+    ).toMatchObject({
+      runCatalog: true,
+      runGmp: true,
+      catalogReason: "manual_workflow_dispatch"
+    });
+
+    // 3. lastCatalogRunAt missing -> runs catalog
+    expect(
+      resolvePhasesForRun("all", undefined, NOW_MS, {
+        isManualDispatch: false,
+        storedIpoCount: 15
+      })
+    ).toMatchObject({
+      runCatalog: true,
+      catalogReason: "last_catalog_missing"
+    });
+
+    // 4. lastCatalogRunAt older than 60 minutes -> runs catalog
+    expect(
+      resolvePhasesForRun("all", staleTs, NOW_MS, {
+        isManualDispatch: false,
+        storedIpoCount: 15
+      })
+    ).toMatchObject({
+      runCatalog: true,
+      catalogReason: "last_catalog_stale"
+    });
+
+    // 5. Stored bundle has fewer than 8 IPOs -> runs catalog even if lastCatalogRunAt is 15 min ago
+    expect(
+      resolvePhasesForRun("all", freshTs, NOW_MS, {
+        isManualDispatch: false,
+        storedIpoCount: MIN_STORED_IPOS_FOR_CATALOG - 1 // 7 < 8
+      })
+    ).toMatchObject({
+      runCatalog: true,
+      catalogReason: "bundle_below_min_ipos"
+    });
+    expect(
+      resolvePhasesForRun("all", freshTs, NOW_MS, {
+        isManualDispatch: false,
+        storedIpoCount: 2 // exact production bug scenario
+      })
+    ).toMatchObject({
+      runCatalog: true,
+      catalogReason: "bundle_below_min_ipos"
+    });
+
+    // 6. Scheduled "all" run with >= 8 IPOs and fresh lastCatalogRunAt -> skips catalog
+    expect(
+      resolvePhasesForRun("all", freshTs, NOW_MS, {
+        isManualDispatch: false,
+        storedIpoCount: MIN_STORED_IPOS_FOR_CATALOG // 8
+      })
+    ).toMatchObject({
+      runCatalog: false,
+      runGmp: true,
+      catalogReason: "skipped_recent_catalog"
+    });
+
+    // 7. Explicit gmp / subscription mode skips catalog
+    expect(
+      resolvePhasesForRun("gmp", undefined, NOW_MS, {
+        isManualDispatch: true,
+        storedIpoCount: 2
+      })
+    ).toMatchObject({
+      runCatalog: false,
+      runGmp: true,
+      runSubscription: false,
+      catalogReason: "skipped_non_catalog_mode"
+    });
+    expect(
+      resolvePhasesForRun("subscription", undefined, NOW_MS, {
+        isManualDispatch: true,
+        storedIpoCount: 2
+      })
+    ).toMatchObject({
+      runCatalog: false,
+      runGmp: false,
+      runSubscription: true,
+      catalogReason: "skipped_non_catalog_mode"
+    });
+  });
+
+  it("forces catalog refill in pipeline when stored bundle has only 2 IPOs even if lastCatalogRunAt is 10 minutes old", async () => {
+    const store = new InMemorySyncStore();
+    store.bundle = {
+      version: 1,
+      updatedAt: "OLD",
+      lastSuccessAt: new Date(NOW_MS - 600_000).toISOString(),
+      sourcesOk: ["investorgain_gmp"],
+      sourcesFailed: [],
+      ipos: [
+        makeExistingItem({
+          id: "tiny-0-mainboard",
+          companyName: "Tiny 0 Ltd",
+          normalizedKey: "tiny 0",
+          openDate: istDateOffset(-1),
+          closeDate: istDateOffset(1),
+          listingDate: istDateOffset(5)
+        }),
+        makeExistingItem({
+          id: "tiny-1-mainboard",
+          companyName: "Tiny 1 Ltd",
+          normalizedKey: "tiny 1",
+          openDate: istDateOffset(1),
+          closeDate: istDateOffset(3),
+          listingDate: istDateOffset(7)
+        })
+      ]
+    };
+    store.meta = {
+      updatedAt: "OLD",
+      lastRunMode: "all",
+      sourcesOk: ["investorgain_gmp"],
+      sourcesFailed: [],
+      // Simulated Firestore Timestamp object 10 minutes ago
+      lastCatalogRunAt: { toMillis: () => NOW_MS - 10 * 60 * 1000 }
+    };
+
+    const logs: string[] = [];
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "all",
+      isManualDispatch: false,
+      nowMs: NOW_MS,
+      log: (line) => logs.push(line),
+      fetchSources: async (phases) => {
+        expect(phases.runCatalog).toBe(true);
+        return [
+          {
+            sourceName: "nse_current",
+            kind: "catalog",
+            ok: true,
+            ipoRecords: Array.from({ length: 10 }, (_, idx) => ({
+              companyName: `Refilled Corp ${idx} Ltd`,
+              boardType: "MAINBOARD" as const,
+              source: "nse_current",
+              isAuthoritative: true,
+              openDate: istDateOffset(idx),
+              closeDate: istDateOffset(idx + 2),
+              listingDate: istDateOffset(idx + 6),
+              priceLow: 100,
+              priceHigh: 110,
+              lotSize: 100
+            })),
+            subscriptionRecords: []
+          }
+        ];
+      }
+    });
+
+    expect(summary.phases.runCatalog).toBe(true);
+    expect(summary.catalogReason).toBe("bundle_below_min_ipos");
+    expect(summary.wroteBundle).toBe(true);
+    expect(store.bundle?.ipos).toHaveLength(10);
+    expect(parseTimestampMs(store.meta?.lastCatalogRunAt)).toBe(NOW_MS);
+    expect(store.meta?.lastCatalogReason).toBe("bundle_below_min_ipos");
+
+    const logEntry = JSON.parse(logs[0]);
+    expect(logEntry.catalogReason).toBe("bundle_below_min_ipos");
+  });
+
+  it("stores lastCatalogRunAt in ipo_live_meta/sync after a catalog run completes EVEN when bundle data is unchanged", async () => {
+    const store = new InMemorySyncStore();
+    const existingItem = makeExistingItem({
+      id: "steady-solar-mainboard",
+      companyName: "Steady Solar Ltd",
+      normalizedKey: "steady solar",
+      openDate: istDateOffset(-1),
+      closeDate: istDateOffset(1),
+      allotmentDate: "",
+      listingDate: istDateOffset(5),
+      priceLow: 200,
+      priceHigh: 210,
+      lotSize: 70,
+      issueSizeCr: 0,
+      gmpRupees: 0,
+      gmpUpdatedAtMs: 0,
+      qibSubX: 0,
+      bNiiSubX: 0,
+      sNiiSubX: 0,
+      retailSubX: 0,
+      employeeSubX: 0,
+      totalSubX: 0,
+      subUpdatedAtMs: 0,
+      registrarName: "",
+      registrarUrl: "",
+      sources: ["nse_current"],
+      lastSeenAtMs: NOW_MS - 30 * 60 * 1000 // < 12h refresh threshold
+    });
+
+    store.bundle = {
+      version: 1,
+      updatedAt: "PREV",
+      lastSuccessAt: new Date(NOW_MS - 30 * 60 * 1000).toISOString(),
+      sourcesOk: ["nse_current"],
+      sourcesFailed: [],
+      ipos: [existingItem]
+    };
+    store.meta = {
+      updatedAt: "PREV",
+      lastRunMode: "catalog",
+      sourcesOk: ["nse_current"],
+      sourcesFailed: [],
+      lastCatalogRunAt: new Date(NOW_MS - 90 * 60 * 1000),
+      lastCatalogSyncAtMs: NOW_MS - 90 * 60 * 1000
+    };
+
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      isManualDispatch: false,
+      nowMs: NOW_MS,
+      log: () => {},
+      fetchSources: async (phases) => {
+        expect(phases.runCatalog).toBe(true);
+        return [
+          {
+            sourceName: "nse_current",
+            kind: "catalog",
+            ok: true,
+            ipoRecords: [
+              {
+                companyName: "Steady Solar Ltd",
+                boardType: "MAINBOARD",
+                source: "nse_current",
+                isAuthoritative: true,
+                openDate: istDateOffset(-1),
+                closeDate: istDateOffset(1),
+                listingDate: istDateOffset(5),
+                priceLow: 200,
+                priceHigh: 210,
+                lotSize: 70
+              }
+            ],
+            subscriptionRecords: []
+          }
+        ];
+      }
+    });
+
+    expect(summary.wroteBundle).toBe(false);
+    expect(summary.skippedUnchanged).toBe(true);
+    expect(store.bundleWrites).toBe(0);
+    expect(store.metaWrites).toBe(1);
+    expect(store.meta?.lastCatalogRunAt).toBeInstanceOf(Date);
+    expect(parseTimestampMs(store.meta?.lastCatalogRunAt)).toBe(NOW_MS);
+    expect(store.meta?.lastCatalogSyncAtMs).toBe(NOW_MS);
+    expect(store.meta?.lastCatalogReason).toBe("run_mode_catalog");
+  });
+
+  it("reads RUN_MODE and GITHUB_EVENT_NAME from process.env when not passed explicitly", async () => {
+    expect(parseRunMode(undefined)).toBe("all");
+    expect(parseRunMode("CATALOG")).toBe("catalog");
+    expect(parseRunMode("gmp")).toBe("gmp");
+    expect(parseRunMode("subscription")).toBe("subscription");
+    expect(parseRunMode("unknown")).toBe("all");
+
+    const store = new InMemorySyncStore();
+    store.bundle = {
+      version: 1,
+      updatedAt: "OLD",
+      lastSuccessAt: new Date(NOW_MS - 600_000).toISOString(),
+      sourcesOk: ["nse_current"],
+      sourcesFailed: [],
+      ipos: Array.from({ length: 10 }, (_, idx) =>
+        makeExistingItem({
+          id: `env-ipo-${idx}-mainboard`,
+          companyName: `Env IPO ${idx} Ltd`,
+          normalizedKey: `env ipo ${idx}`,
+          openDate: istDateOffset(idx),
+          closeDate: istDateOffset(idx + 2),
+          listingDate: istDateOffset(idx + 6)
+        })
+      )
+    };
+    store.meta = {
+      updatedAt: "OLD",
+      lastRunMode: "all",
+      sourcesOk: ["nse_current"],
+      sourcesFailed: [],
+      lastCatalogRunAt: new Date(NOW_MS - 5 * 60 * 1000) // only 5 min ago
+    };
+
+    // Simulate manual workflow_dispatch with RUN_MODE=all via env
+    process.env.RUN_MODE = "all";
+    process.env.GITHUB_EVENT_NAME = "workflow_dispatch";
+
+    const manualSummary = await runSyncPipeline({
+      store,
+      nowMs: NOW_MS,
+      log: () => {},
+      fetchSources: async (phases) => {
+        expect(phases.runCatalog).toBe(true);
+        return [
+          {
+            sourceName: "nse_current",
+            kind: "catalog",
+            ok: true,
+            ipoRecords: Array.from({ length: 10 }, (_, idx) => ({
+              companyName: `Env IPO ${idx} Ltd`,
+              boardType: "MAINBOARD" as const,
+              source: "nse_current",
+              isAuthoritative: true,
+              openDate: istDateOffset(idx),
+              closeDate: istDateOffset(idx + 2),
+              listingDate: istDateOffset(idx + 6),
+              priceLow: 100,
+              priceHigh: 110,
+              lotSize: 100
+            })),
+            subscriptionRecords: []
+          }
+        ];
+      }
+    });
+
+    expect(manualSummary.runMode).toBe("all");
+    expect(manualSummary.phases.runCatalog).toBe(true);
+    expect(manualSummary.catalogReason).toBe("manual_workflow_dispatch");
+
+    // Simulate RUN_MODE=catalog via env
+    process.env.RUN_MODE = "catalog";
+    process.env.GITHUB_EVENT_NAME = "schedule";
+
+    const catalogOnlySummary = await runSyncPipeline({
+      store,
+      nowMs: NOW_MS,
+      log: () => {},
+      fetchSources: async (phases) => {
+        expect(phases).toEqual({
+          runCatalog: true,
+          runGmp: false,
+          runSubscription: false
+        });
+        return [
+          {
+            sourceName: "nse_current",
+            kind: "catalog",
+            ok: true,
+            ipoRecords: Array.from({ length: 10 }, (_, idx) => ({
+              companyName: `Env IPO ${idx} Ltd`,
+              boardType: "MAINBOARD" as const,
+              source: "nse_current",
+              isAuthoritative: true,
+              openDate: istDateOffset(idx),
+              closeDate: istDateOffset(idx + 2),
+              listingDate: istDateOffset(idx + 6),
+              priceLow: 100,
+              priceHigh: 110,
+              lotSize: 100
+            })),
+            subscriptionRecords: []
+          }
+        ];
+      }
+    });
+
+    expect(catalogOnlySummary.runMode).toBe("catalog");
+    expect(catalogOnlySummary.catalogReason).toBe("run_mode_catalog");
+  });
+
+  it("writes sanitized per-source diagnostics (sourceErrors) to ipo_live_meta/sync without HTML or secrets", async () => {
+    // Unit-check sanitizer against raw HTML / secrets
+    expect(
+      formatSourceDiagnostic({
+        sourceName: "chittorgarh_list",
+        kind: "catalog",
+        ok: false,
+        ipoRecords: [],
+        subscriptionRecords: [],
+        error: "<html><body>Forbidden bearer=super_secret_token_123</body></html>"
+      })
+    ).not.toMatch(/<html|super_secret_token_123/i);
+
+    const store = new InMemorySyncStore();
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      isManualDispatch: false,
+      nowMs: NOW_MS,
+      log: () => {},
+      fetchSources: async () => [
+        {
+          sourceName: "chittorgarh_list",
+          kind: "catalog",
+          ok: false,
+          ipoRecords: [],
+          subscriptionRecords: [],
+          error: "HTTP 403"
+        },
+        {
+          sourceName: "chittorgarh_upcoming",
+          kind: "catalog",
+          ok: false,
+          ipoRecords: [],
+          subscriptionRecords: [],
+          error: "HTTP 429"
+        },
+        {
+          sourceName: "ipowatch_upcoming",
+          kind: "catalog",
+          ok: false,
+          ipoRecords: [],
+          subscriptionRecords: [],
+          error: "The operation was aborted due to timeout"
+        },
+        {
+          sourceName: "investorgain_listed",
+          kind: "catalog",
+          ok: false,
+          ipoRecords: [],
+          subscriptionRecords: [],
+          error: "Parsed 0 valid rows from InvestorGain JSON"
+        },
+        {
+          sourceName: "nse_current",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Diagnostic Solar Ltd",
+              boardType: "MAINBOARD",
+              source: "nse_current",
+              isAuthoritative: true,
+              openDate: istDateOffset(0),
+              closeDate: istDateOffset(2),
+              listingDate: istDateOffset(6),
+              priceLow: 100,
+              priceHigh: 110,
+              lotSize: 100
+            },
+            {
+              companyName: "Diagnostic Wind Ltd",
+              boardType: "MAINBOARD",
+              source: "nse_current",
+              isAuthoritative: true,
+              openDate: istDateOffset(1),
+              closeDate: istDateOffset(3),
+              listingDate: istDateOffset(7),
+              priceLow: 150,
+              priceHigh: 160,
+              lotSize: 80
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    const expectedDiagnostics = {
+      chittorgarh_list: "HTTP 403",
+      chittorgarh_upcoming: "HTTP 429",
+      investorgain_listed: "0 rows parsed",
+      ipowatch_upcoming: "timeout",
+      nse_current: "ok (2 rows)"
+    };
+
+    expect(summary.sourceErrors).toEqual(expectedDiagnostics);
+    expect(store.meta?.sourceErrors).toEqual(expectedDiagnostics);
+  });
+});
+

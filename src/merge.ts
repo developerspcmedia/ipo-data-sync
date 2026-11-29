@@ -36,9 +36,9 @@ import {
 
 export const DEFAULT_MAX_IPOS = 20;
 export const MAX_UNDATED_PRICE_BAND_IPOS = 3;
-export const UPCOMING_OPEN_WINDOW_DAYS = 21;
-export const AWAITING_LISTING_CLOSE_WINDOW_DAYS = 10;
-export const RECENTLY_LISTED_WINDOW_DAYS = 7;
+export const UPCOMING_OPEN_WINDOW_DAYS = 30;
+export const AWAITING_LISTING_CLOSE_WINDOW_DAYS = 14;
+export const RECENTLY_LISTED_WINDOW_DAYS = 14;
 export const LAST_SEEN_MERGE_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const MAX_BUNDLE_BYTES = 900 * 1024; // 900 KB strict cap
 export const GMP_DISAGREEMENT_THRESHOLD = 0.30; // 30%
@@ -506,11 +506,11 @@ export function computeSelectionStats(
  *
  * Eligible windows:
  * 1. LIVE: bidding open today.
- * 2. Awaiting allotment or listing: closeDate within last 10 days AND listingDate not yet passed.
+ * 2. Awaiting allotment or listing: closeDate within last 14 days AND listingDate not yet passed.
  * 3. PRE_APPLY / UPCOMING:
- *    - openDate within the next 21 days, OR
+ *    - openDate within the next 30 days, OR
  *    - no confirmed openDate ONLY if price band is announced (capped at max 3).
- * 4. Recently listed: listingDate within the last 7 days.
+ * 4. Recently listed: listingDate within the last 14 days.
  *
  * Priority order when trimming to maxIpos (default 20):
  *   LIVE (closing soonest first)
@@ -587,7 +587,7 @@ export function selectRelevantIpos(
       continue;
     }
 
-    // 2. Recently listed: listingDate (or T+3 fallback) already reached and within last 7 days
+    // 2. Recently listed: listingDate (or T+3 fallback) already reached and within last 14 days
     if (listed) {
       const effectiveListingMs =
         listingMs ?? (closeMs !== null ? addWorkingDaysIst(closeMs, 3) : null);
@@ -606,7 +606,7 @@ export function selectRelevantIpos(
       continue;
     }
 
-    // 3. Awaiting allotment or listing: closeDate within last 10 days AND listingDate not yet passed
+    // 3. Awaiting allotment or listing: closeDate within last 14 days AND listingDate not yet passed
     if (closeMs !== null && today > closeMs) {
       const daysSinceClose = Math.round((today - closeMs) / DAY_MS);
       if (daysSinceClose >= 0 && daysSinceClose <= AWAITING_LISTING_CLOSE_WINDOW_DAYS) {
@@ -622,7 +622,7 @@ export function selectRelevantIpos(
       continue;
     }
 
-    // 4. PRE_APPLY / UPCOMING with confirmed openDate within next 21 days
+    // 4. PRE_APPLY / UPCOMING with confirmed openDate within next 30 days
     if (openMs !== null) {
       if (today < openMs) {
         const daysUntilOpen = Math.round((openMs - today) / DAY_MS);

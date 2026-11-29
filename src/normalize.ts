@@ -113,9 +113,13 @@ export function isPlaceholderCompanyName(raw: string | null | undefined): boolea
 }
 
 /**
- * Strips InvestorGain trailing badges such as "... IPOU", "... IPOC", "... IPOO",
- * "... IPOL", "... SMEU", "... NSE SMEO", "... BSE SME IPOU", "... IPO U", etc.,
- * and returns the inferred boardType when indicated by the badge.
+ * Strips InvestorGain trailing badges such as:
+ * - Subscription page: "...NSE SMEGM", "...BSE SMEGM", "...SMEGM", "...IPOGM",
+ *   "... NSE SME GM", "... IPO GM"
+ * - GMP page: "... IPOU", "... IPOC", "... IPOO", "... IPOL", "... SMEU",
+ *   "... NSE SMEO", "... BSE SME IPOU", "... IPO U"
+ * Returns the cleaned companyName and inferred boardType ("SME" if badge contains SME,
+ * otherwise "MAINBOARD").
  */
 export function parseInvestorGainNameBadge(raw: string): {
   companyName: string;
@@ -129,9 +133,32 @@ export function parseInvestorGainNameBadge(raw: string): {
     .replace(/\s+/g, " ")
     .trim();
 
-  // 1. SME badge: e.g. "Foo NSE SMEU", "Foo BSE SMEO", "Foo SME IPOU", "Foo SME U", "Foo SME"
+  // 1a. Concatenated or spaced SME + GM badge: e.g. "Airpro TechnologyNSE SMEGM", "Foo BSE SMEGM", "Foo SME GM"
+  const smeGmBadge = normalized.match(
+    /^(.+?)(?:\s+|(?<=[a-z0-9)])|(?=(?:NSE|BSE)\s*SME\s*GM$)|(?=SME\s*GM$))(?:(?:NSE|BSE)\s*)?SME(?:\s*IPO)?\s*GM$/
+  );
+  if (smeGmBadge && smeGmBadge[1].trim().length >= 2) {
+    return {
+      companyName: cleanCompanyName(smeGmBadge[1]),
+      boardType: "SME"
+    };
+  }
+
+  // 1b. Concatenated or spaced IPO + GM badge: e.g. "Foodlink F&B HoldingsIPOGM", "Foo IPO GM"
+  const ipoGmBadge = normalized.match(
+    /^(.+?)(?:\s+|(?<=[a-z0-9)])|(?=IPO\s*GM$))(?:Mainboard\s+)?IPO\s*GM$/
+  );
+  if (ipoGmBadge && ipoGmBadge[1].trim().length >= 2) {
+    return {
+      companyName: cleanCompanyName(ipoGmBadge[1]),
+      boardType: "MAINBOARD"
+    };
+  }
+
+  // 2a. SME badge (spaced or concatenated after lowercase/digit/paren):
+  // e.g. "Foo NSE SMEU", "Foo BSE SMEO", "Foo SME IPOU", "Foo SME U", "FooNSE SME"
   const smeBadge = normalized.match(
-    /^(.+?)\s+(?:(?:NSE|BSE)\s+)?SME(?:\s+IPO)?(?:\s*([A-Z])|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?$/
+    /^(.+?)(?:\s+|(?<=[a-z0-9)]))(?:(?:NSE|BSE)\s+)?SME(?:\s+IPO)?(?:\s*([A-Z])|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?$/
   );
   if (smeBadge && smeBadge[1].trim().length >= 2) {
     return {
@@ -141,7 +168,7 @@ export function parseInvestorGainNameBadge(raw: string): {
     };
   }
 
-  // Case-insensitive SME badge without single-letter suffix (e.g. "Foo nse sme")
+  // 2b. Case-insensitive spaced SME badge without single-letter suffix (e.g. "Foo nse sme")
   const smeBadgeCi = normalized.match(
     /^(.+?)\s+(?:(?:nse|bse)\s+)?sme(?:\s+ipo)?$/i
   );
@@ -152,9 +179,10 @@ export function parseInvestorGainNameBadge(raw: string): {
     };
   }
 
-  // 2. Mainboard IPO badge: e.g. "Integris Medtech IPOU", "Acme Solar IPO U", "Acme Solar IPO"
+  // 3. Mainboard IPO badge (spaced or concatenated after lowercase/digit/paren):
+  // e.g. "Integris Medtech IPOU", "Acme Solar IPO U", "Acme Solar IPO", "Foodlink F&B HoldingsIPO"
   const ipoBadge = normalized.match(
-    /^(.+?)\s+(?:Mainboard\s+)?IPO(?:\s*([A-Z])|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?$/
+    /^(.+?)(?:\s+|(?<=[a-z0-9)]))(?:Mainboard\s+)?IPO(?:\s*([A-Z])|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?$/
   );
   if (ipoBadge && ipoBadge[1].trim().length >= 2) {
     return {

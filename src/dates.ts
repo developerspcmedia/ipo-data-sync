@@ -200,6 +200,179 @@ export function normalizeDateString(raw: string | null | undefined, referenceMs:
   return ms === null ? undefined : formatIstDate(ms);
 }
 
+function expectedOrdinalSuffix(day: number): string {
+  const mod100 = day % 100;
+  if (mod100 >= 11 && mod100 <= 13) return "th";
+  switch (day % 10) {
+    case 1:
+      return "st";
+    case 2:
+      return "nd";
+    case 3:
+      return "rd";
+    default:
+      return "th";
+  }
+}
+
+/**
+ * Parses an IST timestamp with optional ordinal suffix and 24h or 12h time, e.g.:
+ * - "27th Nov 17:55"
+ * - "1st Dec 09:30"
+ * - "27 Nov 2026 17:55"
+ * - "27-Nov 5:55 PM"
+ * Infers the year closest to `referenceMs` in IST when year is omitted.
+ */
+export function parseOrdinalIstTimestampMs(
+  raw: string | null | undefined,
+  referenceMs: number = Date.now()
+): number | null {
+  if (!raw) return null;
+  const trimmed = raw.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!trimmed) return null;
+
+  // Match "27th Nov 17:55", "27 Nov 2026 17:55", "27-Nov 17:55", "27th Nov 5:55 PM"
+  const m = trimmed.match(
+    /^(\d{1,2})(st|nd|rd|th)?[\s\-]+([A-Za-z]{3,9})(?:[\s\-,]+(\d{2,4}))?\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i
+  );
+  if (!m) return null;
+
+  const day = Number(m[1]);
+  const ordinal = m[2]?.toLowerCase();
+  const month = MONTH_MAP[m[3].toLowerCase()];
+  const rawYear = m[4] ? Number(m[4]) : undefined;
+  let hours = Number(m[5]);
+  const minutes = Number(m[6]);
+  const ampm = m[7]?.toUpperCase();
+
+  if (!month || day < 1 || day > 31 || minutes < 0 || minutes > 59) return null;
+  if (ordinal && expectedOrdinalSuffix(day) !== ordinal) return null;
+
+  if (ampm) {
+    if (hours < 1 || hours > 12) return null;
+    if (ampm === "PM" && hours < 12) hours += 12;
+    if (ampm === "AM" && hours === 12) hours = 0;
+  } else if (hours < 0 || hours > 23) {
+    return null;
+  }
+
+  let dateStartMs: number | null;
+  if (rawYear !== undefined) {
+    const year = rawYear < 100 ? 2000 + rawYear : rawYear;
+    dateStartMs = istDateToUtcMs(year, month, day);
+  } else {
+    dateStartMs = resolveYearlessDate(month, day, referenceMs);
+  }
+
+  if (dateStartMs === null) return null;
+  return dateStartMs + (hours * 60 + minutes) * 60 * 1000;
+}
+
+/**
+ * Splits a concatenated InvestorGain Total cell such as:
+ * - "1.4927th Nov 17:55" -> { valueText: "1.49", timestampText: "27th Nov 17:55", subUpdatedAtMs }
+ * - "0.827th Nov 17:55"  -> { valueText: "0.8",  timestampText: "27th Nov 17:55", subUpdatedAtMs }
+ * - "12.31st Dec 14:20"  -> { valueText: "12.3", timestampText: "1st Dec 14:20",  subUpdatedAtMs }
+ *
+ * Evaluates candidate 2-digit and 1-digit day splits matching
+ * `(\d{1,2}(st|nd|rd|th)\s+[A-Za-z]{3}\s+\d{1,2}:\d{2})` and chooses the valid split
+ * whose day-of-month is within 4 days of today in IST.
+ */
+export function splitConcatenatedSubTotalAndTimestamp(
+  raw: string,
+  referenceMs: number = Date.now()
+): { valueText: string; timestampText?: string; subUpdatedAtMs?: number } {
+  const text = raw.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return { valueText: "" };
+
+  // Locate the ordinal + month + HH:MM suffix
+  const tailMatch = text.match(
+    /(st|nd|rd|th)\s+([A-Za-z]{3,9})\s+(\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)$/i
+  );
+  if (!tailMatch || tailMatch.index === undefined) {
+    return { valueText: text };
+  }
+
+  const tailIdx = tailMatch.index;
+  const ordinal = tailMatch[1].toLowerCase();
+  const monthText = tailMatch[2];
+  const timeText = tailMatch[3];
+
+  const todayStart = startOfIstDayMs(referenceMs);
+
+  interface SplitCandidate {
+    valueText: string;
+    timestampText: string;
+    subUpdatedAtMs: number;
+    dayDiff: number;
+    within4Days: boolean;
+    decimalPlaces: number;
+  }
+
+  const candidates: SplitCandidate[] = [];
+
+  for (const dayLen of [2, 1]) {
+    const dayStart = tailIdx - dayLen;
+    if (dayStart < 0) continue;
+
+    const dayStr = text.slice(dayStart, tailIdx);
+    if (!/^\d+$/.test(dayStr)) continue;
+    // Disallow leading zero on 2-digit day like "07th" when splitting "1.07th" unless separated by space
+    if (dayLen === 2 && dayStr.startsWith("0") && dayStart > 0 && !/\s/.test(text[dayStart - 1])) {
+      continue;
+    }
+
+    const dayNum = Number(dayStr);
+    if (dayNum < 1 || dayNum > 31) continue;
+    if (expectedOrdinalSuffix(dayNum) !== ordinal) continue;
+
+    const valuePart = text.slice(0, dayStart).trim();
+    // Value prefix must be a valid complete number (not empty, not ending in ".")
+    if (!valuePart || !/^[+-]?\d+(?:\.\d+)?x?$/i.test(valuePart)) continue;
+
+    const timestampText = `${dayStr}${tailMatch[1]} ${monthText} ${timeText}`;
+    const tsMs = parseOrdinalIstTimestampMs(timestampText, referenceMs);
+    if (tsMs === null) continue;
+
+    const dayDiff = Math.abs(Math.round((startOfIstDayMs(tsMs) - todayStart) / DAY_MS));
+    const dotIdx = valuePart.indexOf(".");
+    const cleanNumPart = valuePart.replace(/x$/i, "");
+    const decimalPlaces = dotIdx === -1 ? 0 : cleanNumPart.length - dotIdx - 1;
+
+    candidates.push({
+      valueText: valuePart,
+      timestampText,
+      subUpdatedAtMs: tsMs,
+      dayDiff,
+      within4Days: dayDiff <= 4,
+      decimalPlaces
+    });
+  }
+
+  if (candidates.length === 0) {
+    return { valueText: text };
+  }
+
+  candidates.sort((a, b) => {
+    // 1. Prefer candidates within 4 days of today in IST
+    if (a.within4Days !== b.within4Days) return a.within4Days ? -1 : 1;
+    // 2. Prefer closest date in IST
+    if (a.dayDiff !== b.dayDiff) return a.dayDiff - b.dayDiff;
+    // 3. Tie-breaker: standard <= 2 decimal places (InvestorGain formats subscription to 2dp)
+    const aStd = a.decimalPlaces <= 2 ? 0 : 1;
+    const bStd = b.decimalPlaces <= 2 ? 0 : 1;
+    if (aStd !== bStd) return aStd - bStd;
+    return a.decimalPlaces - b.decimalPlaces;
+  });
+
+  const best = candidates[0];
+  return {
+    valueText: best.valueText,
+    timestampText: best.timestampText,
+    subUpdatedAtMs: best.subUpdatedAtMs
+  };
+}
+
 function hasExplicitYear(raw: string): boolean {
   return (
     /\b20\d{2}\b/.test(raw) ||

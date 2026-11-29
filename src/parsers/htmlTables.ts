@@ -5,6 +5,8 @@ import {
   normalizeDateString,
   parseDateRange,
   parseFlexibleDateMs,
+  parseOrdinalIstTimestampMs,
+  splitConcatenatedSubTotalAndTimestamp,
   startOfIstDayMs
 } from "../dates.js";
 import {
@@ -34,8 +36,14 @@ import {
 export const RECENT_LISTING_FILTER_DAYS = 14;
 export const SME_LOT_VALUE_THRESHOLD_RUPEES = 50_000;
 
+const SORT_GLYPHS_REGEX = /[\u2190-\u21FF\u25B2-\u25BC\u25C0\u25B6\u25C4\u25BA\u2B05-\u2B07]+/g;
+
 function normalizeHeader(text: string): string {
-  return text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  return text
+    .replace(SORT_GLYPHS_REGEX, " ")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
 }
 
 function mapStatusHint(raw: string): IpoStatus | undefined {
@@ -578,6 +586,346 @@ export function parseInvestorGainGmpHtml(
   });
 
   return { ipoRecords, subscriptionRecords };
+}
+
+interface GridCell {
+  text: string;
+  element: any | null;
+}
+
+function clampSpan(raw: string | undefined, max: number): number {
+  if (!raw) return 1;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 1;
+  return Math.min(parsed, max);
+}
+
+/**
+ * Builds a normalized table grid expanding both `colspan` and `rowspan` attributes.
+ * Header cells and body rows are expanded independently so column counts match visual layout.
+ */
+function buildExpandedTableGrid(
+  $: cheerio.CheerioAPI,
+  $table: cheerio.Cheerio<any>
+): { headers: string[]; bodyGrid: GridCell[][] } | null {
+  const allRows = $table.find("tr").toArray();
+  if (allRows.length < 2) return null;
+
+  let headerRowEl: any | null = null;
+  let bodyRowEls: any[] = [];
+
+  const theadRows = $table.find("thead tr").toArray();
+  if (theadRows.length > 0) {
+    headerRowEl = theadRows[0];
+    const tbodyRows = $table.find("tbody tr").toArray();
+    bodyRowEls = tbodyRows.length > 0 ? tbodyRows : allRows.slice(theadRows.length);
+  } else {
+    for (let i = 0; i < Math.min(allRows.length, 3); i++) {
+      const cells = $(allRows[i]).children("th, td").toArray();
+      if (cells.length >= 2) {
+        headerRowEl = allRows[i];
+        bodyRowEls = allRows.slice(i + 1);
+        break;
+      }
+    }
+  }
+
+  if (!headerRowEl) return null;
+
+  const headers: string[] = [];
+  for (const cellEl of $(headerRowEl).children("th, td").toArray()) {
+    const text = $(cellEl).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    const colspan = clampSpan($(cellEl).attr("colspan"), 20);
+    for (let c = 0; c < colspan; c++) {
+      headers.push(c === 0 ? text : "");
+    }
+  }
+
+  if (headers.length < 2) return null;
+
+  const bodyGrid: GridCell[][] = [];
+  const pendingRowSpans: Array<{ remaining: number; cell: GridCell } | undefined> = [];
+
+  for (const rowEl of bodyRowEls) {
+    const directCells = $(rowEl).children("td, th").toArray();
+    if (directCells.length === 0) continue;
+
+    const rowCells: GridCell[] = [];
+    let col = 0;
+
+    const consumePendingAtCol = (): void => {
+      while (pendingRowSpans[col] && pendingRowSpans[col]!.remaining > 0) {
+        const span = pendingRowSpans[col]!;
+        rowCells.push(span.cell);
+        span.remaining -= 1;
+        if (span.remaining <= 0) {
+          pendingRowSpans[col] = undefined;
+        }
+        col += 1;
+      }
+    };
+
+    for (const cellEl of directCells) {
+      consumePendingAtCol();
+
+      const text = $(cellEl).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+      const colspan = clampSpan($(cellEl).attr("colspan"), 20);
+      const rowspan = clampSpan($(cellEl).attr("rowspan"), 50);
+      const primaryCell: GridCell = { text, element: cellEl };
+
+      for (let c = 0; c < colspan; c++) {
+        const slotCell: GridCell = c === 0 ? primaryCell : { text: "", element: null };
+        rowCells.push(slotCell);
+        if (rowspan > 1) {
+          pendingRowSpans[col] = { remaining: rowspan - 1, cell: slotCell };
+        }
+        col += 1;
+      }
+    }
+
+    // Drain any trailing active rowspans extending past the last explicit <td> in this row
+    while (col < pendingRowSpans.length) {
+      const span = pendingRowSpans[col];
+      if (!span || span.remaining <= 0) break;
+      rowCells.push(span.cell);
+      span.remaining -= 1;
+      if (span.remaining <= 0) {
+        pendingRowSpans[col] = undefined;
+      }
+      col += 1;
+    }
+
+    if (rowCells.length > 0) {
+      bodyGrid.push(rowCells);
+    }
+  }
+
+  return { headers, bodyGrid };
+}
+
+/**
+ * Extracts total subscription value and last-updated timestamp (IST) from InvestorGain's Total cell.
+ * 1. Prefers reading DOM child text/element nodes separately (value first, timestamp in child element).
+ * 2. Falls back to splitting concatenated text (e.g. "1.4927th Nov 17:55", "0.827th Nov 17:55")
+ *    choosing the split whose day-of-month is within 4 days of today in IST.
+ */
+function parseInvestorGainTotalCell(
+  $: cheerio.CheerioAPI,
+  cell: GridCell,
+  nowMs: number
+): { totalSubX?: number; subUpdatedAtMs: number } {
+  if (cell.element) {
+    const contents = $(cell.element).contents().toArray();
+    const segments: string[] = [];
+    for (const node of contents) {
+      const nodeAny = node as { type?: string; data?: string; tagName?: string };
+      if (nodeAny.type === "text") {
+        const t = (nodeAny.data ?? "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+        if (t) segments.push(t);
+      } else if (nodeAny.type === "tag") {
+        if ((nodeAny.tagName ?? "").toLowerCase() === "br") continue;
+        const t = $(node).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+        if (t) segments.push(t);
+      }
+    }
+
+    if (segments.length >= 2) {
+      const firstVal = parseSubscriptionX(segments[0]);
+      const tsPart = segments.slice(1).join(" ").trim();
+      const parsedTs = parseOrdinalIstTimestampMs(tsPart, nowMs);
+      if (firstVal !== undefined && parsedTs !== null) {
+        return { totalSubX: firstVal, subUpdatedAtMs: parsedTs };
+      }
+      if (firstVal === undefined && parsedTs !== null) {
+        return { totalSubX: undefined, subUpdatedAtMs: parsedTs };
+      }
+    }
+  }
+
+  const split = splitConcatenatedSubTotalAndTimestamp(cell.text, nowMs);
+  const totalSubX = parseSubscriptionX(split.valueText);
+  return {
+    totalSubX,
+    subUpdatedAtMs: split.subUpdatedAtMs ?? nowMs
+  };
+}
+
+function sanitizeLogCellText(raw: string): string {
+  return raw
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+}
+
+/**
+ * InvestorGain Live Subscription HTML page:
+ *   https://www.investorgain.com/report/ipo-subscription-live/333/
+ * Header (after stripping sort glyphs):
+ *   Name | Total | QIB | SHNI | BHNI | NII | RII | Anchor | IPO Size | IPO Price | P/E | Closing Date
+ *
+ * - Maps columns strictly by header name (never by position).
+ * - Expands colspan and rowspan when building the grid.
+ * - If a row's cell count still does not match the header count, logs `rowShapeMismatch`
+ *   with sanitized cell texts and sets ONLY `totalSubX` (never guessing category columns).
+ */
+export function parseInvestorGainSubscriptionHtml(
+  html: string,
+  sourceName: string = "investorgain_subscription",
+  nowMs: number = Date.now(),
+  log: (line: string) => void = console.log
+): RawSubscriptionRecord[] {
+  if (!html.trim()) return [];
+  const $ = cheerio.load(html);
+  const results: RawSubscriptionRecord[] = [];
+
+  $("table").each((_, tableEl) => {
+    const $table = $(tableEl);
+    const grid = buildExpandedTableGrid($, $table);
+    if (!grid) return;
+
+    const { headers, bodyGrid } = grid;
+    const normHeaders = headers.map(normalizeHeader);
+
+    const colName = normHeaders.findIndex(
+      (h) => h === "name" || h === "ipo name" || h === "company" || h === "company name"
+    );
+    const colTotal = normHeaders.findIndex(
+      (h) => h === "total" || h === "total subscription" || h === "total sub"
+    );
+    const colQib = normHeaders.findIndex((h) => h === "qib" || h === "qibs");
+    const colShni = normHeaders.findIndex(
+      (h) => h === "shni" || h === "s hni" || h === "snii" || h === "s nii"
+    );
+    const colBhni = normHeaders.findIndex(
+      (h) => h === "bhni" || h === "b hni" || h === "bnii" || h === "b nii"
+    );
+    const colNii = normHeaders.findIndex((h) => h === "nii" || h === "niis" || h === "hni");
+    const colRii = normHeaders.findIndex(
+      (h) => h === "rii" || h === "riis" || h === "retail"
+    );
+    const colIpoSize = normHeaders.findIndex(
+      (h) => h === "ipo size" || h === "issue size" || h === "size"
+    );
+    const colIpoPrice = normHeaders.findIndex(
+      (h) => h === "ipo price" || h === "price" || h === "issue price"
+    );
+    const colClosingDate = normHeaders.findIndex(
+      (h) => h === "closing date" || h === "close date" || h === "close"
+    );
+
+    // Must have Name and Total (plus at least one category column) to qualify as the subscription table
+    if (
+      colName === -1 ||
+      colTotal === -1 ||
+      (colQib === -1 && colNii === -1 && colRii === -1 && colShni === -1 && colBhni === -1)
+    ) {
+      return;
+    }
+
+    for (const rowCells of bodyGrid) {
+      if (colName >= rowCells.length) continue;
+
+      const rawNameCell = rowCells[colName].text;
+      const { companyName, boardType: badgeBoard } = parseInvestorGainNameBadge(rawNameCell);
+      if (isPlaceholderCompanyName(companyName)) continue;
+
+      const boardType: BoardType = badgeBoard ?? "MAINBOARD";
+
+      // Check row shape after colspan/rowspan expansion
+      if (rowCells.length !== headers.length) {
+        log(
+          JSON.stringify({
+            event: "rowShapeMismatch",
+            source: sourceName,
+            companyName,
+            boardType,
+            expectedCols: headers.length,
+            actualCols: rowCells.length,
+            cells: rowCells.map((c) => sanitizeLogCellText(c.text))
+          })
+        );
+
+        if (colTotal < rowCells.length) {
+          const { totalSubX, subUpdatedAtMs } = parseInvestorGainTotalCell(
+            $,
+            rowCells[colTotal],
+            nowMs
+          );
+          if (totalSubX !== undefined) {
+            results.push({
+              companyName,
+              boardType,
+              source: sourceName,
+              isAuthoritative: false,
+              totalSubX,
+              subUpdatedAtMs
+            });
+          }
+        }
+        continue;
+      }
+
+      const { totalSubX, subUpdatedAtMs } = parseInvestorGainTotalCell(
+        $,
+        rowCells[colTotal],
+        nowMs
+      );
+
+      const readSubCol = (idx: number): number | undefined =>
+        idx !== -1 && idx < rowCells.length ? parseSubscriptionX(rowCells[idx].text) : undefined;
+
+      const qibSubX = readSubCol(colQib);
+      const sNiiSubX = readSubCol(colShni);
+      const bNiiSubX = readSubCol(colBhni);
+      const niiSubX = readSubCol(colNii);
+      const retailSubX = readSubCol(colRii);
+
+      const issueSizeCr =
+        colIpoSize !== -1 && colIpoSize < rowCells.length
+          ? parseIssueSizeCr(rowCells[colIpoSize].text)
+          : undefined;
+      const priceHigh =
+        colIpoPrice !== -1 && colIpoPrice < rowCells.length
+          ? parsePriceBand(rowCells[colIpoPrice].text).priceHigh
+          : undefined;
+      const closeDate =
+        colClosingDate !== -1 && colClosingDate < rowCells.length
+          ? normalizeDateString(rowCells[colClosingDate].text, nowMs)
+          : undefined;
+
+      if (
+        totalSubX === undefined &&
+        qibSubX === undefined &&
+        sNiiSubX === undefined &&
+        bNiiSubX === undefined &&
+        niiSubX === undefined &&
+        retailSubX === undefined
+      ) {
+        continue;
+      }
+
+      results.push({
+        companyName,
+        boardType,
+        source: sourceName,
+        isAuthoritative: false,
+        totalSubX,
+        qibSubX,
+        sNiiSubX,
+        bNiiSubX,
+        niiSubX,
+        retailSubX,
+        issueSizeCr,
+        priceHigh,
+        closeDate,
+        subUpdatedAtMs
+      });
+    }
+  });
+
+  return results;
 }
 
 interface TableColumnMap {

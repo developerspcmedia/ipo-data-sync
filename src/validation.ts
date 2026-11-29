@@ -19,6 +19,7 @@ export const RawIpoRecordSchema = z.object({
   isAuthoritative: z.boolean().optional(),
   isWithdrawn: z.boolean().optional(),
   statusHint: IpoStatusSchema.optional(),
+  nseSymbol: z.string().optional(),
   openDate: z.string().optional(),
   closeDate: z.string().optional(),
   allotmentDate: z.string().optional(),
@@ -38,12 +39,17 @@ export const RawSubscriptionRecordSchema = z.object({
   boardType: BoardTypeSchema,
   source: z.string().min(1),
   isAuthoritative: z.boolean().optional(),
+  nseSymbol: z.string().optional(),
   qibSubX: z.number().finite().optional(),
   bNiiSubX: z.number().finite().optional(),
   sNiiSubX: z.number().finite().optional(),
+  niiSubX: z.number().finite().optional(),
   retailSubX: z.number().finite().optional(),
   employeeSubX: z.number().finite().optional(),
   totalSubX: z.number().finite().optional(),
+  issueSizeCr: z.number().finite().optional(),
+  priceHigh: z.number().finite().optional(),
+  closeDate: z.string().optional(),
   subUpdatedAtMs: z.number().finite().nonnegative()
 });
 
@@ -162,6 +168,7 @@ export function validateRawSubscriptionRecord(
     ["qibSubX", r.qibSubX],
     ["bNiiSubX", r.bNiiSubX],
     ["sNiiSubX", r.sNiiSubX],
+    ["niiSubX", r.niiSubX],
     ["retailSubX", r.retailSubX],
     ["employeeSubX", r.employeeSubX],
     ["totalSubX", r.totalSubX]

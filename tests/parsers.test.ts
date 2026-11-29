@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { istDateToUtcMs, parseDateRange } from "../src/dates.js";
+import {
+  istDateToUtcMs,
+  parseDateRange,
+  parseOrdinalIstTimestampMs,
+  splitConcatenatedSubTotalAndTimestamp
+} from "../src/dates.js";
 import { GeminiFallbackExtractor } from "../src/geminiFallback.js";
 import { parseInvestorGainNameBadge } from "../src/normalize.js";
 import { parseGmpRupees } from "../src/parsers/helpers.js";
@@ -9,6 +14,7 @@ import {
   parseHtmlGmpTables,
   parseHtmlSubscriptionTables,
   parseInvestorGainGmpHtml,
+  parseInvestorGainSubscriptionHtml,
   parseIpoWatchGmpPageHtml,
   parseIpoWatchUpcomingHtml
 } from "../src/parsers/htmlTables.js";
@@ -17,6 +23,7 @@ import {
   parseInvestorGainSubscriptionJson
 } from "../src/parsers/investorgain.js";
 import {
+  extractNseBidDetailCategories,
   parseNseIpoJson,
   parseNseSubscriptionJson
 } from "../src/parsers/nse.js";
@@ -888,6 +895,287 @@ describe("D) Zero-table HTML guard & generic HTML table parsers", () => {
     expect(text.length).toBeLessThanOrEqual(500);
     expect(text).not.toContain("secret()");
     expect(text).toContain("Company 0 Limited");
+  });
+});
+
+describe("InvestorGain live subscription HTML parser (report 333)", () => {
+  const NOV_29_2026_NOON_IST = istDateToUtcMs(2026, 11, 29)! + 12 * 60 * 60 * 1000;
+  const EXPECTED_27_NOV_1755_IST =
+    istDateToUtcMs(2026, 11, 27)! + (17 * 60 + 55) * 60 * 1000;
+
+  it("strips concatenated NSE SMEGM, BSE SMEGM, SMEGM, and IPOGM badges and sets boardType", () => {
+    expect(parseInvestorGainNameBadge("Airpro TechnologyNSE SMEGM")).toEqual({
+      companyName: "Airpro Technology",
+      boardType: "SME"
+    });
+    expect(parseInvestorGainNameBadge("Foodlink F&B HoldingsIPOGM")).toEqual({
+      companyName: "Foodlink F&B Holdings",
+      boardType: "MAINBOARD"
+    });
+    expect(parseInvestorGainNameBadge("Kiran ForgeBSE SMEGM")).toEqual({
+      companyName: "Kiran Forge",
+      boardType: "SME"
+    });
+    expect(parseInvestorGainNameBadge("Alpha TechSMEGM")).toEqual({
+      companyName: "Alpha Tech",
+      boardType: "SME"
+    });
+    expect(parseInvestorGainNameBadge("Foodlink F&B Holdings IPO GM")).toEqual({
+      companyName: "Foodlink F&B Holdings",
+      boardType: "MAINBOARD"
+    });
+  });
+
+  it("splits concatenated Total value and timestamp choosing the split within 4 days of IST today", () => {
+    // On 29 Nov 2026, "27th Nov 17:55" is 2 days ago (within 4 days) whereas "7th Nov" is 22 days ago
+    const s1 = splitConcatenatedSubTotalAndTimestamp("1.4927th Nov 17:55", NOV_29_2026_NOON_IST);
+    expect(s1.valueText).toBe("1.49");
+    expect(s1.timestampText).toBe("27th Nov 17:55");
+    expect(s1.subUpdatedAtMs).toBe(EXPECTED_27_NOV_1755_IST);
+
+    const s2 = splitConcatenatedSubTotalAndTimestamp("0.827th Nov 17:55", NOV_29_2026_NOON_IST);
+    expect(s2.valueText).toBe("0.8");
+    expect(s2.timestampText).toBe("27th Nov 17:55");
+    expect(s2.subUpdatedAtMs).toBe(EXPECTED_27_NOV_1755_IST);
+
+    // On 1 Dec 2026, "1st Dec 14:20" is 0 days away (whereas "31st Dec" is 30 days away and "12." is invalid)
+    const dec1Ms = istDateToUtcMs(2026, 12, 1)! + 15 * 60 * 60 * 1000;
+    const s3 = splitConcatenatedSubTotalAndTimestamp("12.31st Dec 14:20", dec1Ms);
+    expect(s3.valueText).toBe("12.3");
+    expect(s3.timestampText).toBe("1st Dec 14:20");
+    expect(s3.subUpdatedAtMs).toBe(istDateToUtcMs(2026, 12, 1)! + (14 * 60 + 20) * 60 * 1000);
+
+    // Year inference across Dec -> Jan boundary
+    const jan2Ms = istDateToUtcMs(2027, 1, 2)! + 10 * 60 * 60 * 1000;
+    expect(parseOrdinalIstTimestampMs("31st Dec 17:55", jan2Ms)).toBe(
+      istDateToUtcMs(2026, 12, 31)! + (17 * 60 + 55) * 60 * 1000
+    );
+  });
+
+  it("maps columns strictly by header name (stripping sort arrows), handles real Foodlink & Airpro rows, rowShapeMismatch, and blank vs 0.00 cells", () => {
+    const logs: string[] = [];
+
+    // Reordered headers + sort arrow glyphs to prove mapping is by header name, never position.
+    // Row 1: real Foodlink F&B Holdings row (12 cells matching header)
+    // Row 2: real Airpro Technology row with 11 cells (no colspan -> shape mismatch -> log rowShapeMismatch, set ONLY totalSubX)
+    // Row 3: literal 0.00 vs blank/"-" distinction
+    const html = `
+      <html><body>
+        <table>
+          <thead>
+            <tr>
+              <th>Name ▲▼</th>
+              <th>Total ↕</th>
+              <th>QIB ↑</th>
+              <th>SHNI ↓</th>
+              <th>BHNI ▲</th>
+              <th>NII ▼</th>
+              <th>RII ⇅</th>
+              <th>Anchor</th>
+              <th>IPO Size ↑</th>
+              <th>IPO Price ↓</th>
+              <th>P/E</th>
+              <th>Closing Date ▲▼</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Foodlink F&amp;B HoldingsIPOGM</td>
+              <td>1.4927th Nov 17:55</td>
+              <td>1.00</td>
+              <td>1.00</td>
+              <td>0.61</td>
+              <td>0.74</td>
+              <td>4.09</td>
+              <td>tick</td>
+              <td>Rs 360.76 Cr</td>
+              <td>191</td>
+              <td>34.29</td>
+              <td>30-11-2026</td>
+            </tr>
+            <tr>
+              <td>Airpro TechnologyNSE SMEGM</td>
+              <td>0.827th Nov 17:55</td>
+              <td></td>
+              <td></td>
+              <td>0.59</td>
+              <td>1.00</td>
+              <td>X</td>
+              <td>Rs 35.64 Cr</td>
+              <td>99</td>
+              <td>15.59</td>
+              <td>1-12-2026</td>
+            </tr>
+            <tr>
+              <td>Zero Bid MainboardIPOGM</td>
+              <td>0.00<small>27th Nov 17:55</small></td>
+              <td>0.00</td>
+              <td>-</td>
+              <td></td>
+              <td>0.00</td>
+              <td>-</td>
+              <td>tick</td>
+              <td>Rs 120.00 Cr</td>
+              <td>150</td>
+              <td>20.00</td>
+              <td>2-12-2026</td>
+            </tr>
+          </tbody>
+        </table>
+      </body></html>
+    `;
+
+    const rows = parseInvestorGainSubscriptionHtml(
+      html,
+      "investorgain_subscription",
+      NOV_29_2026_NOON_IST,
+      (line) => logs.push(line)
+    );
+
+    expect(rows).toHaveLength(3);
+
+    // 1. Foodlink F&B Holdings (12 cells, full category mapping)
+    expect(rows[0]).toMatchObject({
+      companyName: "Foodlink F&B Holdings",
+      boardType: "MAINBOARD",
+      source: "investorgain_subscription",
+      totalSubX: 1.49,
+      qibSubX: 1.0,
+      sNiiSubX: 1.0,
+      bNiiSubX: 0.61,
+      niiSubX: 0.74,
+      retailSubX: 4.09,
+      issueSizeCr: 360.76,
+      priceHigh: 191,
+      closeDate: "30 Nov 2026",
+      subUpdatedAtMs: EXPECTED_27_NOV_1755_IST
+    });
+
+    // 2. Airpro Technology (11 cells vs 12 headers -> shape mismatch -> ONLY totalSubX + subUpdatedAtMs set!)
+    expect(rows[1]).toMatchObject({
+      companyName: "Airpro Technology",
+      boardType: "SME",
+      totalSubX: 0.8,
+      subUpdatedAtMs: EXPECTED_27_NOV_1755_IST
+    });
+    expect(rows[1].qibSubX).toBeUndefined();
+    expect(rows[1].sNiiSubX).toBeUndefined();
+    expect(rows[1].bNiiSubX).toBeUndefined();
+    expect(rows[1].niiSubX).toBeUndefined();
+    expect(rows[1].retailSubX).toBeUndefined();
+    expect(rows[1].issueSizeCr).toBeUndefined();
+    expect(rows[1].priceHigh).toBeUndefined();
+    expect(rows[1].closeDate).toBeUndefined();
+
+    // rowShapeMismatch logged with sanitized cell texts
+    expect(logs).toHaveLength(1);
+    const mismatchLog = JSON.parse(logs[0]);
+    expect(mismatchLog).toMatchObject({
+      event: "rowShapeMismatch",
+      companyName: "Airpro Technology",
+      expectedCols: 12,
+      actualCols: 11
+    });
+    expect(mismatchLog.cells).toHaveLength(11);
+    expect(mismatchLog.cells[0]).toBe("Airpro TechnologyNSE SMEGM");
+
+    // 3. Zero Bid Mainboard: DOM child <small> split + literal "0.00" is 0, while "-" and blank are undefined
+    expect(rows[2]).toMatchObject({
+      companyName: "Zero Bid Mainboard",
+      boardType: "MAINBOARD",
+      totalSubX: 0,
+      qibSubX: 0,
+      niiSubX: 0,
+      issueSizeCr: 120,
+      priceHigh: 150,
+      closeDate: "02 Dec 2026",
+      subUpdatedAtMs: EXPECTED_27_NOV_1755_IST
+    });
+    expect(rows[2].sNiiSubX).toBeUndefined();
+    expect(rows[2].bNiiSubX).toBeUndefined();
+    expect(rows[2].retailSubX).toBeUndefined();
+  });
+
+  it("expands colspan and rowspan cleanly so SME rows with colspan align to header names without mismatch", () => {
+    const logs: string[] = [];
+
+    // Reordered columns (Closing Date moved earlier, QIB/SHNI/BHNI/NII/RII in custom order)
+    // plus colspan="2" on blank SHNI+BHNI cell for Airpro SME row AND DOM separated Total cell.
+    const html = `
+      <table>
+        <thead>
+          <tr>
+            <th>Name ▲</th>
+            <th>Closing Date ▼</th>
+            <th>Total ↕</th>
+            <th>QIB</th>
+            <th>SHNI</th>
+            <th>BHNI</th>
+            <th>NII</th>
+            <th>RII</th>
+            <th>Anchor</th>
+            <th>IPO Size</th>
+            <th>IPO Price</th>
+            <th>P/E</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Airpro Technology<span>NSE SME</span><span>GM</span></td>
+            <td>1-12-2026</td>
+            <td>0.8<span>27th Nov 17:55</span></td>
+            <td></td>
+            <td colspan="2"></td>
+            <td>0.59</td>
+            <td>1.00</td>
+            <td>X</td>
+            <td>Rs 35.64 Cr</td>
+            <td>99</td>
+            <td>15.59</td>
+          </tr>
+        </tbody>
+      </table>
+    `;
+
+    const rows = parseInvestorGainSubscriptionHtml(
+      html,
+      "investorgain_subscription",
+      NOV_29_2026_NOON_IST,
+      (line) => logs.push(line)
+    );
+
+    expect(logs).toHaveLength(0); // No rowShapeMismatch after colspan expansion!
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      companyName: "Airpro Technology",
+      boardType: "SME",
+      totalSubX: 0.8,
+      niiSubX: 0.59,
+      retailSubX: 1.0,
+      issueSizeCr: 35.64,
+      priceHigh: 99,
+      closeDate: "01 Dec 2026",
+      subUpdatedAtMs: EXPECTED_27_NOV_1755_IST
+    });
+    expect(rows[0].qibSubX).toBeUndefined();
+    expect(rows[0].sNiiSubX).toBeUndefined();
+    expect(rows[0].bNiiSubX).toBeUndefined();
+  });
+
+  it("extracts category names from NSE ipo-bid-details JSON payload", () => {
+    const sampleNseBidDetails = JSON.stringify({
+      dataList: [
+        { srNo: "1", category: "Qualified Institutional Buyers (QIBs)", noOfTime: "2.45" },
+        { srNo: "2", category: "Non Institutional Investors", noOfTime: "1.80" },
+        { srNo: "3", category: "Retail Individual Investors (RIIs)", noOfTime: "4.10" }
+      ]
+    });
+
+    expect(extractNseBidDetailCategories(sampleNseBidDetails)).toEqual([
+      "Qualified Institutional Buyers (QIBs)",
+      "Non Institutional Investors",
+      "Retail Individual Investors (RIIs)"
+    ]);
   });
 });
 

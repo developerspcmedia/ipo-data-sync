@@ -86,6 +86,9 @@ describe("Validation rules", () => {
 
   it("rejects subscription values outside 0..100000", () => {
     expect(validateRawSubscriptionRecord(validSub({ qibSubX: -0.1 })).valid).toBe(false);
+    expect(validateRawSubscriptionRecord(validSub({ niiSubX: -1 })).valid).toBe(false);
+    expect(validateRawSubscriptionRecord(validSub({ niiSubX: 100001 })).valid).toBe(false);
+    expect(validateRawSubscriptionRecord(validSub({ niiSubX: 0 })).valid).toBe(true);
     expect(validateRawSubscriptionRecord(validSub({ totalSubX: 100001 })).valid).toBe(false);
     expect(validateRawSubscriptionRecord(validSub({ totalSubX: 0 })).valid).toBe(true);
     expect(validateRawSubscriptionRecord(validSub({ totalSubX: 100000 })).valid).toBe(true);

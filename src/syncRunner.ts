@@ -1,4 +1,4 @@
-import { isSubscriptionWindowIst } from "./dates.js";
+import { computeIpoStatus, isSubscriptionWindowIst } from "./dates.js";
 import type { SyncStore } from "./firestore.js";
 import {
   computeIposHash,
@@ -12,6 +12,7 @@ import type { SyncPhases } from "./sources.js";
 import type {
   CatalogTriggerReason,
   IpoLiveBundleDoc,
+  LiveNseSymbolTarget,
   RawIpoRecord,
   RawSubscriptionRecord,
   RunMode,
@@ -237,9 +238,16 @@ export function resolvePhasesForRun(
   };
 }
 
+export interface FetchSourcesContext {
+  liveNseSymbols: LiveNseSymbolTarget[];
+}
+
 export interface RunSyncDependencies {
   store: SyncStore;
-  fetchSources: (phases: SyncPhases) => Promise<SourceFetchResult[]>;
+  fetchSources: (
+    phases: SyncPhases,
+    context?: FetchSourcesContext
+  ) => Promise<SourceFetchResult[]>;
   getGeminiCallsUsed?: () => number;
   runMode?: RunMode;
   isManualDispatch?: boolean;
@@ -292,7 +300,18 @@ export async function runSyncPipeline(
   };
   const catalogReason = resolvedPhases.catalogReason;
 
-  const results = await deps.fetchSources(phases);
+  const liveNseSymbols: LiveNseSymbolTarget[] = baseList
+    .filter(
+      (item) =>
+        Boolean(item.nseSymbol && item.nseSymbol.trim()) &&
+        computeIpoStatus(item, nowMs, item.status) === "LIVE"
+    )
+    .map((item) => ({
+      symbol: item.nseSymbol!.trim(),
+      companyName: item.companyName
+    }));
+
+  const results = await deps.fetchSources(phases, { liveNseSymbols });
   const sourcesOk = results.filter((r) => r.ok).map((r) => r.sourceName).sort();
   const sourcesFailed = results
     .filter((r) => !r.ok)
@@ -384,19 +403,37 @@ export async function runSyncPipeline(
   // 2 & 3. Full selection when runCatalog is true; incremental in-place patch when runCatalog is false
   const mergeResult = phases.runCatalog
     ? mergeIpoCatalogWithStats(baseList, allIpoRecords, allSubRecords, nowMs, maxIpos)
-    : {
-        ...patchCatalogWithIncrementalUpdates(baseList, allIpoRecords, allSubRecords, nowMs, maxIpos),
-        conflicts: []
-      };
+    : patchCatalogWithIncrementalUpdates(baseList, allIpoRecords, allSubRecords, nowMs, maxIpos);
   const nextIpos = mergeResult.ipos;
   const selectionStats = mergeResult.stats;
 
-  // Log any field/date conflicts resolved by priority (NSE > InvestorGain > IPOWatch)
+  // Log any field/date/subscription conflicts resolved by priority (NSE > InvestorGain > IPOWatch)
   for (const conflict of mergeResult.conflicts) {
     log(
       JSON.stringify({
         event: "merge_conflict",
         ...conflict
+      })
+    );
+  }
+
+  // Per-run subscription summary log: rows parsed, rows matched, and category coverage counts
+  if (phases.runSubscription || allSubRecords.length > 0) {
+    log(
+      JSON.stringify({
+        event: "subscription_summary",
+        runMode,
+        runSubscription: phases.runSubscription,
+        rowsParsed: allSubRecords.length,
+        rowsMatched: mergeResult.subscriptionRowsMatched,
+        coverage: {
+          totalSubX: selectionStats.fieldCoverage.totalSubX,
+          qibSubX: selectionStats.fieldCoverage.qibSubX,
+          sNiiSubX: selectionStats.fieldCoverage.sNiiSubX,
+          bNiiSubX: selectionStats.fieldCoverage.bNiiSubX,
+          niiSubX: selectionStats.fieldCoverage.niiSubX,
+          retailSubX: selectionStats.fieldCoverage.retailSubX
+        }
       })
     );
   }

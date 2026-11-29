@@ -21,6 +21,8 @@ import {
   trimBundleToByteLimit
 } from "../src/merge.js";
 import { areSameCompany, tokenizeCompanyName } from "../src/normalize.js";
+import type { PoliteHttpClient } from "../src/http.js";
+import { probeNseBidDetailsForLiveIpos } from "../src/sources.js";
 import {
   CATALOG_STALE_WINDOW_MS,
   formatSourceDiagnostic,
@@ -66,6 +68,7 @@ function makeExistingItem(overrides: Partial<IpoBundleItem> = {}): IpoBundleItem
     qibSubX: 10.2,
     bNiiSubX: 15.1,
     sNiiSubX: 8.4,
+    niiSubX: 11.5,
     retailSubX: 3.9,
     employeeSubX: 1.1,
     totalSubX: 7.8,
@@ -985,9 +988,11 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
         closeDate: 2,
         allotmentDate: 1,
         listingDate: 1,
+        totalSubX: 1,
         qibSubX: 1,
         bNiiSubX: 1,
         sNiiSubX: 1,
+        niiSubX: 0,
         retailSubX: 1
       },
       source: {
@@ -2074,6 +2079,254 @@ describe("Catalog trigger rules, lastCatalogRunAt persistence, RUN_MODE env, and
 
     expect(summary.sourceErrors).toEqual(expectedDiagnostics);
     expect(store.meta?.sourceErrors).toEqual(expectedDiagnostics);
+  });
+});
+
+describe("InvestorGain primary subscription merge, NSE >10% conflict, and summary logging", () => {
+  it("prefers NSE over InvestorGain, logs merge_conflict only when differing by >10%, never overwrites non-zero with 0/null, and stores InvestorGain subUpdatedAtMs", async () => {
+    const parsedIgTs = istDateToUtcMs(2026, 11, 27)! + (17 * 60 + 55) * 60 * 1000;
+    const baseFoodlink = makeExistingItem({
+      id: "foodlink-f-b-holdings-mainboard",
+      companyName: "Foodlink F&B Holdings Ltd",
+      normalizedKey: "foodlink f b holdings",
+      boardType: "MAINBOARD",
+      status: "LIVE",
+      openDate: istDateOffset(0),
+      closeDate: istDateOffset(3), // 30 Nov 2026 -> LIVE on 29 Nov 2026
+      listingDate: istDateOffset(6),
+      qibSubX: 2.5,
+      bNiiSubX: 0,
+      sNiiSubX: 0,
+      niiSubX: 0,
+      retailSubX: 0,
+      totalSubX: 0,
+      subUpdatedAtMs: 0,
+      nseSymbol: "FOODLINK"
+    });
+    const baseAirpro = makeExistingItem({
+      id: "airpro-technology-sme",
+      companyName: "Airpro Technology Ltd",
+      normalizedKey: "airpro technology",
+      boardType: "SME",
+      status: "LIVE",
+      openDate: istDateOffset(0),
+      closeDate: istDateOffset(4), // 01 Dec 2026 -> LIVE on 29 Nov 2026
+      listingDate: istDateOffset(7),
+      qibSubX: 0,
+      bNiiSubX: 0,
+      sNiiSubX: 0,
+      niiSubX: 0,
+      retailSubX: 0,
+      totalSubX: 0,
+      subUpdatedAtMs: 0
+    });
+
+    const store = new InMemorySyncStore();
+    store.bundle = {
+      version: 1,
+      updatedAt: "SERVER_TIMESTAMP",
+      lastSuccessAt: new Date(NOW_MS - 1_800_000).toISOString(),
+      sourcesOk: ["investorgain_gmp_html"],
+      sourcesFailed: [],
+      ipos: [baseFoodlink, baseAirpro]
+    };
+
+    const logs: string[] = [];
+    let capturedLiveSymbols: Array<{ symbol: string; companyName: string }> = [];
+
+    // Run in "subscription" mode on Sunday night (must still run regardless of day/time)
+    const sundayNightIst = istDateToUtcMs(2026, 11, 29)! + 22 * 60 * 60 * 1000;
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "subscription",
+      nowMs: sundayNightIst,
+      log: (line) => logs.push(line),
+      fetchSources: async (phases, context) => {
+        expect(phases).toEqual({
+          runCatalog: false,
+          runGmp: false,
+          runSubscription: true
+        });
+        capturedLiveSymbols = context?.liveNseSymbols ?? [];
+        return [
+          {
+            sourceName: "investorgain_subscription",
+            kind: "subscription",
+            ok: true,
+            ipoRecords: [],
+            subscriptionRecords: [
+              {
+                companyName: "Foodlink F&B Holdings",
+                boardType: "MAINBOARD",
+                source: "investorgain_subscription",
+                totalSubX: 1.49,
+                qibSubX: 0, // must NOT overwrite existing 2.5
+                sNiiSubX: 1.0,
+                bNiiSubX: 0.61,
+                niiSubX: 0.74,
+                retailSubX: 4.09,
+                subUpdatedAtMs: parsedIgTs
+              },
+              {
+                companyName: "Airpro Technology",
+                boardType: "SME",
+                source: "investorgain_subscription",
+                totalSubX: 0.8,
+                subUpdatedAtMs: parsedIgTs
+              },
+              {
+                companyName: "Unmatched Mystery IPO",
+                boardType: "MAINBOARD",
+                source: "investorgain_subscription",
+                totalSubX: 5.5,
+                subUpdatedAtMs: parsedIgTs
+              }
+            ]
+          },
+          {
+            sourceName: "nse_subscription",
+            kind: "subscription",
+            ok: true,
+            ipoRecords: [],
+            subscriptionRecords: [
+              {
+                companyName: "Foodlink F&B Holdings Limited",
+                boardType: "MAINBOARD",
+                source: "nse_subscription",
+                isAuthoritative: true,
+                nseSymbol: "FOODLINK",
+                // Differs from IG 1.49 by +20.8% (>10%) -> prefer NSE 1.80 & log conflict
+                totalSubX: 1.8,
+                // Differs from IG 4.09 by +2.7% (<=10%) -> prefer NSE 4.20, NO conflict
+                retailSubX: 4.2,
+                // NSE reports 0 while IG has 0.74 -> must NOT overwrite IG 0.74 with 0
+                niiSubX: 0,
+                subUpdatedAtMs: parsedIgTs
+              }
+            ]
+          }
+        ];
+      }
+    });
+
+    expect(summary.wroteBundle).toBe(true);
+    expect(capturedLiveSymbols).toEqual([
+      { symbol: "FOODLINK", companyName: "Foodlink F&B Holdings Ltd" }
+    ]);
+
+    const foodlink = store.bundle!.ipos.find((i) => i.id === "foodlink-f-b-holdings-mainboard")!;
+    expect(foodlink.totalSubX).toBe(1.8); // NSE preferred
+    expect(foodlink.retailSubX).toBe(4.2); // NSE preferred (<=10% diff, no conflict)
+    expect(foodlink.qibSubX).toBe(2.5); // Existing 2.5 never overwritten with 0
+    expect(foodlink.sNiiSubX).toBe(1.0); // From InvestorGain
+    expect(foodlink.bNiiSubX).toBe(0.61); // From InvestorGain
+    expect(foodlink.niiSubX).toBe(0.74); // From InvestorGain (not overwritten by NSE 0)
+    expect(foodlink.subUpdatedAtMs).toBe(parsedIgTs); // Parsed timestamp, not sundayNightIst
+
+    const airpro = store.bundle!.ipos.find((i) => i.id === "airpro-technology-sme")!;
+    expect(airpro.totalSubX).toBe(0.8);
+    expect(airpro.subUpdatedAtMs).toBe(parsedIgTs);
+
+    // Unmatched row recorded under droppedByReason.noCatalogMatch
+    expect(summary.selectionStats?.droppedByReason.noCatalogMatch).toBe(1);
+
+    // Exactly ONE merge_conflict logged (totalSubX >10% diff; retailSubX <=10% diff does NOT log)
+    const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    const conflictLogs = parsedLogs.filter((l) => l.event === "merge_conflict");
+    expect(conflictLogs).toHaveLength(1);
+    expect(conflictLogs[0]).toMatchObject({
+      event: "merge_conflict",
+      field: "totalSubX",
+      chosen: "1.8",
+      chosenSource: "nse_subscription"
+    });
+
+    // Per-run subscription_summary log has rowsParsed, rowsMatched, and all 6 coverage counts
+    const subSummaryLog = parsedLogs.find((l) => l.event === "subscription_summary");
+    expect(subSummaryLog).toEqual({
+      event: "subscription_summary",
+      runMode: "subscription",
+      runSubscription: true,
+      rowsParsed: 4,
+      rowsMatched: 3,
+      coverage: {
+        totalSubX: 2,
+        qibSubX: 1,
+        sNiiSubX: 1,
+        bNiiSubX: 1,
+        niiSubX: 1,
+        retailSubX: 1
+      }
+    });
+  });
+
+  it("runs subscription in 'all' mode on weekdays 10:00-18:00 IST and skips outside that window, while 'subscription' mode always runs", () => {
+    // Weekday 10:00 IST (Mon 30 Nov 2026 10:00 IST) -> true
+    const mon1000 = istDateToUtcMs(2026, 11, 30)! + 10 * 60 * 60 * 1000;
+    expect(resolvePhasesForRun("all", mon1000 - 10 * 60_000, mon1000, { storedIpoCount: 15 }).runSubscription).toBe(true);
+
+    // Weekday 18:00 IST -> true
+    const mon1800 = istDateToUtcMs(2026, 11, 30)! + 18 * 60 * 60 * 1000;
+    expect(resolvePhasesForRun("all", mon1800 - 10 * 60_000, mon1800, { storedIpoCount: 15 }).runSubscription).toBe(true);
+
+    // Weekday 09:59 IST -> false in "all" mode, true in "subscription" mode
+    const mon0959 = istDateToUtcMs(2026, 11, 30)! + (9 * 60 + 59) * 60 * 1000;
+    expect(resolvePhasesForRun("all", mon0959 - 10 * 60_000, mon0959, { storedIpoCount: 15 }).runSubscription).toBe(false);
+    expect(resolvePhasesForRun("subscription", mon0959 - 10 * 60_000, mon0959, { storedIpoCount: 15 }).runSubscription).toBe(true);
+
+    // Sunday 14:00 IST -> false in "all" mode, true in "subscription" mode
+    const sun1400 = istDateToUtcMs(2026, 11, 29)! + 14 * 60 * 60 * 1000;
+    expect(resolvePhasesForRun("all", sun1400 - 10 * 60_000, sun1400, { storedIpoCount: 15 }).runSubscription).toBe(false);
+    expect(resolvePhasesForRun("subscription", sun1400 - 10 * 60_000, sun1400, { storedIpoCount: 15 }).runSubscription).toBe(true);
+  });
+
+  it("probes GET /api/ipo-bid-details?symbol=<SYMBOL> for LIVE NSE IPOs and logs HTTP status and category names", async () => {
+    const requestedUrls: string[] = [];
+    const logs: string[] = [];
+
+    const stubClient = {
+      fetchNseJson: async (url: string) => {
+        requestedUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            dataList: [
+              { category: "Qualified Institutional Buyers (QIBs)", noOfTime: "1.00" },
+              { category: "Non Institutional Investors", noOfTime: "0.74" },
+              { category: "Retail Individual Investors (RIIs)", noOfTime: "4.09" }
+            ]
+          })
+        };
+      }
+    } as unknown as PoliteHttpClient;
+
+    await probeNseBidDetailsForLiveIpos(
+      stubClient,
+      [
+        { symbol: "FOODLINK", companyName: "Foodlink F&B Holdings Ltd" },
+        { symbol: "foodlink", companyName: "Foodlink F&B Holdings Ltd" } // duplicate must be deduped
+      ],
+      (line) => logs.push(line)
+    );
+
+    expect(requestedUrls).toEqual([
+      "https://www.nseindia.com/api/ipo-bid-details?symbol=FOODLINK"
+    ]);
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0])).toEqual({
+      event: "nse_bid_details_probe",
+      symbol: "FOODLINK",
+      companyName: "Foodlink F&B Holdings Ltd",
+      httpStatus: 200,
+      ok: true,
+      categories: [
+        "Qualified Institutional Buyers (QIBs)",
+        "Non Institutional Investors",
+        "Retail Individual Investors (RIIs)"
+      ]
+    });
   });
 });
 

@@ -23,6 +23,7 @@ export interface IpoBundleItem {
   qibSubX: number;
   bNiiSubX: number;
   sNiiSubX: number;
+  niiSubX: number;
   retailSubX: number;
   employeeSubX: number;
   totalSubX: number;
@@ -30,6 +31,7 @@ export interface IpoBundleItem {
   registrarName: string;
   registrarUrl: string;
   sources: string[];
+  nseSymbol?: string;
   lastSeenAtMs?: number;
 }
 
@@ -56,9 +58,11 @@ export interface FieldCoverageCounts {
   closeDate: number;
   allotmentDate: number;
   listingDate: number;
+  totalSubX: number;
   qibSubX: number;
   bNiiSubX: number;
   sNiiSubX: number;
+  niiSubX: number;
   retailSubX: number;
 }
 
@@ -124,6 +128,8 @@ export interface RawIpoRecord {
   isWithdrawn?: boolean;
   /** Optional provider-reported status hint. */
   statusHint?: IpoStatus;
+  /** Exchange symbol (e.g. NSE symbol from ipo-current-issue). */
+  nseSymbol?: string;
   openDate?: string;
   closeDate?: string;
   allotmentDate?: string;
@@ -143,13 +149,23 @@ export interface RawSubscriptionRecord {
   boardType: BoardType;
   source: string;
   isAuthoritative?: boolean;
+  nseSymbol?: string;
   qibSubX?: number;
   bNiiSubX?: number;
   sNiiSubX?: number;
+  niiSubX?: number;
   retailSubX?: number;
   employeeSubX?: number;
   totalSubX?: number;
+  issueSizeCr?: number;
+  priceHigh?: number;
+  closeDate?: string;
   subUpdatedAtMs: number;
+}
+
+export interface LiveNseSymbolTarget {
+  symbol: string;
+  companyName: string;
 }
 
 export interface MergeConflict {
@@ -161,7 +177,14 @@ export interface MergeConflict {
     | "allotmentDate"
     | "listingDate"
     | "priceBand"
-    | "lotSize";
+    | "lotSize"
+    | "totalSubX"
+    | "qibSubX"
+    | "sNiiSubX"
+    | "bNiiSubX"
+    | "niiSubX"
+    | "retailSubX"
+    | "employeeSubX";
   chosen: string;
   chosenSource: string;
   candidates: Array<{ source: string; value: string }>;

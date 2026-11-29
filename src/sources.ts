@@ -1,19 +1,20 @@
-import { getInvestorGainDateParams } from "./dates.js";
+import { computeIpoStatus, getInvestorGainDateParams } from "./dates.js";
 import { GeminiFallbackExtractor } from "./geminiFallback.js";
 import { HttpResponseResult, PoliteHttpClient } from "./http.js";
 import {
   hasHtmlTable,
-  parseHtmlSubscriptionTables,
   parseInvestorGainGmpHtml,
+  parseInvestorGainSubscriptionHtml,
   parseIpoWatchGmpPageHtml,
   parseIpoWatchUpcomingHtml
 } from "./parsers/htmlTables.js";
+import { parseInvestorGainJson } from "./parsers/investorgain.js";
 import {
-  parseInvestorGainJson,
-  parseInvestorGainSubscriptionJson
-} from "./parsers/investorgain.js";
-import { parseNseIpoJson, parseNseSubscriptionJson } from "./parsers/nse.js";
-import type { BoardType, SourceFetchResult } from "./types.js";
+  extractNseBidDetailCategories,
+  parseNseIpoJson,
+  parseNseSubscriptionJson
+} from "./parsers/nse.js";
+import type { LiveNseSymbolTarget, SourceFetchResult } from "./types.js";
 import {
   filterValidIpoRecords,
   filterValidSubscriptionRecords
@@ -28,8 +29,12 @@ export interface SyncPhases {
 export const IPOWATCH_UPCOMING_URL = "https://ipowatch.in/upcoming-ipo-list/";
 export const IPOWATCH_GMP_URL = "https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/";
 export const INVESTORGAIN_GMP_HTML_URL = "https://www.investorgain.com/report/live-ipo-gmp/331/";
+export const INVESTORGAIN_SUBSCRIPTION_HTML_URL =
+  "https://www.investorgain.com/report/ipo-subscription-live/333/";
 export const NSE_CURRENT_URL = "https://www.nseindia.com/api/ipo-current-issue";
 export const NSE_UPCOMING_URL = "https://www.nseindia.com/api/ipo-upcoming";
+export const NSE_BID_DETAILS_URL_PREFIX =
+  "https://www.nseindia.com/api/ipo-bid-details?symbol=";
 
 interface SourceTask {
   sourceName: string;
@@ -253,19 +258,18 @@ function buildInvestorGainGmpHtmlTask(
   };
 }
 
-function buildHtmlSubTask(
+function buildInvestorGainSubscriptionHtmlTask(
   client: PoliteHttpClient,
   gemini: GeminiFallbackExtractor,
-  sourceName: string,
-  url: string,
-  defaultBoardType: BoardType,
-  nowMs: number
+  nowMs: number,
+  log: (line: string) => void = console.log
 ): SourceTask {
+  const sourceName = "investorgain_subscription";
   return {
     sourceName,
     kind: "subscription",
     run: async (): Promise<SourceFetchResult> => {
-      const res = await client.fetchText(url);
+      const res = await client.fetchText(INVESTORGAIN_SUBSCRIPTION_HTML_URL);
       if (!res.ok || !res.body.trim()) {
         return {
           sourceName,
@@ -278,7 +282,7 @@ function buildHtmlSubTask(
         };
       }
 
-      const raw = parseHtmlSubscriptionTables(res.body, sourceName, defaultBoardType, nowMs);
+      const raw = parseInvestorGainSubscriptionHtml(res.body, sourceName, nowMs, log);
       let valid = filterValidSubscriptionRecords(raw).valid;
       let usedGeminiFallback = false;
 
@@ -287,7 +291,7 @@ function buildHtmlSubTask(
         const geminiRows = await gemini.extractSubscriptionsFromHtml(
           res.body,
           sourceName,
-          defaultBoardType,
+          "MAINBOARD",
           nowMs
         );
         if (geminiRows.length > 0) {
@@ -377,58 +381,53 @@ function buildInvestorGainJsonTask(
   };
 }
 
-function buildInvestorGainSubTask(
+/**
+ * Diagnostic probe for NSE's category-wise bid details endpoint:
+ *   GET https://www.nseindia.com/api/ipo-bid-details?symbol=<SYMBOL>
+ * Uses the exact same NSE warm-up and headers as `nse_current` and logs HTTP status + category names.
+ */
+export async function probeNseBidDetailsForLiveIpos(
   client: PoliteHttpClient,
-  sourceName: string,
-  url: string,
-  nowMs: number
-): SourceTask {
-  return {
-    sourceName,
-    kind: "subscription",
-    run: async (): Promise<SourceFetchResult> => {
-      const res = await client.fetchText(url, {
-        headers: {
-          Accept: "application/json,text/plain,*/*",
-          Referer: "https://www.investorgain.com/"
-        }
-      });
-      if (!res.ok || !res.body.trim()) {
-        return {
-          sourceName,
-          kind: "subscription",
-          ok: false,
-          httpStatus: res.status,
-          ipoRecords: [],
-          subscriptionRecords: [],
-          error: res.error ?? `Empty response (HTTP ${res.status})`
-        };
-      }
+  targets: LiveNseSymbolTarget[],
+  log: (line: string) => void = console.log
+): Promise<void> {
+  const uniqueBySymbol = new Map<string, LiveNseSymbolTarget>();
+  for (const target of targets) {
+    const sym = target.symbol.trim().toUpperCase();
+    if (!sym || uniqueBySymbol.has(sym)) continue;
+    uniqueBySymbol.set(sym, { symbol: sym, companyName: target.companyName });
+  }
 
-      const raw = parseInvestorGainSubscriptionJson(res.body, sourceName, nowMs);
-      const valid = filterValidSubscriptionRecords(raw).valid;
-      if (valid.length === 0) {
-        return {
-          sourceName,
-          kind: "subscription",
-          ok: false,
+  for (const target of uniqueBySymbol.values()) {
+    const url = `${NSE_BID_DETAILS_URL_PREFIX}${encodeURIComponent(target.symbol)}`;
+    try {
+      const res = await client.fetchNseJson(url);
+      const categories = res.ok ? extractNseBidDetailCategories(res.body) : [];
+      log(
+        JSON.stringify({
+          event: "nse_bid_details_probe",
+          symbol: target.symbol,
+          companyName: target.companyName,
           httpStatus: res.status,
-          ipoRecords: [],
-          subscriptionRecords: [],
-          error: "Parsed 0 valid subscription rows from InvestorGain JSON"
-        };
-      }
-
-      return {
-        sourceName,
-        kind: "subscription",
-        ok: true,
-        httpStatus: res.status,
-        ipoRecords: [],
-        subscriptionRecords: valid
-      };
+          ok: res.ok,
+          categories
+        })
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log(
+        JSON.stringify({
+          event: "nse_bid_details_probe",
+          symbol: target.symbol,
+          companyName: target.companyName,
+          httpStatus: 0,
+          ok: false,
+          categories: [],
+          error: message.slice(0, 80)
+        })
+      );
     }
-  };
+  }
 }
 
 function buildNseTask(
@@ -523,7 +522,8 @@ export async function fetchAllEnabledSources(
   gemini: GeminiFallbackExtractor,
   phases: SyncPhases,
   nowMs: number = Date.now(),
-  log: (line: string) => void = console.log
+  log: (line: string) => void = console.log,
+  liveNseSymbols: LiveNseSymbolTarget[] = []
 ): Promise<SourceFetchResult[]> {
   const ig = getInvestorGainDateParams(nowMs);
   const ts = Math.floor(nowMs / 1000);
@@ -600,27 +600,17 @@ export async function fetchAllEnabledSources(
   }
 
   if (phases.runSubscription) {
+    // Primary: InvestorGain live subscription HTML table (report 333).
+    // Secondary: NSE current issue subscription.
+    // Note: ipowatch_subscription is removed because its page has zero tables.
     tasks.push(
-      buildInvestorGainSubTask(
-        client,
-        "investorgain_subscription",
-        `https://webnodejs.investorgain.com/cloud/report/data-read/333/1/${ig.mm}/${ig.yyyy}/${ig.fy}/0/all?search=&v=1&_ts=${ts}`,
-        nowMs
-      ),
-      buildHtmlSubTask(
-        client,
-        gemini,
-        "ipowatch_subscription",
-        "https://ipowatch.in/ipo-subscription-status-today/",
-        "MAINBOARD",
-        nowMs
-      ),
+      buildInvestorGainSubscriptionHtmlTask(client, gemini, nowMs, log),
       buildNseTask(client, "nse_subscription", "subscription", NSE_CURRENT_URL, nowMs, log)
     );
   }
 
   const settled = await Promise.allSettled(tasks.map((t) => t.run()));
-  return settled.map((result, idx) => {
+  const results: SourceFetchResult[] = settled.map((result, idx) => {
     const task = tasks[idx];
     if (result.status === "fulfilled") {
       return result.value;
@@ -636,4 +626,42 @@ export async function fetchAllEnabledSources(
       error: errMsg
     };
   });
+
+  // Diagnostic probe: for each LIVE IPO with an NSE symbol, try GET /api/ipo-bid-details?symbol=<SYMBOL>
+  if (phases.runSubscription) {
+    const probeTargets: LiveNseSymbolTarget[] = [...liveNseSymbols];
+    for (const r of results) {
+      if (!r.ok) continue;
+      if (r.sourceName === "nse_current") {
+        for (const ipo of r.ipoRecords) {
+          if (!ipo.nseSymbol) continue;
+          const status = computeIpoStatus(
+            {
+              openDate: ipo.openDate ?? "",
+              closeDate: ipo.closeDate ?? "",
+              listingDate: ipo.listingDate ?? ""
+            },
+            nowMs,
+            ipo.statusHint
+          );
+          if (status === "LIVE") {
+            probeTargets.push({ symbol: ipo.nseSymbol, companyName: ipo.companyName });
+          }
+        }
+      }
+      if (r.sourceName === "nse_subscription") {
+        for (const sub of r.subscriptionRecords) {
+          if (sub.nseSymbol) {
+            probeTargets.push({ symbol: sub.nseSymbol, companyName: sub.companyName });
+          }
+        }
+      }
+    }
+
+    if (probeTargets.length > 0) {
+      await probeNseBidDetailsForLiveIpos(client, probeTargets, log);
+    }
+  }
+
+  return results;
 }

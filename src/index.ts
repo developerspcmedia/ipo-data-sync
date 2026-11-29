@@ -33,7 +33,15 @@ async function main(): Promise<void> {
     runMode,
     isManualDispatch: manualDispatch,
     nowMs,
-    fetchSources: (phases) => fetchAllEnabledSources(httpClient, gemini, phases, nowMs),
+    fetchSources: (phases, context) =>
+      fetchAllEnabledSources(
+        httpClient,
+        gemini,
+        phases,
+        nowMs,
+        console.log,
+        context?.liveNseSymbols ?? []
+      ),
     getGeminiCallsUsed: () => gemini.getCallsUsed()
   });
 

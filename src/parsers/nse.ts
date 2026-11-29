@@ -51,6 +51,11 @@ function mapNseStatus(rawStatus: string): IpoStatus | undefined {
   return undefined;
 }
 
+function sanitizeNseSymbol(raw: string): string | undefined {
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9&\-_]/g, "");
+  return cleaned.length >= 2 ? cleaned : undefined;
+}
+
 /**
  * Ported from Android LiveGmpRepository.parseNseIpoJson.
  * Marks records with isAuthoritative = true (NSE exchange authority).
@@ -121,6 +126,7 @@ export function parseNseIpoJson(
     const rawStatus = asStr(row.status);
     const statusHint = mapNseStatus(rawStatus);
     const isWithdrawn = isWithdrawnOrCancelled(rawName, rawStatus) || undefined;
+    const nseSymbol = sanitizeNseSymbol(asStr(row.symbol));
 
     results.push({
       companyName,
@@ -129,6 +135,7 @@ export function parseNseIpoJson(
       isAuthoritative: true,
       isWithdrawn,
       statusHint,
+      nseSymbol,
       openDate,
       closeDate,
       listingDate,
@@ -168,9 +175,10 @@ export function parseNseSubscriptionJson(
     const boardType = detectBoardType(rawName, series, "MAINBOARD");
 
     const qibSubX = parseSubscriptionX(asStr(row.qib) || asStr(row.qibSubX));
-    const bNiiSubX = parseSubscriptionX(
-      asStr(row.bNii) || asStr(row.bnii) || asStr(row.nii) || asStr(row.hni)
-    );
+    const explicitBNii = parseSubscriptionX(asStr(row.bNii) || asStr(row.bnii));
+    const combinedNii = parseSubscriptionX(asStr(row.nii) || asStr(row.hni));
+    const bNiiSubX = explicitBNii ?? combinedNii;
+    const niiSubX = combinedNii;
     const sNiiSubX = parseSubscriptionX(asStr(row.sNii) || asStr(row.snii));
     const retailSubX = parseSubscriptionX(
       asStr(row.retail) || asStr(row.rii) || asStr(row.retailSubX)
@@ -179,11 +187,13 @@ export function parseNseSubscriptionJson(
     const totalSubX = parseSubscriptionX(
       asStr(row.noOfTime) || asStr(row.total) || asStr(row.totalSubX)
     );
+    const nseSymbol = sanitizeNseSymbol(asStr(row.symbol));
 
     if (
       qibSubX === undefined &&
       bNiiSubX === undefined &&
       sNiiSubX === undefined &&
+      niiSubX === undefined &&
       retailSubX === undefined &&
       employeeSubX === undefined &&
       totalSubX === undefined
@@ -196,9 +206,11 @@ export function parseNseSubscriptionJson(
       boardType,
       source: sourceName,
       isAuthoritative: true,
+      nseSymbol,
       qibSubX,
       bNiiSubX,
       sNiiSubX,
+      niiSubX,
       retailSubX,
       employeeSubX,
       totalSubX,
@@ -207,4 +219,61 @@ export function parseNseSubscriptionJson(
   }
 
   return results;
+}
+
+/**
+ * Extracts sanitized category names from NSE's `GET /api/ipo-bid-details?symbol=<SYMBOL>` JSON response
+ * for diagnostic logging. Never returns raw HTML or secrets.
+ */
+export function extractNseBidDetailCategories(jsonText: string): string[] {
+  if (!jsonText.trim()) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return [];
+  }
+
+  const arraysToScan: unknown[][] = [];
+  const collectArrays = (node: unknown, depth: number): void => {
+    if (depth > 3 || node === null || node === undefined) return;
+    if (Array.isArray(node)) {
+      arraysToScan.push(node);
+      return;
+    }
+    if (typeof node === "object") {
+      const obj = node as Record<string, unknown>;
+      for (const val of Object.values(obj)) {
+        if (Array.isArray(val) || (typeof val === "object" && val !== null)) {
+          collectArrays(val, depth + 1);
+        }
+      }
+    }
+  };
+
+  collectArrays(parsed, 0);
+
+  const seen = new Set<string>();
+  const categories: string[] = [];
+
+  for (const arr of arraysToScan) {
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const rawCat =
+        asStr(row.category) ||
+        asStr(row.categoryName) ||
+        asStr(row.catName) ||
+        asStr(row.investorCategory) ||
+        asStr(row.description) ||
+        asStr(row.name);
+      const cleaned = rawCat.replace(/\s+/g, " ").trim().slice(0, 80);
+      if (cleaned && !seen.has(cleaned.toLowerCase())) {
+        seen.add(cleaned.toLowerCase());
+        categories.push(cleaned);
+      }
+    }
+  }
+
+  return categories;
 }

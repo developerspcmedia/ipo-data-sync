@@ -43,6 +43,7 @@ export const RECENTLY_LISTED_WINDOW_DAYS = 14;
 export const LAST_SEEN_MERGE_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const MAX_BUNDLE_BYTES = 900 * 1024; // 900 KB strict cap
 export const GMP_DISAGREEMENT_THRESHOLD = 0.30; // 30%
+export const SUBSCRIPTION_CONFLICT_THRESHOLD = 0.10; // 10%
 
 /**
  * Parses MAX_IPOS from an env/config value, falling back to DEFAULT_MAX_IPOS (20).
@@ -315,6 +316,7 @@ function createEmptyItem(
     qibSubX: 0,
     bNiiSubX: 0,
     sNiiSubX: 0,
+    niiSubX: 0,
     retailSubX: 0,
     employeeSubX: 0,
     totalSubX: 0,
@@ -353,47 +355,110 @@ function canMergeFromExisting(
   return ageMs >= -5 * 60 * 1000 && ageMs <= LAST_SEEN_MERGE_WINDOW_MS;
 }
 
+type SubscriptionFieldKey =
+  | "totalSubX"
+  | "qibSubX"
+  | "sNiiSubX"
+  | "bNiiSubX"
+  | "niiSubX"
+  | "retailSubX"
+  | "employeeSubX";
+
 function mergeSubscriptionsIntoItem(
   item: IpoBundleItem,
   subRecords: RawSubscriptionRecord[],
-  nowMs: number
+  nowMs: number,
+  conflicts?: MergeConflict[]
 ): IpoBundleItem {
   if (subRecords.length === 0) return item;
   if (!isEligibleForSubscription(item, nowMs)) return item;
 
-  // Prefer authoritative (NSE) first, then most recently updated
+  // Prefer authoritative (NSE) first, then InvestorGain, then most recently updated
   const ordered = [...subRecords].sort((a, b) => {
-    const aAuth = isAuthoritativeSource(a.source, a.isAuthoritative) ? 1 : 0;
-    const bAuth = isAuthoritativeSource(b.source, b.isAuthoritative) ? 1 : 0;
-    if (aAuth !== bAuth) return bAuth - aAuth;
+    const aPriority = getSourcePriority(a.source, a.isAuthoritative);
+    const bPriority = getSourcePriority(b.source, b.isAuthoritative);
+    if (aPriority !== bPriority) return aPriority - bPriority;
     return b.subUpdatedAtMs - a.subUpdatedAtMs;
   });
 
   const pickSub = (
+    field: SubscriptionFieldKey,
     extractor: (r: RawSubscriptionRecord) => number | undefined,
     existingVal: number
   ): number => {
+    // Find best valid NSE value and best valid InvestorGain value for >10% conflict check
+    const validCandidates: Array<{ rec: RawSubscriptionRecord; val: number; family: string }> = [];
     for (const rec of ordered) {
       const val = extractor(rec);
       if (val !== undefined && isValidSubscriptionValue(val)) {
-        // Never overwrite a positive existing subscription with 0
-        if (val === 0 && existingVal > 0) continue;
-        return val;
+        validCandidates.push({ rec, val, family: getSourceFamily(rec.source) });
       }
     }
-    return existingVal;
+
+    if (validCandidates.length === 0) {
+      return existingVal;
+    }
+
+    const nseCand = validCandidates.find((c) => c.family === "nse" || c.rec.isAuthoritative);
+    const igCand = validCandidates.find((c) => c.family === "investorgain");
+
+    // Choose winning candidate: prefer NSE > InvestorGain > other, NEVER overwriting good non-zero with 0
+    let winner: { rec: RawSubscriptionRecord; val: number; family: string } | undefined;
+    for (const cand of validCandidates) {
+      // Skip 0 if existing value is already positive
+      if (cand.val === 0 && existingVal > 0) continue;
+      // Skip 0 if another valid source (e.g., InvestorGain) reports a non-zero value
+      if (cand.val === 0 && validCandidates.some((other) => other.val > 0)) continue;
+      winner = cand;
+      break;
+    }
+
+    if (!winner) {
+      return existingVal;
+    }
+
+    // Log conflict if NSE and InvestorGain both gave valid values and differ by > 10%
+    if (nseCand && igCand && winner === nseCand) {
+      const igVal = igCand.val;
+      const nseVal = nseCand.val;
+      const differsOver10Pct =
+        igVal === 0
+          ? nseVal !== 0
+          : Math.abs(nseVal - igVal) / Math.abs(igVal) > SUBSCRIPTION_CONFLICT_THRESHOLD;
+
+      if (differsOver10Pct && conflicts) {
+        conflicts.push({
+          id: item.id,
+          companyName: item.companyName,
+          field,
+          chosen: String(nseVal),
+          chosenSource: nseCand.rec.source,
+          candidates: [
+            { source: nseCand.rec.source, value: String(nseVal) },
+            { source: igCand.rec.source, value: String(igVal) }
+          ]
+        });
+      }
+    }
+
+    return winner.val;
   };
 
-  const qibSubX = pickSub((r) => r.qibSubX, item.qibSubX);
-  const bNiiSubX = pickSub((r) => r.bNiiSubX, item.bNiiSubX);
-  const sNiiSubX = pickSub((r) => r.sNiiSubX, item.sNiiSubX);
-  const retailSubX = pickSub((r) => r.retailSubX, item.retailSubX);
-  const employeeSubX = pickSub((r) => r.employeeSubX, item.employeeSubX);
-  const totalSubX = pickSub((r) => r.totalSubX, item.totalSubX);
+  const qibSubX = pickSub("qibSubX", (r) => r.qibSubX, item.qibSubX);
+  const bNiiSubX = pickSub("bNiiSubX", (r) => r.bNiiSubX, item.bNiiSubX);
+  const sNiiSubX = pickSub("sNiiSubX", (r) => r.sNiiSubX, item.sNiiSubX);
+  const niiSubX = pickSub("niiSubX", (r) => r.niiSubX, item.niiSubX ?? 0);
+  const retailSubX = pickSub("retailSubX", (r) => r.retailSubX, item.retailSubX);
+  const employeeSubX = pickSub("employeeSubX", (r) => r.employeeSubX, item.employeeSubX);
+  const totalSubX = pickSub("totalSubX", (r) => r.totalSubX, item.totalSubX);
   const latestSubTs = Math.max(
     item.subUpdatedAtMs,
     ...ordered.map((r) => r.subUpdatedAtMs)
   );
+
+  const nseSymbol =
+    item.nseSymbol ||
+    ordered.find((r) => r.nseSymbol && r.nseSymbol.trim().length > 0)?.nseSymbol;
 
   const mergedSources = Array.from(
     new Set([...item.sources, ...ordered.map((r) => r.source)])
@@ -401,9 +466,11 @@ function mergeSubscriptionsIntoItem(
 
   return {
     ...item,
+    ...(nseSymbol ? { nseSymbol } : {}),
     qibSubX,
     bNiiSubX,
     sNiiSubX,
+    niiSubX,
     retailSubX,
     employeeSubX,
     totalSubX,
@@ -456,12 +523,16 @@ function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): IpoBundl
     qibSubX: primary.qibSubX > 0 ? primary.qibSubX : secondary.qibSubX,
     bNiiSubX: primary.bNiiSubX > 0 ? primary.bNiiSubX : secondary.bNiiSubX,
     sNiiSubX: primary.sNiiSubX > 0 ? primary.sNiiSubX : secondary.sNiiSubX,
+    niiSubX: (primary.niiSubX ?? 0) > 0 ? primary.niiSubX ?? 0 : secondary.niiSubX ?? 0,
     retailSubX: primary.retailSubX > 0 ? primary.retailSubX : secondary.retailSubX,
     employeeSubX: primary.employeeSubX > 0 ? primary.employeeSubX : secondary.employeeSubX,
     totalSubX: primary.totalSubX > 0 ? primary.totalSubX : secondary.totalSubX,
     subUpdatedAtMs: Math.max(primary.subUpdatedAtMs, secondary.subUpdatedAtMs),
     registrarName: primary.registrarName || secondary.registrarName,
     registrarUrl: primary.registrarUrl || secondary.registrarUrl,
+    ...(primary.nseSymbol || secondary.nseSymbol
+      ? { nseSymbol: primary.nseSymbol || secondary.nseSymbol }
+      : {}),
     sources: Array.from(new Set([...primary.sources, ...secondary.sources])).sort(),
     lastSeenAtMs: Math.max(primary.lastSeenAtMs ?? 0, secondary.lastSeenAtMs ?? 0) || undefined
   };
@@ -474,7 +545,7 @@ function deduplicateBundleItems(items: IpoBundleItem[]): IpoBundleItem[] {
     if (idx >= 0) {
       deduped[idx] = mergeDuplicateBundleItems(deduped[idx], item);
     } else {
-      deduped.push({ ...item, sources: [...item.sources] });
+      deduped.push({ ...item, niiSubX: item.niiSubX ?? 0, sources: [...item.sources] });
     }
   }
   return deduped;
@@ -500,12 +571,14 @@ function canonicalItemPayload(item: IpoBundleItem): string {
     qibSubX: item.qibSubX,
     bNiiSubX: item.bNiiSubX,
     sNiiSubX: item.sNiiSubX,
+    niiSubX: item.niiSubX ?? 0,
     retailSubX: item.retailSubX,
     employeeSubX: item.employeeSubX,
     totalSubX: item.totalSubX,
     subUpdatedAtMs: item.subUpdatedAtMs,
     registrarName: item.registrarName,
     registrarUrl: item.registrarUrl,
+    nseSymbol: item.nseSymbol ?? "",
     sources: [...item.sources].sort()
   });
 }
@@ -545,9 +618,11 @@ export function computeSelectionStats(
     closeDate: 0,
     allotmentDate: 0,
     listingDate: 0,
+    totalSubX: 0,
     qibSubX: 0,
     bNiiSubX: 0,
     sNiiSubX: 0,
+    niiSubX: 0,
     retailSubX: 0
   };
 
@@ -559,9 +634,11 @@ export function computeSelectionStats(
     if (item.closeDate.trim().length > 0) fieldCoverage.closeDate += 1;
     if (item.allotmentDate.trim().length > 0) fieldCoverage.allotmentDate += 1;
     if (item.listingDate.trim().length > 0) fieldCoverage.listingDate += 1;
+    if (item.totalSubX > 0) fieldCoverage.totalSubX += 1;
     if (item.qibSubX > 0) fieldCoverage.qibSubX += 1;
     if (item.bNiiSubX > 0) fieldCoverage.bNiiSubX += 1;
     if (item.sNiiSubX > 0) fieldCoverage.sNiiSubX += 1;
+    if ((item.niiSubX ?? 0) > 0) fieldCoverage.niiSubX += 1;
     if (item.retailSubX > 0) fieldCoverage.retailSubX += 1;
   }
 
@@ -821,7 +898,12 @@ export function patchCatalogWithIncrementalUpdates(
   newSubRecords: RawSubscriptionRecord[],
   nowMs: number = Date.now(),
   maxIpos: number = parseMaxIpos(process.env.MAX_IPOS)
-): { ipos: IpoBundleItem[]; stats: SelectionStats } {
+): {
+  ipos: IpoBundleItem[];
+  stats: SelectionStats;
+  conflicts: MergeConflict[];
+  subscriptionRowsMatched: number;
+} {
   const effectiveCap = parseMaxIpos(maxIpos);
   const droppedByReason: DroppedByReason = {
     tooOld: 0,
@@ -832,9 +914,12 @@ export function patchCatalogWithIncrementalUpdates(
     overCap: 0,
     noCatalogMatch: 0
   };
+  const conflicts: MergeConflict[] = [];
+  let subscriptionRowsMatched = 0;
 
   const workingList: IpoBundleItem[] = baseItems.map((item) => ({
     ...item,
+    niiSubX: item.niiSubX ?? 0,
     sources: [...item.sources]
   }));
 
@@ -897,6 +982,7 @@ export function patchCatalogWithIncrementalUpdates(
       continue;
     }
 
+    subscriptionRowsMatched += 1;
     const bucket = matchedSubByIndex.get(idx);
     if (bucket) {
       bucket.push(sub);
@@ -941,7 +1027,7 @@ export function patchCatalogWithIncrementalUpdates(
 
     const subRecs = matchedSubByIndex.get(idx);
     if (subRecs && subRecs.length > 0) {
-      candidate = mergeSubscriptionsIntoItem(candidate, subRecs, nowMs);
+      candidate = mergeSubscriptionsIntoItem(candidate, subRecs, nowMs, conflicts);
     }
 
     const changed = canonicalItemPayload(candidate) !== canonicalItemPayload(original);
@@ -969,7 +1055,7 @@ export function patchCatalogWithIncrementalUpdates(
     droppedByReason,
     sourceCounts
   );
-  return { ipos: resultItems, stats };
+  return { ipos: resultItems, stats, conflicts, subscriptionRowsMatched };
 }
 
 /**
@@ -1041,12 +1127,14 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
       qibSubX: item.qibSubX,
       bNiiSubX: item.bNiiSubX,
       sNiiSubX: item.sNiiSubX,
+      niiSubX: item.niiSubX ?? 0,
       retailSubX: item.retailSubX,
       employeeSubX: item.employeeSubX,
       totalSubX: item.totalSubX,
       subUpdatedAtMs: item.subUpdatedAtMs,
       registrarName: item.registrarName,
       registrarUrl: item.registrarUrl,
+      nseSymbol: item.nseSymbol ?? "",
       sources: [...item.sources].sort()
     }));
 
@@ -1071,7 +1159,12 @@ export function mergeIpoCatalogWithStats(
   newSubRecords: RawSubscriptionRecord[],
   nowMs: number = Date.now(),
   maxIpos: number = parseMaxIpos(process.env.MAX_IPOS)
-): { ipos: IpoBundleItem[]; stats: SelectionStats; conflicts: MergeConflict[] } {
+): {
+  ipos: IpoBundleItem[];
+  stats: SelectionStats;
+  conflicts: MergeConflict[];
+  subscriptionRowsMatched: number;
+} {
   interface CompanyGroup {
     id: string;
     normalizedKey: string;
@@ -1203,6 +1296,7 @@ export function mergeIpoCatalogWithStats(
           ...freshExisting,
           id: makeIpoId(group.normalizedKey, group.boardType),
           normalizedKey: group.normalizedKey,
+          niiSubX: freshExisting.niiSubX ?? 0,
           sources: [...freshExisting.sources],
           lastSeenAtMs: nowMs
         }
@@ -1373,6 +1467,14 @@ export function mergeIpoCatalogWithStats(
       target.registrarUrl = regUrlRec.registrarUrl.trim();
     }
 
+    // Preserve NSE symbol when provided by NSE sources
+    const nseSymbolRec = group.records.find(
+      (r) => r.nseSymbol && r.nseSymbol.trim().length > 0
+    );
+    if (nseSymbolRec?.nseSymbol) {
+      target.nseSymbol = nseSymbolRec.nseSymbol.trim();
+    }
+
     // GMP merge (recency vs >30% median; never overwrite existing GMP when no source reported GMP)
     const resolvedGmp = resolveGmp(gmpObservations);
     if (resolvedGmp) {
@@ -1393,15 +1495,48 @@ export function mergeIpoCatalogWithStats(
     candidateItems.push(target);
   }
 
-  // Apply subscription records ONLY to LIVE or recently closed (<= 2 days) IPOs in the new selection
-  const withSubscriptions = candidateItems.map((item) => {
-    const matchingSubs = newSubRecords.filter((sub) =>
+  // Match subscription records to catalog items by normalized name + boardType.
+  // Unmatched rows go to droppedByReason.noCatalogMatch.
+  const matchedSubByCandidate = new Map<number, RawSubscriptionRecord[]>();
+  let subscriptionRowsMatched = 0;
+
+  for (const sub of newSubRecords) {
+    const cleanedName = cleanCompanyName(sub.companyName);
+    const normalizedKey = normalizeCompanyKey(cleanedName);
+    if (
+      isPlaceholderCompanyName(sub.companyName) ||
+      isPlaceholderCompanyName(cleanedName) ||
+      !normalizedKey
+    ) {
+      preDropped.placeholder = (preDropped.placeholder ?? 0) + 1;
+      continue;
+    }
+
+    const idx = candidateItems.findIndex((item) =>
       areSameCompany(item, {
-        companyName: sub.companyName,
+        companyName: cleanedName,
+        normalizedKey,
         boardType: sub.boardType
       })
     );
-    return mergeSubscriptionsIntoItem(item, matchingSubs, nowMs);
+    if (idx < 0) {
+      preDropped.noCatalogMatch = (preDropped.noCatalogMatch ?? 0) + 1;
+      continue;
+    }
+
+    subscriptionRowsMatched += 1;
+    const bucket = matchedSubByCandidate.get(idx);
+    if (bucket) {
+      bucket.push(sub);
+    } else {
+      matchedSubByCandidate.set(idx, [sub]);
+    }
+  }
+
+  // Apply subscription records ONLY to LIVE or recently closed (<= 2 days) IPOs in the new selection
+  const withSubscriptions = candidateItems.map((item, idx) => {
+    const matchingSubs = matchedSubByCandidate.get(idx) ?? [];
+    return mergeSubscriptionsIntoItem(item, matchingSubs, nowMs, conflicts);
   });
 
   const selection = selectRelevantIpos(withSubscriptions, nowMs, maxIpos, preDropped);
@@ -1431,7 +1566,7 @@ export function mergeIpoCatalogWithStats(
     }
   };
 
-  return { ipos: selection.ipos, stats, conflicts };
+  return { ipos: selection.ipos, stats, conflicts, subscriptionRowsMatched };
 }
 
 /**

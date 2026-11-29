@@ -40,6 +40,14 @@ export interface DroppedByReason {
   placeholder: number;
   withdrawn: number;
   overCap: number;
+  noCatalogMatch: number;
+}
+
+export interface ItemSourceCounts {
+  newlySelected: number;
+  carriedOverUnchanged: number;
+  updated: number;
+  dropped: number;
 }
 
 export interface FieldCoverageCounts {
@@ -62,6 +70,7 @@ export interface SelectionStats {
   byBoardType: Record<BoardType, number>;
   droppedByReason: DroppedByReason;
   fieldCoverage: FieldCoverageCounts;
+  source: ItemSourceCounts;
 }
 
 export interface IpoLiveBundleDoc {
@@ -73,12 +82,21 @@ export interface IpoLiveBundleDoc {
   ipos: IpoBundleItem[];
 }
 
+export interface DataLossGuardRecord {
+  event: "sync_aborted_data_loss_guard";
+  existingCount: number;
+  newCount: number;
+  atMs: number;
+}
+
 export interface IpoLiveMetaDoc {
   updatedAt: unknown;
   lastRunMode: RunMode;
   sourcesOk: string[];
   sourcesFailed: string[];
   lastError?: string;
+  lastEvent?: string;
+  lastDataLossGuard?: DataLossGuardRecord;
   lastCatalogSyncAtMs?: number;
   lastBundleHash?: string;
   geminiCallsUsed?: number;

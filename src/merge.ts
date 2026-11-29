@@ -23,6 +23,7 @@ import type {
   IpoBundleItem,
   IpoLiveBundleDoc,
   IpoStatus,
+  ItemSourceCounts,
   RawIpoRecord,
   RawSubscriptionRecord,
   SelectionStats
@@ -393,11 +394,54 @@ function deduplicateBundleItems(items: IpoBundleItem[]): IpoBundleItem[] {
   return deduped;
 }
 
+function canonicalItemPayload(item: IpoBundleItem): string {
+  return JSON.stringify({
+    id: item.id,
+    companyName: item.companyName,
+    normalizedKey: item.normalizedKey,
+    boardType: item.boardType,
+    status: item.status,
+    openDate: item.openDate,
+    closeDate: item.closeDate,
+    allotmentDate: item.allotmentDate,
+    listingDate: item.listingDate,
+    priceLow: item.priceLow,
+    priceHigh: item.priceHigh,
+    lotSize: item.lotSize,
+    issueSizeCr: item.issueSizeCr,
+    gmpRupees: item.gmpRupees,
+    gmpUpdatedAtMs: item.gmpUpdatedAtMs,
+    qibSubX: item.qibSubX,
+    bNiiSubX: item.bNiiSubX,
+    sNiiSubX: item.sNiiSubX,
+    retailSubX: item.retailSubX,
+    employeeSubX: item.employeeSubX,
+    totalSubX: item.totalSubX,
+    subUpdatedAtMs: item.subUpdatedAtMs,
+    registrarName: item.registrarName,
+    registrarUrl: item.registrarUrl,
+    sources: [...item.sources].sort()
+  });
+}
+
+function totalDroppedCount(droppedByReason: DroppedByReason): number {
+  return (
+    droppedByReason.tooOld +
+    droppedByReason.tooFarFuture +
+    droppedByReason.noDates +
+    droppedByReason.placeholder +
+    droppedByReason.withdrawn +
+    droppedByReason.overCap +
+    droppedByReason.noCatalogMatch
+  );
+}
+
 export function computeSelectionStats(
   selected: IpoBundleItem[],
   beforeCap: number,
   maxIpos: number,
-  droppedByReason: DroppedByReason
+  droppedByReason: DroppedByReason,
+  sourceCounts?: ItemSourceCounts
 ): SelectionStats {
   const byStatus: Record<IpoStatus, number> = {
     LIVE: 0,
@@ -435,6 +479,16 @@ export function computeSelectionStats(
     if (item.retailSubX > 0) fieldCoverage.retailSubX += 1;
   }
 
+  const droppedTotal = totalDroppedCount(droppedByReason);
+  const source: ItemSourceCounts = sourceCounts
+    ? { ...sourceCounts }
+    : {
+        newlySelected: selected.length,
+        carriedOverUnchanged: 0,
+        updated: 0,
+        dropped: droppedTotal
+      };
+
   return {
     maxIpos,
     beforeCap,
@@ -442,7 +496,8 @@ export function computeSelectionStats(
     byStatus,
     byBoardType,
     droppedByReason: { ...droppedByReason },
-    fieldCoverage
+    fieldCoverage,
+    source
   };
 }
 
@@ -476,7 +531,8 @@ export function selectRelevantIpos(
     noDates: preDropped?.noDates ?? 0,
     placeholder: preDropped?.placeholder ?? 0,
     withdrawn: preDropped?.withdrawn ?? 0,
-    overCap: preDropped?.overCap ?? 0
+    overCap: preDropped?.overCap ?? 0,
+    noCatalogMatch: preDropped?.noCatalogMatch ?? 0
   };
 
   const today = startOfIstDayMs(nowMs);
@@ -663,6 +719,174 @@ export function selectRelevantIpos(
 }
 
 /**
+ * Incremental patch pipeline for non-catalog runs (runCatalog === false, i.e. GMP-only
+ * or subscription-only runs):
+ * - Starts from the existing stored ipos base list untouched.
+ * - Matches freshly scraped GMP / subscription rows to EXISTING base items by normalized
+ *   company name + boardType.
+ * - Updates ONLY gmpRupees/gmpUpdatedAtMs (or subscription fields) on matched items,
+ *   keeping dates, status, price band, lot size, registrar, etc. completely untouched.
+ * - Drops unmatched rows under droppedByReason.noCatalogMatch (never adds incomplete items).
+ * - NEVER re-runs noDates / tooOld / tooFarFuture / overCap selection filters on existing items.
+ */
+export function patchCatalogWithIncrementalUpdates(
+  baseItems: IpoBundleItem[],
+  newGmpRecords: RawIpoRecord[],
+  newSubRecords: RawSubscriptionRecord[],
+  nowMs: number = Date.now(),
+  maxIpos: number = parseMaxIpos(process.env.MAX_IPOS)
+): { ipos: IpoBundleItem[]; stats: SelectionStats } {
+  const effectiveCap = parseMaxIpos(maxIpos);
+  const droppedByReason: DroppedByReason = {
+    tooOld: 0,
+    tooFarFuture: 0,
+    noDates: 0,
+    placeholder: 0,
+    withdrawn: 0,
+    overCap: 0,
+    noCatalogMatch: 0
+  };
+
+  const workingList: IpoBundleItem[] = baseItems.map((item) => ({
+    ...item,
+    sources: [...item.sources]
+  }));
+
+  const matchedGmpByIndex = new Map<number, RawIpoRecord[]>();
+  const matchedSubByIndex = new Map<number, RawSubscriptionRecord[]>();
+
+  for (const rec of newGmpRecords) {
+    const cleanedName = cleanCompanyName(rec.companyName);
+    const normalizedKey = normalizeCompanyKey(cleanedName);
+    if (
+      isPlaceholderCompanyName(rec.companyName) ||
+      isPlaceholderCompanyName(cleanedName) ||
+      !normalizedKey
+    ) {
+      droppedByReason.placeholder += 1;
+      continue;
+    }
+
+    const idx = workingList.findIndex((item) =>
+      areSameCompany(item, {
+        companyName: cleanedName,
+        normalizedKey,
+        boardType: rec.boardType
+      })
+    );
+    if (idx < 0) {
+      droppedByReason.noCatalogMatch += 1;
+      continue;
+    }
+
+    const bucket = matchedGmpByIndex.get(idx);
+    if (bucket) {
+      bucket.push(rec);
+    } else {
+      matchedGmpByIndex.set(idx, [rec]);
+    }
+  }
+
+  for (const sub of newSubRecords) {
+    const cleanedName = cleanCompanyName(sub.companyName);
+    const normalizedKey = normalizeCompanyKey(cleanedName);
+    if (
+      isPlaceholderCompanyName(sub.companyName) ||
+      isPlaceholderCompanyName(cleanedName) ||
+      !normalizedKey
+    ) {
+      droppedByReason.placeholder += 1;
+      continue;
+    }
+
+    const idx = workingList.findIndex((item) =>
+      areSameCompany(item, {
+        companyName: cleanedName,
+        normalizedKey,
+        boardType: sub.boardType
+      })
+    );
+    if (idx < 0) {
+      droppedByReason.noCatalogMatch += 1;
+      continue;
+    }
+
+    const bucket = matchedSubByIndex.get(idx);
+    if (bucket) {
+      bucket.push(sub);
+    } else {
+      matchedSubByIndex.set(idx, [sub]);
+    }
+  }
+
+  let updatedCount = 0;
+  let carriedOverUnchangedCount = 0;
+
+  const resultItems: IpoBundleItem[] = workingList.map((original, idx) => {
+    let candidate: IpoBundleItem = {
+      ...original,
+      sources: [...original.sources]
+    };
+
+    const gmpRecs = matchedGmpByIndex.get(idx);
+    if (gmpRecs && gmpRecs.length > 0) {
+      const observations: GmpObservation[] = [];
+      for (const r of gmpRecs) {
+        if (r.gmpRupees !== undefined && isValidGmp(r.gmpRupees)) {
+          observations.push({
+            family: getSourceFamily(r.source),
+            gmpRupees: r.gmpRupees,
+            updatedAtMs: r.gmpUpdatedAtMs ?? nowMs
+          });
+        }
+      }
+      const resolvedGmp = resolveGmp(observations);
+      if (
+        resolvedGmp &&
+        (resolvedGmp.gmpUpdatedAtMs >= candidate.gmpUpdatedAtMs || candidate.gmpUpdatedAtMs === 0)
+      ) {
+        candidate.gmpRupees = resolvedGmp.gmpRupees;
+        candidate.gmpUpdatedAtMs = resolvedGmp.gmpUpdatedAtMs;
+        candidate.sources = Array.from(
+          new Set([...candidate.sources, ...gmpRecs.map((r) => r.source)])
+        ).sort();
+      }
+    }
+
+    const subRecs = matchedSubByIndex.get(idx);
+    if (subRecs && subRecs.length > 0) {
+      candidate = mergeSubscriptionsIntoItem(candidate, subRecs, nowMs);
+    }
+
+    const changed = canonicalItemPayload(candidate) !== canonicalItemPayload(original);
+    if (changed) {
+      updatedCount += 1;
+      candidate.lastSeenAtMs = nowMs;
+      return candidate;
+    }
+
+    carriedOverUnchangedCount += 1;
+    return original;
+  });
+
+  const sourceCounts: ItemSourceCounts = {
+    newlySelected: 0,
+    carriedOverUnchanged: carriedOverUnchangedCount,
+    updated: updatedCount,
+    dropped: totalDroppedCount(droppedByReason)
+  };
+
+  const stats = computeSelectionStats(
+    resultItems,
+    resultItems.length,
+    effectiveCap,
+    droppedByReason,
+    sourceCounts
+  );
+  return { ipos: resultItems, stats };
+}
+
+/**
  * Ensures the serialized Firestore bundle JSON stays strictly under maxBytes (default 900 KB)
  * by dropping the oldest listed IPOs first.
  */
@@ -744,7 +968,7 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
 }
 
 /**
- * Full merge & selection pipeline returning both the selected IPO array and selection stats:
+ * Full catalog merge & selection pipeline (used when runCatalog === true):
  * 1. Builds candidates strictly from newly scraped records — NEVER appends or carries forward old array items.
  * 2. Deduplicates companies across sources by normalized name and boardType (areSameCompany).
  * 3. Drops placeholders and withdrawn/cancelled IPOs early and tracks drop counts.
@@ -753,6 +977,7 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
  * 5. Applies GMP recency / >30% median rule, 2-source agreement / NSE authority rule,
  *    and subscription updates for LIVE or closed-within-2-days IPOs.
  * 6. Filters to strict IST relevance windows and caps at maxIpos (default 20) in priority order.
+ * 7. Tracks item source counts: newlySelected, carriedOverUnchanged, updated, and dropped.
  */
 export function mergeIpoCatalogWithStats(
   existingItems: IpoBundleItem[],
@@ -809,8 +1034,7 @@ export function mergeIpoCatalogWithStats(
     }
   }
 
-  // Subscription-only run (e.g., RUN_MODE=subscription where no IPO catalog/GMP records were fetched):
-  // build candidates strictly from companies appearing in newSubRecords (never blindly carry forward old array).
+  // Subscription-only direct call fallback
   if (groups.length === 0 && newSubRecords.length > 0) {
     for (const sub of newSubRecords) {
       const cleanedName = cleanCompanyName(sub.companyName);
@@ -1058,7 +1282,34 @@ export function mergeIpoCatalogWithStats(
     return mergeSubscriptionsIntoItem(item, matchingSubs, nowMs);
   });
 
-  return selectRelevantIpos(withSubscriptions, nowMs, maxIpos, preDropped);
+  const selection = selectRelevantIpos(withSubscriptions, nowMs, maxIpos, preDropped);
+
+  // Compute source breakdown: newlySelected vs carriedOverUnchanged vs updated vs dropped
+  let newlySelected = 0;
+  let carriedOverUnchanged = 0;
+  let updated = 0;
+  for (const item of selection.ipos) {
+    const prev = existingItems.find((e) => areSameCompany(e, item));
+    if (!prev) {
+      newlySelected += 1;
+    } else if (canonicalItemPayload(prev) === canonicalItemPayload(item)) {
+      carriedOverUnchanged += 1;
+    } else {
+      updated += 1;
+    }
+  }
+
+  const stats: SelectionStats = {
+    ...selection.stats,
+    source: {
+      newlySelected,
+      carriedOverUnchanged,
+      updated,
+      dropped: totalDroppedCount(selection.stats.droppedByReason)
+    }
+  };
+
+  return { ipos: selection.ipos, stats };
 }
 
 /**

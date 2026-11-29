@@ -15,6 +15,7 @@ import {
   mergeIpoCatalog,
   mergeIpoCatalogWithStats,
   parseMaxIpos,
+  patchCatalogWithIncrementalUpdates,
   resolveGmp,
   selectRelevantIpos,
   trimBundleToByteLimit
@@ -474,7 +475,8 @@ describe("IST Selection Windows & Eligibility", () => {
       noDates: 1,
       placeholder: 1,
       withdrawn: 1,
-      overCap: 2
+      overCap: 2,
+      noCatalogMatch: 0
     });
     expect(stats.beforeCap).toBe(9); // 1 live + 1 upcoming + 5 undated priced + 1 awaiting + 1 listed
     expect(stats.afterCap).toBe(7); // 2 undated priced trimmed by 3-item undated cap
@@ -792,14 +794,14 @@ describe("Replacement-only array policy & 24h per-field merge window", () => {
 describe("Pipeline: replacement write, selection JSON logging, byte cap, hash skip, and failure handling", () => {
   it("logs ONE JSON line after selection with counts, status/boardType breakdown, drop reasons, and field coverage", async () => {
     const store = new InMemorySyncStore();
-    // Seed store with 50 old items to verify full replacement on write
+    // Seed store with 4 old items (new selection has 2 items = 50%, so data-loss guard passes)
     store.bundle = {
       version: 1,
       updatedAt: "OLD",
       lastSuccessAt: new Date(NOW_MS - 3_600_000).toISOString(),
       sourcesOk: ["chittorgarh_list"],
       sourcesFailed: [],
-      ipos: Array.from({ length: 50 }, (_, idx) =>
+      ipos: Array.from({ length: 4 }, (_, idx) =>
         makeExistingItem({
           id: `old-item-${idx}-mainboard`,
           companyName: `Old Item ${idx} Ltd`,
@@ -886,6 +888,7 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
     const parsed = JSON.parse(loggedLines[0]);
     expect(parsed).toEqual({
       event: "ipo_selection",
+      runCatalog: true,
       maxIpos: 20,
       beforeCap: 2,
       afterCap: 2,
@@ -897,7 +900,8 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
         noDates: 0,
         placeholder: 0,
         withdrawn: 0,
-        overCap: 0
+        overCap: 0,
+        noCatalogMatch: 0
       },
       fieldCoverage: {
         gmpRupees: 1,
@@ -909,7 +913,449 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
         bNiiSubX: 1,
         sNiiSubX: 1,
         retailSubX: 1
+      },
+      source: {
+        newlySelected: 2,
+        carriedOverUnchanged: 0,
+        updated: 0,
+        dropped: 1
       }
+    });
+  });
+
+  it("GMP-only run (runCatalog: false) never shrinks the base list, patches ONLY GMP on matched items, and drops unmatched under noCatalogMatch", async () => {
+    const store = new InMemorySyncStore();
+    // Base list of 12 IPOs, including an undated item and an old listed item to prove
+    // noDates / tooOld / overCap filters are NOT re-run during GMP-only runs.
+    const baseItems: IpoBundleItem[] = [
+      makeExistingItem({
+        id: "alpha-solar-mainboard",
+        companyName: "Alpha Solar Ltd",
+        normalizedKey: "alpha solar",
+        boardType: "MAINBOARD",
+        status: "LIVE",
+        openDate: istDateOffset(-1),
+        closeDate: istDateOffset(1),
+        priceLow: 200,
+        priceHigh: 210,
+        gmpRupees: 30,
+        gmpUpdatedAtMs: NOW_MS - 3_600_000,
+        sources: ["chittorgarh_list"]
+      }),
+      makeExistingItem({
+        id: "beta-sme-sme",
+        companyName: "Beta SME Ltd",
+        normalizedKey: "beta sme",
+        boardType: "SME",
+        status: "UPCOMING",
+        openDate: istDateOffset(3),
+        closeDate: istDateOffset(5),
+        priceLow: 90,
+        priceHigh: 95,
+        gmpRupees: 10,
+        gmpUpdatedAtMs: NOW_MS - 3_600_000,
+        sources: ["chittorgarh_list"]
+      }),
+      // Item without dates (would be dropped by noDates if full selection ran)
+      makeExistingItem({
+        id: "undated-base-mainboard",
+        companyName: "Undated Base Ltd",
+        normalizedKey: "undated base",
+        status: "UPCOMING",
+        openDate: "",
+        closeDate: "",
+        allotmentDate: "",
+        listingDate: "",
+        priceLow: 0,
+        priceHigh: 0
+      }),
+      // Older listed item (would be dropped by tooOld if full selection ran)
+      makeExistingItem({
+        id: "old-listed-base-mainboard",
+        companyName: "Old Listed Base Ltd",
+        normalizedKey: "old listed base",
+        status: "CLOSED",
+        openDate: istDateOffset(-30),
+        closeDate: istDateOffset(-28),
+        listingDate: istDateOffset(-20)
+      }),
+      ...Array.from({ length: 8 }, (_, idx) =>
+        makeExistingItem({
+          id: `carried-${idx}-mainboard`,
+          companyName: `Carried ${idx} Ltd`,
+          normalizedKey: `carried ${idx}`,
+          openDate: istDateOffset(2 + idx),
+          closeDate: istDateOffset(4 + idx),
+          listingDate: istDateOffset(9 + idx)
+        })
+      )
+    ];
+
+    store.bundle = {
+      version: 1,
+      updatedAt: "EXISTING",
+      lastSuccessAt: new Date(NOW_MS - 1_800_000).toISOString(),
+      sourcesOk: ["chittorgarh_list"],
+      sourcesFailed: [],
+      ipos: baseItems
+    };
+    store.meta = {
+      updatedAt: "EXISTING",
+      lastRunMode: "all",
+      sourcesOk: ["chittorgarh_list"],
+      sourcesFailed: [],
+      lastCatalogSyncAtMs: NOW_MS - 15 * 60 * 1000 // 15 min ago -> runCatalog: false in "all" mode
+    };
+
+    const loggedLines: string[] = [];
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "all",
+      nowMs: NOW_MS,
+      maxIpos: 5, // smaller than 12 -> must NOT overCap base items when runCatalog: false
+      log: (line) => loggedLines.push(line),
+      fetchSources: async (phases) => {
+        expect(phases.runCatalog).toBe(false);
+        expect(phases.runGmp).toBe(true);
+        return [
+          {
+            sourceName: "investorgain_gmp",
+            kind: "gmp",
+            ok: true,
+            ipoRecords: [
+              // Matched by normalized name + boardType, with different dates/price/status that MUST be ignored
+              {
+                companyName: "Alpha Solar Limited IPO",
+                boardType: "MAINBOARD",
+                source: "investorgain_gmp",
+                statusHint: "CLOSED",
+                openDate: "01 Jan 2020",
+                closeDate: "03 Jan 2020",
+                priceLow: 999,
+                priceHigh: 999,
+                gmpRupees: 65,
+                gmpUpdatedAtMs: NOW_MS
+              },
+              // Same company name as Beta SME but wrong boardType -> must NOT match (noCatalogMatch)
+              {
+                companyName: "Beta SME Ltd",
+                boardType: "MAINBOARD",
+                source: "investorgain_gmp",
+                gmpRupees: 99,
+                gmpUpdatedAtMs: NOW_MS
+              },
+              // Brand-new company not in base list -> must NOT be added (noCatalogMatch)
+              {
+                companyName: "Unknown Startup Ltd",
+                boardType: "MAINBOARD",
+                source: "investorgain_gmp",
+                gmpRupees: 40,
+                gmpUpdatedAtMs: NOW_MS
+              }
+            ],
+            subscriptionRecords: []
+          }
+        ];
+      }
+    });
+
+    expect(summary.phases.runCatalog).toBe(false);
+    expect(summary.wroteBundle).toBe(true);
+    expect(summary.abortedByDataLossGuard).toBe(false);
+    // Base list MUST NOT shrink (all 12 preserved, including undated & old listed)
+    expect(store.bundle?.ipos).toHaveLength(12);
+    expect(store.bundle?.ipos.some((i) => i.id === "undated-base-mainboard")).toBe(true);
+    expect(store.bundle?.ipos.some((i) => i.id === "old-listed-base-mainboard")).toBe(true);
+    expect(store.bundle?.ipos.some((i) => i.normalizedKey === "unknown startup")).toBe(false);
+
+    // Alpha Solar had ONLY GMP updated; dates, status, and price band untouched
+    const alpha = store.bundle!.ipos.find((i) => i.id === "alpha-solar-mainboard")!;
+    expect(alpha.gmpRupees).toBe(65);
+    expect(alpha.gmpUpdatedAtMs).toBe(NOW_MS);
+    expect(alpha.openDate).toBe(istDateOffset(-1));
+    expect(alpha.closeDate).toBe(istDateOffset(1));
+    expect(alpha.status).toBe("LIVE");
+    expect(alpha.priceLow).toBe(200);
+    expect(alpha.priceHigh).toBe(210);
+
+    // Beta SME remained untouched because incoming record had boardType MAINBOARD
+    const beta = store.bundle!.ipos.find((i) => i.id === "beta-sme-sme")!;
+    expect(beta.gmpRupees).toBe(10);
+
+    // Verify logged JSON counts & source breakdown
+    expect(loggedLines).toHaveLength(1);
+    const logObj = JSON.parse(loggedLines[0]);
+    expect(logObj.runCatalog).toBe(false);
+    expect(logObj.droppedByReason.noCatalogMatch).toBe(2);
+    expect(logObj.droppedByReason.noDates).toBe(0);
+    expect(logObj.droppedByReason.tooOld).toBe(0);
+    expect(logObj.droppedByReason.overCap).toBe(0);
+    expect(logObj.source).toEqual({
+      newlySelected: 0,
+      carriedOverUnchanged: 11,
+      updated: 1,
+      dropped: 2
+    });
+  });
+
+  it("leaves the base list fully unchanged when no fetched row matches any catalog item in a non-catalog run", async () => {
+    const store = new InMemorySyncStore();
+    const baseItems: IpoBundleItem[] = Array.from({ length: 10 }, (_, idx) =>
+      makeExistingItem({
+        id: `catalog-ipo-${idx}-mainboard`,
+        companyName: `Catalog IPO ${idx} Ltd`,
+        normalizedKey: `catalog ipo ${idx}`,
+        openDate: istDateOffset(1 + idx),
+        closeDate: istDateOffset(3 + idx),
+        listingDate: istDateOffset(8 + idx)
+      })
+    );
+
+    store.bundle = {
+      version: 1,
+      updatedAt: "ORIGINAL_TS",
+      lastSuccessAt: new Date(NOW_MS - 600_000).toISOString(),
+      sourcesOk: ["chittorgarh_list"],
+      sourcesFailed: [],
+      ipos: baseItems
+    };
+
+    const loggedLines: string[] = [];
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "gmp",
+      nowMs: NOW_MS,
+      log: (line) => loggedLines.push(line),
+      fetchSources: async () => [
+        {
+          sourceName: "ipowatch_gmp",
+          kind: "gmp",
+          ok: true,
+          ipoRecords: [
+            { companyName: "Unmatched One Ltd", boardType: "MAINBOARD", source: "ipowatch_gmp", gmpRupees: 20, gmpUpdatedAtMs: NOW_MS },
+            { companyName: "Unmatched Two Ltd", boardType: "SME", source: "ipowatch_gmp", gmpRupees: 35, gmpUpdatedAtMs: NOW_MS }
+          ],
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    expect(summary.wroteBundle).toBe(false);
+    expect(summary.skippedUnchanged).toBe(true);
+    expect(summary.abortedByDataLossGuard).toBe(false);
+    expect(store.bundleWrites).toBe(0);
+    expect(store.bundle.updatedAt).toBe("ORIGINAL_TS");
+    expect(store.bundle.ipos).toEqual(baseItems);
+    expect(summary.selectionStats?.droppedByReason.noCatalogMatch).toBe(2);
+    expect(summary.selectionStats?.source).toEqual({
+      newlySelected: 0,
+      carriedOverUnchanged: 10,
+      updated: 0,
+      dropped: 2
+    });
+  });
+
+  it("data-loss guard blocks writes that shrink ipos by more than 50% or produce an empty array, logging to ipo_live_meta/sync without touching ipo_live_bundle/current", async () => {
+    const store = new InMemorySyncStore();
+    const existing10: IpoBundleItem[] = Array.from({ length: 10 }, (_, idx) =>
+      makeExistingItem({
+        id: `existing-${idx}-mainboard`,
+        companyName: `Existing ${idx} Ltd`,
+        normalizedKey: `existing ${idx}`,
+        openDate: istDateOffset(0),
+        closeDate: istDateOffset(2),
+        listingDate: istDateOffset(6)
+      })
+    );
+
+    store.bundle = {
+      version: 1,
+      updatedAt: "SAFE_BUNDLE",
+      lastSuccessAt: new Date(NOW_MS - 3_600_000).toISOString(),
+      sourcesOk: ["nse_current"],
+      sourcesFailed: [],
+      ipos: existing10
+    };
+    store.meta = {
+      updatedAt: "PREV_META",
+      lastRunMode: "catalog",
+      sourcesOk: ["nse_current"],
+      sourcesFailed: [],
+      lastCatalogSyncAtMs: NOW_MS - 7_200_000,
+      lastBundleHash: computeIposHash(existing10)
+    };
+
+    // Case 1: 10 -> 4 items (< 50%) MUST be aborted
+    const shrinkLogs: string[] = [];
+    const shrinkSummary = await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs: NOW_MS,
+      log: (line) => shrinkLogs.push(line),
+      fetchSources: async () => [
+        {
+          sourceName: "nse_current",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: Array.from({ length: 4 }, (_, idx) => ({
+            companyName: `Existing ${idx} Ltd`,
+            boardType: "MAINBOARD" as const,
+            source: "nse_current",
+            isAuthoritative: true,
+            openDate: istDateOffset(0),
+            closeDate: istDateOffset(2),
+            listingDate: istDateOffset(6),
+            priceLow: 100,
+            priceHigh: 110,
+            lotSize: 100
+          })),
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    expect(shrinkSummary.abortedByDataLossGuard).toBe(true);
+    expect(shrinkSummary.wroteBundle).toBe(false);
+    expect(store.bundleWrites).toBe(0);
+    expect(store.bundle.updatedAt).toBe("SAFE_BUNDLE");
+    expect(store.bundle.ipos).toHaveLength(10);
+    expect(store.meta?.lastEvent).toBe("sync_aborted_data_loss_guard");
+    expect(store.meta?.lastDataLossGuard).toEqual({
+      event: "sync_aborted_data_loss_guard",
+      existingCount: 10,
+      newCount: 4,
+      atMs: NOW_MS
+    });
+    expect(store.meta?.lastCatalogSyncAtMs).toBe(NOW_MS - 7_200_000); // preserved so next run can retry
+    const guardLog = shrinkLogs.map((l) => JSON.parse(l)).find((o) => o.event === "sync_aborted_data_loss_guard");
+    expect(guardLog).toMatchObject({
+      event: "sync_aborted_data_loss_guard",
+      existingCount: 10,
+      newCount: 4
+    });
+
+    // Case 2: 10 -> 0 items (empty) MUST be aborted
+    const emptySummary = await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs: NOW_MS,
+      log: () => {},
+      fetchSources: async () => [
+        {
+          sourceName: "nse_current",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Ancient Listed Ltd",
+              boardType: "MAINBOARD",
+              source: "nse_current",
+              isAuthoritative: true,
+              openDate: istDateOffset(-60),
+              closeDate: istDateOffset(-58),
+              listingDate: istDateOffset(-50)
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    expect(emptySummary.abortedByDataLossGuard).toBe(true);
+    expect(emptySummary.wroteBundle).toBe(false);
+    expect(store.bundleWrites).toBe(0);
+    expect(store.bundle.ipos).toHaveLength(10);
+    expect(store.meta?.lastDataLossGuard).toEqual({
+      event: "sync_aborted_data_loss_guard",
+      existingCount: 10,
+      newCount: 0,
+      atMs: NOW_MS
+    });
+
+    // Case 3: 10 -> 5 items (exactly 50%) is ALLOWED
+    const okSummary = await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs: NOW_MS,
+      log: () => {},
+      fetchSources: async () => [
+        {
+          sourceName: "nse_current",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: Array.from({ length: 5 }, (_, idx) => ({
+            companyName: `Existing ${idx} Ltd`,
+            boardType: "MAINBOARD" as const,
+            source: "nse_current",
+            isAuthoritative: true,
+            openDate: istDateOffset(0),
+            closeDate: istDateOffset(2),
+            listingDate: istDateOffset(6),
+            priceLow: 100,
+            priceHigh: 110,
+            lotSize: 100
+          })),
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    expect(okSummary.abortedByDataLossGuard).toBe(false);
+    expect(okSummary.wroteBundle).toBe(true);
+    expect(store.bundleWrites).toBe(1);
+    expect(store.bundle.ipos).toHaveLength(5);
+  });
+
+  it("patchCatalogWithIncrementalUpdates updates subscription fields on matched LIVE items without modifying dates or price band", () => {
+    const base = [
+      makeExistingItem({
+        id: "live-sub-mainboard",
+        companyName: "Live Sub Ltd",
+        normalizedKey: "live sub",
+        openDate: istDateOffset(-1),
+        closeDate: istDateOffset(1),
+        priceLow: 300,
+        priceHigh: 315,
+        qibSubX: 1.0,
+        retailSubX: 0.5,
+        totalSubX: 0.8
+      })
+    ];
+
+    const { ipos, stats } = patchCatalogWithIncrementalUpdates(
+      base,
+      [],
+      [
+        {
+          companyName: "Live Sub Limited",
+          boardType: "MAINBOARD",
+          source: "nse_subscription",
+          isAuthoritative: true,
+          qibSubX: 12.4,
+          retailSubX: 6.2,
+          totalSubX: 9.1,
+          subUpdatedAtMs: NOW_MS
+        }
+      ],
+      NOW_MS
+    );
+
+    expect(ipos).toHaveLength(1);
+    expect(ipos[0]).toMatchObject({
+      openDate: istDateOffset(-1),
+      closeDate: istDateOffset(1),
+      priceLow: 300,
+      priceHigh: 315,
+      qibSubX: 12.4,
+      retailSubX: 6.2,
+      totalSubX: 9.1,
+      subUpdatedAtMs: NOW_MS
+    });
+    expect(stats.source).toEqual({
+      newlySelected: 0,
+      carriedOverUnchanged: 0,
+      updated: 1,
+      dropped: 0
     });
   });
 

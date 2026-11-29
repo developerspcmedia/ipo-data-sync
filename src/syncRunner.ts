@@ -300,6 +300,37 @@ export async function runSyncPipeline(
     .sort();
   const sourceErrors = buildSourceErrorsMap(results);
 
+  // Per-source parse coverage log (rows parsed + how many have open, close, allotment, listing dates)
+  for (const r of results) {
+    let withOpenDate = 0;
+    let withCloseDate = 0;
+    let withAllotmentDate = 0;
+    let withListingDate = 0;
+    for (const rec of r.ipoRecords) {
+      if (rec.openDate) withOpenDate += 1;
+      if (rec.closeDate) withCloseDate += 1;
+      if (rec.allotmentDate) withAllotmentDate += 1;
+      if (rec.listingDate) withListingDate += 1;
+    }
+    log(
+      JSON.stringify({
+        event: "source_parsed",
+        source: r.sourceName,
+        kind: r.kind,
+        ok: r.ok,
+        ...(r.httpStatus !== undefined ? { httpStatus: r.httpStatus } : {}),
+        rowsParsed: r.ipoRecords.length + r.subscriptionRecords.length,
+        ipoRowsParsed: r.ipoRecords.length,
+        subscriptionRowsParsed: r.subscriptionRecords.length,
+        withOpenDate,
+        withCloseDate,
+        withAllotmentDate,
+        withListingDate,
+        diagnostic: sourceErrors[r.sourceName]
+      })
+    );
+  }
+
   const geminiCallsUsed = deps.getGeminiCallsUsed?.() ?? 0;
 
   // If every source fails, write NOTHING to ipo_live_bundle/current.
@@ -351,9 +382,24 @@ export async function runSyncPipeline(
   }
 
   // 2 & 3. Full selection when runCatalog is true; incremental in-place patch when runCatalog is false
-  const { ipos: nextIpos, stats: selectionStats } = phases.runCatalog
+  const mergeResult = phases.runCatalog
     ? mergeIpoCatalogWithStats(baseList, allIpoRecords, allSubRecords, nowMs, maxIpos)
-    : patchCatalogWithIncrementalUpdates(baseList, allIpoRecords, allSubRecords, nowMs, maxIpos);
+    : {
+        ...patchCatalogWithIncrementalUpdates(baseList, allIpoRecords, allSubRecords, nowMs, maxIpos),
+        conflicts: []
+      };
+  const nextIpos = mergeResult.ipos;
+  const selectionStats = mergeResult.stats;
+
+  // Log any field/date conflicts resolved by priority (NSE > InvestorGain > IPOWatch)
+  for (const conflict of mergeResult.conflicts) {
+    log(
+      JSON.stringify({
+        event: "merge_conflict",
+        ...conflict
+      })
+    );
+  }
 
   // Single-line structured JSON log after selection (no secrets, no raw HTML)
   log(

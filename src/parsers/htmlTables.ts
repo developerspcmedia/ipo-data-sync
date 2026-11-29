@@ -1,23 +1,583 @@
 import * as cheerio from "cheerio";
-import { normalizeDateString, parseDateRange } from "../dates.js";
+import {
+  DAY_MS,
+  normalizeDateAfterAnchor,
+  normalizeDateString,
+  parseDateRange,
+  parseFlexibleDateMs,
+  startOfIstDayMs
+} from "../dates.js";
 import {
   cleanCompanyName,
   detectBoardType,
+  detectExplicitBoardType,
   isPlaceholderCompanyName,
-  isWithdrawnOrCancelled
+  isWithdrawnOrCancelled,
+  parseInvestorGainNameBadge
 } from "../normalize.js";
-import type { BoardType, RawIpoRecord, RawSubscriptionRecord } from "../types.js";
+import type {
+  BoardType,
+  IpoStatus,
+  RawIpoRecord,
+  RawSubscriptionRecord
+} from "../types.js";
 import {
   parseGmpRupees,
   parseInteger,
   parseIssueSizeCr,
+  parseLotSize,
   parsePriceBand,
   parseSubscriptionX,
   sanitizeHttpUrl
 } from "./helpers.js";
 
+export const RECENT_LISTING_FILTER_DAYS = 14;
+export const SME_LOT_VALUE_THRESHOLD_RUPEES = 50_000;
+
 function normalizeHeader(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function mapStatusHint(raw: string): IpoStatus | undefined {
+  const s = raw.toLowerCase().trim();
+  if (!s) return undefined;
+  if (s.includes("open") || s.includes("live")) return "LIVE";
+  if (s.includes("pre")) return "PRE_APPLY";
+  if (s.includes("upcoming") || s.includes("announce")) return "UPCOMING";
+  if (s.includes("close") || s.includes("list") || s.includes("allot")) return "CLOSED";
+  return undefined;
+}
+
+function parseUpdatedTimestampMs(raw: string, nowMs: number): number {
+  const trimmed = raw.replace(/\s+/g, " ").trim();
+  if (!trimmed) return nowMs;
+  const dateMs = parseFlexibleDateMs(trimmed, nowMs);
+  if (dateMs === null) return nowMs;
+
+  const timeMatch = trimmed.match(/(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i);
+  if (timeMatch) {
+    let hours = Number(timeMatch[1]);
+    const minutes = Number(timeMatch[2]);
+    const ampm = timeMatch[3]?.toUpperCase();
+    if (ampm === "PM" && hours < 12) hours += 12;
+    if (ampm === "AM" && hours === 12) hours = 0;
+    return dateMs + (hours * 60 + minutes) * 60 * 1000;
+  }
+
+  // Date-only "Last Updated": if it is today in IST, keep current nowMs; otherwise use that date's IST start
+  const todayStart = startOfIstDayMs(nowMs);
+  return dateMs < todayStart ? dateMs : nowMs;
+}
+
+function extractTableStructure(
+  $: cheerio.CheerioAPI,
+  $table: cheerio.Cheerio<any>
+): { headers: string[]; bodyRows: any[] } | null {
+  const rows = $table.find("tr").toArray();
+  if (rows.length < 2) return null;
+
+  let headerRowIndex = 0;
+  let headers: string[] = [];
+
+  const theadCells = $table.find("thead tr").first().find("th, td").toArray();
+  if (theadCells.length >= 2) {
+    headers = theadCells.map((el) => $(el).text().replace(/\s+/g, " ").trim());
+    headerRowIndex = $table.find("thead tr").length;
+  } else {
+    for (let i = 0; i < Math.min(rows.length, 3); i++) {
+      const cells = $(rows[i]).find("th, td").toArray();
+      if (cells.length >= 2) {
+        headers = cells.map((el) => $(el).text().replace(/\s+/g, " ").trim());
+        headerRowIndex = i + 1;
+        break;
+      }
+    }
+  }
+
+  if (headers.length < 2) return null;
+
+  const bodyRows =
+    $table.find("tbody tr").length > 0
+      ? $table.find("tbody tr").toArray()
+      : rows.slice(headerRowIndex);
+
+  return { headers, bodyRows };
+}
+
+/**
+ * Returns true ONLY if the HTML contains at least one <table> element.
+ * Used to guarantee Gemini fallback is never called on Next.js/shell pages with zero tables.
+ */
+export function hasHtmlTable(html: string): boolean {
+  if (!html.trim()) return false;
+  const $ = cheerio.load(html);
+  return $("table").length > 0;
+}
+
+/**
+ * A) IPOWatch Upcoming: https://ipowatch.in/upcoming-ipo-list/
+ * Two <table>s with header:
+ *   Company | Dates | Price Band | Min Lot | Subscription | Status | Action
+ * Example:
+ *   "Matangi Rubber | 1 Dec 2026 – 3 Dec 2026 | ₹163.00 - ₹172.00 | 87 | — | Upcoming | —"
+ */
+export function parseIpoWatchUpcomingHtml(
+  html: string,
+  sourceName: string = "ipowatch_upcoming",
+  nowMs: number = Date.now()
+): { ipoRecords: RawIpoRecord[]; subscriptionRecords: RawSubscriptionRecord[] } {
+  if (!html.trim()) return { ipoRecords: [], subscriptionRecords: [] };
+  const $ = cheerio.load(html);
+
+  const ipoRecords: RawIpoRecord[] = [];
+  const subscriptionRecords: RawSubscriptionRecord[] = [];
+
+  let nearestHeadingBoard: BoardType | undefined;
+  let tableIdx = 0;
+
+  $("h1, h2, h3, h4, h5, h6, table").each((_, el) => {
+    const tagName = (el as { tagName?: string }).tagName?.toLowerCase() ?? "";
+    if (tagName !== "table") {
+      const headingText = $(el).text().replace(/\s+/g, " ").trim();
+      const detected = detectExplicitBoardType(headingText);
+      if (detected) {
+        nearestHeadingBoard = detected;
+      }
+      return;
+    }
+
+    const currentTableIdx = tableIdx;
+    tableIdx += 1;
+
+    const $table = $(el);
+    const structure = extractTableStructure($, $table);
+    if (!structure) return;
+
+    const { headers, bodyRows } = structure;
+    const normHeaders = headers.map(normalizeHeader);
+
+    const colCompany = normHeaders.findIndex(
+      (h) => h.includes("company") || h === "ipo" || h === "ipo name" || h === "name"
+    );
+    const colDates = normHeaders.findIndex(
+      (h) => h === "dates" || h === "date" || h.includes("ipo date") || h.includes("issue date")
+    );
+    const colPrice = normHeaders.findIndex((h) => h.includes("price") || h.includes("band"));
+    const colLot = normHeaders.findIndex((h) => h.includes("lot") || h.includes("min qty"));
+    const colSub = normHeaders.findIndex((h) => h.includes("sub"));
+    const colStatus = normHeaders.findIndex((h) => h.includes("status"));
+
+    if (colCompany === -1 || (colDates === -1 && colPrice === -1)) return;
+
+    for (const rowEl of bodyRows) {
+      const cells = $(rowEl).find("td").toArray();
+      if (cells.length < 2 || colCompany >= cells.length) continue;
+
+      const rawName = $(cells[colCompany]).text().replace(/\s+/g, " ").trim();
+      const companyName = cleanCompanyName(rawName);
+      if (isPlaceholderCompanyName(companyName)) continue;
+
+      const datesCell =
+        colDates !== -1 && colDates < cells.length
+          ? $(cells[colDates]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const { openDate, closeDate } = parseDateRange(datesCell, nowMs);
+
+      const priceCell =
+        colPrice !== -1 && colPrice < cells.length
+          ? $(cells[colPrice]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const { priceLow, priceHigh } = parsePriceBand(priceCell);
+
+      // Min Lot: a lot of 1 or "—" means unknown
+      const lotCell =
+        colLot !== -1 && colLot < cells.length
+          ? $(cells[colLot]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const lotSize = parseLotSize(lotCell, 2);
+
+      // Board type: explicit in name -> nearest preceding heading with SME/Mainboard
+      // -> fallback to lot * priceHigh > 50,000 = SME -> fallback to table 0=Mainboard, table 1=SME
+      const explicitNameBoard = detectExplicitBoardType(rawName);
+      let boardType: BoardType;
+      if (explicitNameBoard) {
+        boardType = explicitNameBoard;
+      } else if (nearestHeadingBoard) {
+        boardType = nearestHeadingBoard;
+      } else if (lotSize !== undefined && priceHigh !== undefined && priceHigh > 0) {
+        boardType = lotSize * priceHigh > SME_LOT_VALUE_THRESHOLD_RUPEES ? "SME" : "MAINBOARD";
+      } else {
+        boardType = currentTableIdx === 1 ? "SME" : "MAINBOARD";
+      }
+
+      const statusCell =
+        colStatus !== -1 && colStatus < cells.length
+          ? $(cells[colStatus]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const statusHint = mapStatusHint(statusCell);
+      const isWithdrawn = isWithdrawnOrCancelled(rawName, statusCell) || undefined;
+
+      ipoRecords.push({
+        companyName,
+        boardType,
+        source: sourceName,
+        isAuthoritative: false,
+        isWithdrawn,
+        statusHint,
+        openDate,
+        closeDate,
+        priceLow,
+        priceHigh,
+        lotSize
+      });
+
+      // Subscription: "—" means unknown, NOT 0
+      if (colSub !== -1 && colSub < cells.length) {
+        const subCell = $(cells[colSub]).text().replace(/\s+/g, " ").trim();
+        const totalSubX = parseSubscriptionX(subCell);
+        if (totalSubX !== undefined) {
+          subscriptionRecords.push({
+            companyName,
+            boardType,
+            source: sourceName,
+            isAuthoritative: false,
+            totalSubX,
+            subUpdatedAtMs: nowMs
+          });
+        }
+      }
+    }
+  });
+
+  return { ipoRecords, subscriptionRecords };
+}
+
+/**
+ * B) IPOWatch GMP page: https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/
+ * - Table 0 (GMP): IPO NAME | IPO GMP | TREND | PRICE BAND | DATE | TYPE | STATUS | LAST UPDATED
+ * - Table 1 (Recent Listings): Company | List Date | Issue Price | List Price | List Gain | Returns
+ *   -> listingDate, priceHigh = Issue Price, filtered to listings within the last 14 days (IST).
+ */
+export function parseIpoWatchGmpPageHtml(
+  html: string,
+  gmpSourceName: string = "ipowatch_gmp",
+  listedSourceName: string = "ipowatch_listed",
+  nowMs: number = Date.now()
+): { gmpRecords: RawIpoRecord[]; recentListings: RawIpoRecord[] } {
+  if (!html.trim()) return { gmpRecords: [], recentListings: [] };
+  const $ = cheerio.load(html);
+
+  const gmpRecords: RawIpoRecord[] = [];
+  const recentListings: RawIpoRecord[] = [];
+  const todayStartMs = startOfIstDayMs(nowMs);
+
+  $("table").each((_, tableEl) => {
+    const $table = $(tableEl);
+    const structure = extractTableStructure($, $table);
+    if (!structure) return;
+
+    const { headers, bodyRows } = structure;
+    const normHeaders = headers.map(normalizeHeader);
+
+    const colName = normHeaders.findIndex(
+      (h) => h.includes("ipo name") || h.includes("company") || h === "ipo" || h === "name"
+    );
+    if (colName === -1) return;
+
+    const colGmp = normHeaders.findIndex(
+      (h) => h === "ipo gmp" || h === "gmp" || h.startsWith("gmp ") || h.includes("grey market")
+    );
+    const colListDate = normHeaders.findIndex(
+      (h) => h === "list date" || h === "listing date" || (h.includes("list") && h.includes("date"))
+    );
+    const colIssuePrice = normHeaders.findIndex((h) => h.includes("issue price"));
+
+    // Table 0: GMP table
+    if (colGmp !== -1) {
+      const colPriceBand = normHeaders.findIndex(
+        (h) => (h.includes("price") || h.includes("band")) && !h.includes("list")
+      );
+      const colDate = normHeaders.findIndex(
+        (h) => h === "date" || h === "dates" || h.includes("ipo date")
+      );
+      const colType = normHeaders.findIndex(
+        (h) => h === "type" || h.includes("category") || h.includes("board") || h.includes("exchange")
+      );
+      const colStatus = normHeaders.findIndex((h) => h.includes("status"));
+      const colLastUpdated = normHeaders.findIndex(
+        (h) => h.includes("last updated") || h.includes("updated")
+      );
+
+      for (const rowEl of bodyRows) {
+        const cells = $(rowEl).find("td").toArray();
+        if (cells.length < 2 || colName >= cells.length) continue;
+
+        const rawName = $(cells[colName]).text().replace(/\s+/g, " ").trim();
+        const companyName = cleanCompanyName(rawName);
+        if (isPlaceholderCompanyName(companyName)) continue;
+
+        const gmpCell =
+          colGmp < cells.length ? $(cells[colGmp]).text().replace(/\s+/g, " ").trim() : "";
+        const gmpRupees = parseGmpRupees(gmpCell);
+
+        const priceCell =
+          colPriceBand !== -1 && colPriceBand < cells.length
+            ? $(cells[colPriceBand]).text().replace(/\s+/g, " ").trim()
+            : "";
+        const { priceLow, priceHigh } = parsePriceBand(priceCell);
+
+        const dateCell =
+          colDate !== -1 && colDate < cells.length
+            ? $(cells[colDate]).text().replace(/\s+/g, " ").trim()
+            : "";
+        const { openDate, closeDate } = parseDateRange(dateCell, nowMs);
+
+        const typeCell =
+          colType !== -1 && colType < cells.length
+            ? $(cells[colType]).text().replace(/\s+/g, " ").trim()
+            : "";
+        const boardType = detectBoardType(rawName, typeCell, "MAINBOARD");
+
+        const statusCell =
+          colStatus !== -1 && colStatus < cells.length
+            ? $(cells[colStatus]).text().replace(/\s+/g, " ").trim()
+            : "";
+        const statusHint = mapStatusHint(statusCell);
+        const isWithdrawn = isWithdrawnOrCancelled(rawName, statusCell) || undefined;
+
+        const updatedCell =
+          colLastUpdated !== -1 && colLastUpdated < cells.length
+            ? $(cells[colLastUpdated]).text().replace(/\s+/g, " ").trim()
+            : "";
+        const gmpUpdatedAtMs =
+          gmpRupees !== undefined ? parseUpdatedTimestampMs(updatedCell, nowMs) : undefined;
+
+        gmpRecords.push({
+          companyName,
+          boardType,
+          source: gmpSourceName,
+          isAuthoritative: false,
+          isWithdrawn,
+          statusHint,
+          openDate,
+          closeDate,
+          priceLow,
+          priceHigh,
+          gmpRupees,
+          gmpUpdatedAtMs
+        });
+      }
+      return;
+    }
+
+    // Table 1: Recent Listings table (Company | List Date | Issue Price | List Price | List Gain | Returns)
+    if (colListDate !== -1 && colIssuePrice !== -1) {
+      for (const rowEl of bodyRows) {
+        const cells = $(rowEl).find("td").toArray();
+        if (cells.length < 3 || colName >= cells.length) continue;
+
+        const rawName = $(cells[colName]).text().replace(/\s+/g, " ").trim();
+        const companyName = cleanCompanyName(rawName);
+        if (isPlaceholderCompanyName(companyName)) continue;
+
+        const listDateCell =
+          colListDate < cells.length
+            ? $(cells[colListDate]).text().replace(/\s+/g, " ").trim()
+            : "";
+        const listingDate = normalizeDateString(listDateCell, nowMs);
+        if (!listingDate) continue;
+
+        const listingMs = parseFlexibleDateMs(listingDate, nowMs);
+        if (listingMs === null) continue;
+
+        const daysSinceListing = Math.round((todayStartMs - listingMs) / DAY_MS);
+        if (daysSinceListing < 0 || daysSinceListing > RECENT_LISTING_FILTER_DAYS) {
+          continue;
+        }
+
+        const issuePriceCell =
+          colIssuePrice < cells.length
+            ? $(cells[colIssuePrice]).text().replace(/\s+/g, " ").trim()
+            : "";
+        const { priceLow, priceHigh } = parsePriceBand(issuePriceCell);
+
+        const boardType = detectBoardType(rawName, "", "MAINBOARD");
+
+        recentListings.push({
+          companyName,
+          boardType,
+          source: listedSourceName,
+          isAuthoritative: false,
+          statusHint: "CLOSED",
+          listingDate,
+          priceLow,
+          priceHigh
+        });
+      }
+    }
+  });
+
+  return { gmpRecords, recentListings };
+}
+
+/**
+ * C) InvestorGain GMP HTML table: https://www.investorgain.com/report/live-ipo-gmp/331/
+ * Header: Name | GMP | Rating | Sub | Price (₹) | IPO Size | Lot | Open | Close | BoA Dt | Listing | Updated-On | Anchor
+ */
+export function parseInvestorGainGmpHtml(
+  html: string,
+  sourceName: string = "investorgain_gmp_html",
+  nowMs: number = Date.now()
+): { ipoRecords: RawIpoRecord[]; subscriptionRecords: RawSubscriptionRecord[] } {
+  if (!html.trim()) return { ipoRecords: [], subscriptionRecords: [] };
+  const $ = cheerio.load(html);
+
+  const ipoRecords: RawIpoRecord[] = [];
+  const subscriptionRecords: RawSubscriptionRecord[] = [];
+
+  $("table").each((_, tableEl) => {
+    const $table = $(tableEl);
+    const structure = extractTableStructure($, $table);
+    if (!structure) return;
+
+    const { headers, bodyRows } = structure;
+    const normHeaders = headers.map(normalizeHeader);
+
+    const colName = normHeaders.findIndex(
+      (h) => h === "name" || h.includes("ipo name") || h.includes("company")
+    );
+    const colGmp = normHeaders.findIndex(
+      (h) => h === "gmp" || h.startsWith("gmp ") || h.includes("ipo gmp")
+    );
+    const colSub = normHeaders.findIndex((h) => h === "sub" || h.includes("sub"));
+    const colPrice = normHeaders.findIndex(
+      (h) => (h === "price" || h.startsWith("price ")) && !h.includes("list") && !h.includes("est")
+    );
+    const colSize = normHeaders.findIndex(
+      (h) => h.includes("ipo size") || h.includes("issue size") || h === "size"
+    );
+    const colLot = normHeaders.findIndex((h) => h === "lot" || h.includes("lot"));
+    const colOpen = normHeaders.findIndex((h) => h === "open" || h.includes("open"));
+    const colClose = normHeaders.findIndex((h) => h === "close" || h.includes("close"));
+    const colBoa = normHeaders.findIndex((h) => h.includes("boa") || h.includes("allot"));
+    const colListing = normHeaders.findIndex(
+      (h) => h === "listing" || (h.includes("listing") && !h.includes("gain") && !h.includes("price"))
+    );
+    const colUpdated = normHeaders.findIndex((h) => h.includes("updated"));
+
+    if (colName === -1 || (colGmp === -1 && colOpen === -1 && colClose === -1)) return;
+
+    for (const rowEl of bodyRows) {
+      const cells = $(rowEl).find("td").toArray();
+      if (cells.length < 3 || colName >= cells.length) continue;
+
+      const rawNameCell = $(cells[colName]).text().replace(/\s+/g, " ").trim();
+      const { companyName, boardType: badgeBoard } = parseInvestorGainNameBadge(rawNameCell);
+      if (isPlaceholderCompanyName(companyName)) continue;
+
+      const boardType: BoardType = badgeBoard ?? detectBoardType(rawNameCell, "", "MAINBOARD");
+
+      const gmpCell =
+        colGmp !== -1 && colGmp < cells.length
+          ? $(cells[colGmp]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const gmpRupees = parseGmpRupees(gmpCell);
+
+      const priceCell =
+        colPrice !== -1 && colPrice < cells.length
+          ? $(cells[colPrice]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const { priceLow, priceHigh } = parsePriceBand(priceCell);
+
+      const sizeCell =
+        colSize !== -1 && colSize < cells.length
+          ? $(cells[colSize]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const issueSizeCr = parseIssueSizeCr(sizeCell);
+
+      const lotCell =
+        colLot !== -1 && colLot < cells.length
+          ? $(cells[colLot]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const lotSize = parseLotSize(lotCell, 1);
+
+      const openCell =
+        colOpen !== -1 && colOpen < cells.length
+          ? $(cells[colOpen]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const closeCell =
+        colClose !== -1 && colClose < cells.length
+          ? $(cells[colClose]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const boaCell =
+        colBoa !== -1 && colBoa < cells.length
+          ? $(cells[colBoa]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const listingCell =
+        colListing !== -1 && colListing < cells.length
+          ? $(cells[colListing]).text().replace(/\s+/g, " ").trim()
+          : "";
+
+      const openDate = normalizeDateString(openCell, nowMs);
+      const openMs = openDate ? parseFlexibleDateMs(openDate, nowMs) : null;
+
+      const closeDate = normalizeDateAfterAnchor(closeCell, openMs, nowMs);
+      const closeMs = closeDate ? parseFlexibleDateMs(closeDate, nowMs) : null;
+
+      const allotmentDate = normalizeDateAfterAnchor(boaCell, closeMs ?? openMs, nowMs);
+      const allotMs = allotmentDate ? parseFlexibleDateMs(allotmentDate, nowMs) : null;
+
+      const listingDate = normalizeDateAfterAnchor(
+        listingCell,
+        allotMs ?? closeMs ?? openMs,
+        nowMs
+      );
+
+      const updatedCell =
+        colUpdated !== -1 && colUpdated < cells.length
+          ? $(cells[colUpdated]).text().replace(/\s+/g, " ").trim()
+          : "";
+      const gmpUpdatedAtMs =
+        gmpRupees !== undefined ? parseUpdatedTimestampMs(updatedCell, nowMs) : undefined;
+
+      const isWithdrawn = isWithdrawnOrCancelled(rawNameCell) || undefined;
+
+      ipoRecords.push({
+        companyName,
+        boardType,
+        source: sourceName,
+        isAuthoritative: false,
+        isWithdrawn,
+        openDate,
+        closeDate,
+        allotmentDate,
+        listingDate,
+        priceLow,
+        priceHigh,
+        lotSize,
+        issueSizeCr,
+        gmpRupees,
+        gmpUpdatedAtMs
+      });
+
+      if (colSub !== -1 && colSub < cells.length) {
+        const subCell = $(cells[colSub]).text().replace(/\s+/g, " ").trim();
+        const totalSubX = parseSubscriptionX(subCell);
+        if (totalSubX !== undefined) {
+          subscriptionRecords.push({
+            companyName,
+            boardType,
+            source: sourceName,
+            isAuthoritative: false,
+            totalSubX,
+            subUpdatedAtMs: parseUpdatedTimestampMs(updatedCell, nowMs)
+          });
+        }
+      }
+    }
+  });
+
+  return { ipoRecords, subscriptionRecords };
 }
 
 interface TableColumnMap {
@@ -65,13 +625,13 @@ function mapIpoColumns(headers: string[]): TableColumnMap {
       map.closeDate = idx;
     } else if (map.allotmentDate === -1 && (h.includes("allot") || h.includes("boa"))) {
       map.allotmentDate = idx;
-    } else if (map.listingDate === -1 && h.includes("listing") && !h.includes("gain") && !h.includes("price") && !h.includes("est")) {
+    } else if (map.listingDate === -1 && (h.includes("listing") || h === "list date") && !h.includes("gain") && !h.includes("price") && !h.includes("est")) {
       map.listingDate = idx;
     } else if (map.dateRange === -1 && (h === "date" || h === "dates" || h.includes("ipo date") || h.includes("issue date"))) {
       map.dateRange = idx;
     } else if (map.gmp === -1 && (h === "gmp" || h.startsWith("gmp ") || h.includes("grey market") || h.includes("ipo gmp"))) {
       map.gmp = idx;
-    } else if (map.price === -1 && (h.includes("price") || h.includes("band")) && !h.includes("listing") && !h.includes("est") && !h.includes("kostak")) {
+    } else if (map.price === -1 && (h.includes("price") || h.includes("band")) && !h.includes("listing") && !h.includes("list price") && !h.includes("est") && !h.includes("kostak")) {
       map.price = idx;
     } else if (map.lotSize === -1 && (h.includes("lot") || h.includes("min qty") || h.includes("shares"))) {
       map.lotSize = idx;
@@ -88,8 +648,7 @@ function mapIpoColumns(headers: string[]): TableColumnMap {
 }
 
 /**
- * Ported from Android LiveGmpRepository.parseHtmlGmpTables using cheerio.
- * Handles Chittorgarh, IPOWatch, and InvestorGain web HTML tables.
+ * Generic HTML table parser retained for generic/fallback HTML IPO tables.
  */
 export function parseHtmlGmpTables(
   html: string,
@@ -103,33 +662,13 @@ export function parseHtmlGmpTables(
 
   $("table").each((_, tableEl) => {
     const $table = $(tableEl);
-    const rows = $table.find("tr").toArray();
-    if (rows.length < 2) return;
+    const structure = extractTableStructure($, $table);
+    if (!structure) return;
 
-    // Locate header row (prefer thead th, else first row with >=2 cells)
-    let headerRowIndex = 0;
-    let headers: string[] = [];
-
-    const theadCells = $table.find("thead tr").first().find("th, td").toArray();
-    if (theadCells.length >= 2) {
-      headers = theadCells.map((el) => $(el).text().trim());
-      headerRowIndex = $table.find("thead tr").length;
-    } else {
-      for (let i = 0; i < Math.min(rows.length, 3); i++) {
-        const cells = $(rows[i]).find("th, td").toArray();
-        if (cells.length >= 2) {
-          headers = cells.map((el) => $(el).text().trim());
-          headerRowIndex = i + 1;
-          break;
-        }
-      }
-    }
-
-    if (headers.length < 2) return;
+    const { headers, bodyRows } = structure;
     const cols = mapIpoColumns(headers);
     if (cols.name === -1) return;
 
-    // Require at least one useful IPO data column besides name
     const hasUsefulColumn =
       cols.openDate !== -1 ||
       cols.closeDate !== -1 ||
@@ -139,11 +678,6 @@ export function parseHtmlGmpTables(
       cols.gmp !== -1 ||
       cols.issueSize !== -1;
     if (!hasUsefulColumn) return;
-
-    const bodyRows =
-      $table.find("tbody tr").length > 0
-        ? $table.find("tbody tr").toArray()
-        : rows.slice(headerRowIndex);
 
     for (const rowEl of bodyRows) {
       const cells = $(rowEl).find("td").toArray();
@@ -209,7 +743,7 @@ export function parseHtmlGmpTables(
       if (cols.registrar !== -1 && cols.registrar < cells.length) {
         const $regCell = $(cells[cols.registrar]);
         const text = $regCell.text().replace(/\s+/g, " ").trim();
-        if (text && !/^(-+|--+|na|n\/a|tba)$/i.test(text)) {
+        if (text && !/^([\-–—]+|na|n\/a|tba)$/i.test(text)) {
           registrarName = text;
         }
         const href = $regCell.find("a").first().attr("href");
@@ -228,6 +762,7 @@ export function parseHtmlGmpTables(
         source: sourceName,
         isAuthoritative: false,
         isWithdrawn,
+        statusHint: mapStatusHint(statusText),
         openDate,
         closeDate,
         allotmentDate,
@@ -278,7 +813,7 @@ function mapSubColumns(headers: string[]): SubColumnMap {
       map.name = idx;
     } else if (map.category === -1 && (h.includes("category") || h.includes("board") || h.includes("type"))) {
       map.category = idx;
-    } else if (map.qib === -1 && (h.includes("qib"))) {
+    } else if (map.qib === -1 && h.includes("qib")) {
       map.qib = idx;
     } else if (map.bNii === -1 && (h.includes("bnii") || h.includes("b nii") || h.includes("b hni") || h.includes("bhni") || (h.includes("nii") && h.includes("10")))) {
       map.bNii = idx;
@@ -288,9 +823,9 @@ function mapSubColumns(headers: string[]): SubColumnMap {
       map.niiFallback = idx;
     } else if (map.retail === -1 && (h.includes("retail") || h === "rii" || h.includes("riis"))) {
       map.retail = idx;
-    } else if (map.employee === -1 && (h.includes("emp"))) {
+    } else if (map.employee === -1 && h.includes("emp")) {
       map.employee = idx;
-    } else if (map.total === -1 && (h.includes("total"))) {
+    } else if (map.total === -1 && h.includes("total")) {
       map.total = idx;
     }
   });
@@ -299,7 +834,7 @@ function mapSubColumns(headers: string[]): SubColumnMap {
 }
 
 /**
- * Parses Chittorgarh and IPOWatch HTML subscription tables using cheerio.
+ * Parses HTML subscription tables using cheerio.
  */
 export function parseHtmlSubscriptionTables(
   html: string,
@@ -313,37 +848,15 @@ export function parseHtmlSubscriptionTables(
 
   $("table").each((_, tableEl) => {
     const $table = $(tableEl);
-    const rows = $table.find("tr").toArray();
-    if (rows.length < 2) return;
+    const structure = extractTableStructure($, $table);
+    if (!structure) return;
 
-    let headers: string[] = [];
-    let headerRowIndex = 0;
-
-    const theadCells = $table.find("thead tr").first().find("th, td").toArray();
-    if (theadCells.length >= 2) {
-      headers = theadCells.map((el) => $(el).text().trim());
-      headerRowIndex = $table.find("thead tr").length;
-    } else {
-      for (let i = 0; i < Math.min(rows.length, 3); i++) {
-        const cells = $(rows[i]).find("th, td").toArray();
-        if (cells.length >= 2) {
-          headers = cells.map((el) => $(el).text().trim());
-          headerRowIndex = i + 1;
-          break;
-        }
-      }
-    }
-
+    const { headers, bodyRows } = structure;
     const cols = mapSubColumns(headers);
     if (cols.name === -1) return;
     if (cols.total === -1 && cols.qib === -1 && cols.retail === -1 && cols.niiFallback === -1) {
       return;
     }
-
-    const bodyRows =
-      $table.find("tbody tr").length > 0
-        ? $table.find("tbody tr").toArray()
-        : rows.slice(headerRowIndex);
 
     for (const rowEl of bodyRows) {
       const cells = $(rowEl).find("td").toArray();
@@ -402,12 +915,14 @@ export function parseHtmlSubscriptionTables(
 }
 
 /**
- * Extracts table text (or cleaned body text if no tables exist) trimmed to maxChars (default 15,000)
- * for optional Gemini HTML fallback extraction.
+ * Extracts table text trimmed to maxChars (default 15,000) for optional Gemini HTML fallback.
+ * Returns empty string if the HTML contains zero <table> elements so Gemini is never called
+ * on JS-rendered shell pages (e.g. Next.js pages with no static tables).
  */
 export function extractTrimmedTablesText(html: string, maxChars: number = 15_000): string {
   if (!html.trim()) return "";
   const $ = cheerio.load(html);
+  if ($("table").length === 0) return "";
   $("script, style, noscript, svg, iframe, nav, footer").remove();
 
   const lines: string[] = [];
@@ -430,10 +945,8 @@ export function extractTrimmedTablesText(html: string, maxChars: number = 15_000
     }
   });
 
-  let text = lines.join("\n").trim();
-  if (!text) {
-    text = $("body").text().replace(/[ \t]+/g, " ").replace(/\n{2,}/g, "\n").trim();
-  }
+  const text = lines.join("\n").trim();
+  if (!text) return "";
 
   if (text.length > maxChars) {
     return text.slice(0, maxChars);

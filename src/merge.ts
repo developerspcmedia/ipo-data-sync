@@ -24,6 +24,7 @@ import type {
   IpoLiveBundleDoc,
   IpoStatus,
   ItemSourceCounts,
+  MergeConflict,
   RawIpoRecord,
   RawSubscriptionRecord,
   SelectionStats
@@ -79,48 +80,133 @@ function isAuthoritativeSource(sourceName: string, explicitFlag?: boolean): bool
   return family === "nse" || family === "bse";
 }
 
+/**
+ * Source priority order when resolving conflicts:
+ * 1 = NSE / BSE (authoritative exchange)
+ * 2 = InvestorGain
+ * 3 = IPOWatch
+ * 4 = Any other source
+ */
+export function getSourcePriority(sourceName: string, explicitAuth?: boolean): number {
+  const family = getSourceFamily(sourceName);
+  if (explicitAuth || family === "nse" || family === "bse") return 1;
+  if (family === "investorgain") return 2;
+  if (family === "ipowatch") return 3;
+  return 4;
+}
+
 interface SourcedValue<T> {
   value: T;
+  source: string;
   family: string;
+  priority: number;
   authoritative: boolean;
 }
 
 /**
- * Accepts a field value ONLY when:
- * 1. An authoritative exchange source (NSE/BSE) provides it, OR
- * 2. At least two independent source families agree on the same value.
+ * Accepts a valid single-source value directly.
+ * When multiple sources provide values and disagree, prefers NSE > InvestorGain > IPOWatch
+ * and reports the conflict via `onConflict`.
  */
-function resolveAgreedValue<T>(
+function resolvePrioritizedValue<T>(
   candidates: SourcedValue<T>[],
-  keyFn: (v: T) => string
+  keyFn: (v: T) => string,
+  onConflict?: (chosen: SourcedValue<T>, allDistinct: Array<{ source: string; value: string }>) => void
 ): T | undefined {
   if (candidates.length === 0) return undefined;
 
-  // Priority 1: Authoritative exchange source (NSE / BSE)
-  const auth = candidates.find((c) => c.authoritative);
-  if (auth) return auth.value;
+  const sorted = [...candidates].sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    return a.source.localeCompare(b.source);
+  });
 
-  // Priority 2: >= 2 independent source families agreeing on the exact value
-  const byKey = new Map<string, { value: T; families: Set<string> }>();
-  for (const c of candidates) {
-    const key = keyFn(c.value);
-    const existing = byKey.get(key);
-    if (existing) {
-      existing.families.add(c.family);
-    } else {
-      byKey.set(key, { value: c.value, families: new Set([c.family]) });
+  const chosen = sorted[0];
+  const chosenKey = keyFn(chosen.value);
+
+  // Detect disagreements across sources
+  const seenKeys = new Set<string>([chosenKey]);
+  const distinctEntries: Array<{ source: string; value: string }> = [
+    { source: chosen.source, value: chosenKey }
+  ];
+
+  for (let i = 1; i < sorted.length; i++) {
+    const k = keyFn(sorted[i].value);
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      distinctEntries.push({ source: sorted[i].source, value: k });
     }
   }
 
-  let best: { value: T; count: number } | undefined;
-  for (const entry of byKey.values()) {
-    if (entry.families.size >= 2) {
-      if (!best || entry.families.size > best.count) {
-        best = { value: entry.value, count: entry.families.size };
-      }
+  if (distinctEntries.length > 1 && onConflict) {
+    onConflict(chosen, distinctEntries);
+  }
+
+  return chosen.value;
+}
+
+/**
+ * Resolves price band with NSE > InvestorGain > IPOWatch priority.
+ * If a higher-priority source reports a single upper price (e.g. InvestorGain "₹142") and a
+ * lower-priority source reports a full band ending at that exact price (e.g. IPOWatch "₹130 - ₹142"),
+ * preserve the full band without treating it as a conflict.
+ */
+function resolvePriceBandValue(
+  candidates: SourcedValue<{ low: number; high: number }>[],
+  onConflict?: (
+    chosen: { value: { low: number; high: number }; source: string },
+    allDistinct: Array<{ source: string; value: string }>
+  ) => void
+): { low: number; high: number } | undefined {
+  if (candidates.length === 0) return undefined;
+
+  const sorted = [...candidates].sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    return a.source.localeCompare(b.source);
+  });
+
+  const primary = sorted[0];
+  let chosenValue = primary.value;
+  let chosenSource = primary.source;
+
+  // Upgrade single-price (low === high) to matching full band if another source has same high
+  if (primary.value.low === primary.value.high) {
+    const matchingBand = sorted.find(
+      (c) => c.value.high === primary.value.high && c.value.low < c.value.high
+    );
+    if (matchingBand) {
+      chosenValue = matchingBand.value;
     }
   }
-  return best?.value;
+
+  // Only flag a real conflict if another source disagrees on high, or both are ranges with different low
+  const formatBand = (v: { low: number; high: number }): string =>
+    v.low === v.high ? `${v.high}` : `${v.low}-${v.high}`;
+  const conflictCandidates: Array<{ source: string; value: string }> = [
+    { source: chosenSource, value: formatBand(chosenValue) }
+  ];
+  const seenKeys = new Set<string>([formatBand(chosenValue)]);
+  let hasRealConflict = false;
+
+  for (const c of sorted) {
+    const isCompatibleSingleHigh =
+      c.value.low === c.value.high && c.value.high === chosenValue.high;
+    const isSameBand =
+      c.value.low === chosenValue.low && c.value.high === chosenValue.high;
+    if (isSameBand || isCompatibleSingleHigh) continue;
+
+    hasRealConflict = true;
+    const k = formatBand(c.value);
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      conflictCandidates.push({ source: c.source, value: k });
+    }
+  }
+
+  if (hasRealConflict && onConflict) {
+    onConflict({ value: chosenValue, source: chosenSource }, conflictCandidates);
+  }
+
+  return chosenValue;
 }
 
 interface GmpObservation {
@@ -974,8 +1060,8 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
  * 3. Drops placeholders and withdrawn/cancelled IPOs early and tracks drop counts.
  * 4. Allows per-field fallback from existingItems ONLY for items present in the new selection
  *    whose old item was lastSeenAtMs within the last 24 hours.
- * 5. Applies GMP recency / >30% median rule, 2-source agreement / NSE authority rule,
- *    and subscription updates for LIVE or closed-within-2-days IPOs.
+ * 5. Applies GMP recency / >30% median rule, accepts valid single-source dates/fields with
+ *    NSE > InvestorGain > IPOWatch conflict priority (and conflict logging), and subscription updates.
  * 6. Filters to strict IST relevance windows and caps at maxIpos (default 20) in priority order.
  * 7. Tracks item source counts: newlySelected, carriedOverUnchanged, updated, and dropped.
  */
@@ -985,7 +1071,7 @@ export function mergeIpoCatalogWithStats(
   newSubRecords: RawSubscriptionRecord[],
   nowMs: number = Date.now(),
   maxIpos: number = parseMaxIpos(process.env.MAX_IPOS)
-): { ipos: IpoBundleItem[]; stats: SelectionStats } {
+): { ipos: IpoBundleItem[]; stats: SelectionStats; conflicts: MergeConflict[] } {
   interface CompanyGroup {
     id: string;
     normalizedKey: string;
@@ -1069,6 +1155,7 @@ export function mergeIpoCatalogWithStats(
   }
 
   const candidateItems: IpoBundleItem[] = [];
+  const conflicts: MergeConflict[] = [];
 
   for (const group of groups) {
     if (group.hasWithdrawn) {
@@ -1131,7 +1218,8 @@ export function mergeIpoCatalogWithStats(
       }
     }
 
-    // 1) Agreed Dates, Price Band, Lot Size (2 independent sources agree OR NSE/BSE)
+    // 1) Resolve Dates, Price Band, Lot Size:
+    //    Accept single-source validated values; on disagreement prefer NSE > InvestorGain > IPOWatch and log conflict.
     const openCandidates: SourcedValue<string>[] = [];
     const closeCandidates: SourcedValue<string>[] = [];
     const allotCandidates: SourcedValue<string>[] = [];
@@ -1143,11 +1231,20 @@ export function mergeIpoCatalogWithStats(
     for (const r of group.records) {
       const family = getSourceFamily(r.source);
       const authoritative = isAuthoritativeSource(r.source, r.isAuthoritative);
+      const priority = getSourcePriority(r.source, r.isAuthoritative);
 
-      if (r.openDate) openCandidates.push({ value: r.openDate, family, authoritative });
-      if (r.closeDate) closeCandidates.push({ value: r.closeDate, family, authoritative });
-      if (r.allotmentDate) allotCandidates.push({ value: r.allotmentDate, family, authoritative });
-      if (r.listingDate) listCandidates.push({ value: r.listingDate, family, authoritative });
+      if (r.openDate && parseFlexibleDateMs(r.openDate, nowMs) !== null) {
+        openCandidates.push({ value: r.openDate, source: r.source, family, priority, authoritative });
+      }
+      if (r.closeDate && parseFlexibleDateMs(r.closeDate, nowMs) !== null) {
+        closeCandidates.push({ value: r.closeDate, source: r.source, family, priority, authoritative });
+      }
+      if (r.allotmentDate && parseFlexibleDateMs(r.allotmentDate, nowMs) !== null) {
+        allotCandidates.push({ value: r.allotmentDate, source: r.source, family, priority, authoritative });
+      }
+      if (r.listingDate && parseFlexibleDateMs(r.listingDate, nowMs) !== null) {
+        listCandidates.push({ value: r.listingDate, source: r.source, family, priority, authoritative });
+      }
 
       if (
         r.priceLow !== undefined &&
@@ -1157,13 +1254,15 @@ export function mergeIpoCatalogWithStats(
       ) {
         priceCandidates.push({
           value: { low: r.priceLow, high: r.priceHigh },
+          source: r.source,
           family,
+          priority,
           authoritative
         });
       }
 
       if (r.lotSize !== undefined && r.lotSize > 0) {
-        lotCandidates.push({ value: r.lotSize, family, authoritative });
+        lotCandidates.push({ value: r.lotSize, source: r.source, family, priority, authoritative });
       }
 
       if (r.gmpRupees !== undefined && isValidGmp(r.gmpRupees)) {
@@ -1175,59 +1274,82 @@ export function mergeIpoCatalogWithStats(
       }
     }
 
-    const agreedOpen = resolveAgreedValue(openCandidates, (v) => v);
-    const agreedClose = resolveAgreedValue(closeCandidates, (v) => v);
-    const agreedAllot = resolveAgreedValue(allotCandidates, (v) => v);
-    const agreedListing = resolveAgreedValue(listCandidates, (v) => v);
-    const agreedPrice = resolveAgreedValue(priceCandidates, (v) => `${v.low}:${v.high}`);
-    const agreedLot = resolveAgreedValue(lotCandidates, (v) => String(v));
-
-    // Apply agreed dates only if non-empty and consistent (never overwrite good data with empty)
-    const candidateOpen = agreedOpen || target.openDate;
-    const candidateClose = agreedClose || target.closeDate;
-    if (areDatesConsistent(candidateOpen, candidateClose, nowMs)) {
-      if (agreedOpen) target.openDate = agreedOpen;
-      if (agreedClose) target.closeDate = agreedClose;
-    } else if (agreedOpen && agreedClose && areDatesConsistent(agreedOpen, agreedClose, nowMs)) {
-      target.openDate = agreedOpen;
-      target.closeDate = agreedClose;
-    }
-
-    if (agreedAllot) {
-      target.allotmentDate = agreedAllot;
-    } else if (!target.allotmentDate && allotCandidates.length > 0 && (target.openDate || target.closeDate)) {
-      // Allow single-source allotmentDate (e.g. InvestorGain BoA Dt) only when core dates are verified
-      const closeMs = parseFlexibleDateMs(target.closeDate, nowMs);
-      const validAllot = allotCandidates.find((c) => {
-        const aMs = parseFlexibleDateMs(c.value, nowMs);
-        return aMs !== null && (closeMs === null || aMs >= closeMs);
+    const recordConflict = (
+      field: MergeConflict["field"],
+      chosenValue: string,
+      chosenSource: string,
+      allDistinct: Array<{ source: string; value: string }>
+    ): void => {
+      conflicts.push({
+        id: target.id,
+        companyName: target.companyName,
+        field,
+        chosen: chosenValue,
+        chosenSource,
+        candidates: allDistinct
       });
-      if (validAllot) {
-        target.allotmentDate = validAllot.value;
-      }
+    };
+
+    const resolvedOpen = resolvePrioritizedValue(openCandidates, (v) => v, (chosen, all) =>
+      recordConflict("openDate", chosen.value, chosen.source, all)
+    );
+    const resolvedClose = resolvePrioritizedValue(closeCandidates, (v) => v, (chosen, all) =>
+      recordConflict("closeDate", chosen.value, chosen.source, all)
+    );
+    const resolvedAllot = resolvePrioritizedValue(allotCandidates, (v) => v, (chosen, all) =>
+      recordConflict("allotmentDate", chosen.value, chosen.source, all)
+    );
+    const resolvedListing = resolvePrioritizedValue(listCandidates, (v) => v, (chosen, all) =>
+      recordConflict("listingDate", chosen.value, chosen.source, all)
+    );
+    const resolvedPrice = resolvePriceBandValue(priceCandidates, (chosen, all) =>
+      recordConflict(
+        "priceBand",
+        chosen.value.low === chosen.value.high
+          ? `${chosen.value.high}`
+          : `${chosen.value.low}-${chosen.value.high}`,
+        chosen.source,
+        all
+      )
+    );
+    const resolvedLot = resolvePrioritizedValue(lotCandidates, (v) => String(v), (chosen, all) =>
+      recordConflict("lotSize", String(chosen.value), chosen.source, all)
+    );
+
+    // Apply resolved dates only if non-empty and consistent (never overwrite good data with empty)
+    const candidateOpen = resolvedOpen || target.openDate;
+    const candidateClose = resolvedClose || target.closeDate;
+    if (areDatesConsistent(candidateOpen, candidateClose, nowMs)) {
+      if (resolvedOpen) target.openDate = resolvedOpen;
+      if (resolvedClose) target.closeDate = resolvedClose;
+    } else if (resolvedOpen && resolvedClose && areDatesConsistent(resolvedOpen, resolvedClose, nowMs)) {
+      target.openDate = resolvedOpen;
+      target.closeDate = resolvedClose;
     }
 
-    if (agreedListing) target.listingDate = agreedListing;
-
-    // Apply agreed price band (never overwrite good positive prices with 0)
-    if (agreedPrice && agreedPrice.low > 0 && agreedPrice.high >= agreedPrice.low) {
-      target.priceLow = agreedPrice.low;
-      target.priceHigh = agreedPrice.high;
+    if (resolvedAllot) {
+      target.allotmentDate = resolvedAllot;
     }
 
-    // Apply agreed lot size (never overwrite good positive lotSize with 0)
-    if (agreedLot !== undefined && agreedLot > 0) {
-      target.lotSize = agreedLot;
+    if (resolvedListing) {
+      target.listingDate = resolvedListing;
     }
 
-    // Issue size (prefer authoritative, then positive non-zero; never overwrite with 0)
-    const issueSizeRec =
-      group.records.find(
-        (r) =>
-          isAuthoritativeSource(r.source, r.isAuthoritative) &&
-          r.issueSizeCr !== undefined &&
-          r.issueSizeCr > 0
-      ) ?? group.records.find((r) => r.issueSizeCr !== undefined && r.issueSizeCr > 0);
+    // Apply resolved price band (never overwrite good positive prices with 0)
+    if (resolvedPrice && resolvedPrice.low > 0 && resolvedPrice.high >= resolvedPrice.low) {
+      target.priceLow = resolvedPrice.low;
+      target.priceHigh = resolvedPrice.high;
+    }
+
+    // Apply resolved lot size (never overwrite good positive lotSize with 0)
+    if (resolvedLot !== undefined && resolvedLot > 0) {
+      target.lotSize = resolvedLot;
+    }
+
+    // Issue size (prefer NSE > InvestorGain > IPOWatch, positive non-zero; never overwrite with 0)
+    const issueSizeRec = [...group.records]
+      .filter((r) => r.issueSizeCr !== undefined && r.issueSizeCr > 0)
+      .sort((a, b) => getSourcePriority(a.source, a.isAuthoritative) - getSourcePriority(b.source, b.isAuthoritative))[0];
     if (issueSizeRec?.issueSizeCr && issueSizeRec.issueSizeCr > 0) {
       target.issueSizeCr = issueSizeRec.issueSizeCr;
     }
@@ -1309,7 +1431,7 @@ export function mergeIpoCatalogWithStats(
     }
   };
 
-  return { ipos: selection.ipos, stats };
+  return { ipos: selection.ipos, stats, conflicts };
 }
 
 /**

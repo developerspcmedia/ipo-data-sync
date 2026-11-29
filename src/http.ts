@@ -37,7 +37,7 @@ export class PoliteHttpClient {
   private readonly hostQueue = new Map<string, Promise<void>>();
   private readonly hostLastRequestAt = new Map<string, number>();
   private nseCookieHeader: string | null = null;
-  private nseWarmedUp = false;
+  private nseWarmupPromise: Promise<string | null> | null = null;
 
   constructor(minHostDelayMs: number = DEFAULT_MIN_HOST_DELAY_MS) {
     this.minHostDelayMs = minHostDelayMs;
@@ -146,61 +146,64 @@ export class PoliteHttpClient {
 
   /**
    * Optional NSE session warmup to obtain cookies before querying NSE API endpoints.
-   * Silently tolerates 401/403 blocks.
+   * Deduplicates concurrent warmup calls via a shared promise and silently tolerates 401/403 blocks.
    */
   async warmUpNseSession(): Promise<string | null> {
-    if (this.nseWarmedUp) return this.nseCookieHeader;
-    this.nseWarmedUp = true;
+    if (this.nseWarmupPromise) return this.nseWarmupPromise;
 
-    const cookies = new Map<string, string>();
-    const urls = [
-      "https://www.nseindia.com/",
-      "https://www.nseindia.com/market-data/all-upcoming-issues-ipo"
-    ];
+    this.nseWarmupPromise = (async () => {
+      const cookies = new Map<string, string>();
+      const urls = [
+        "https://www.nseindia.com/",
+        "https://www.nseindia.com/market-data/all-upcoming-issues-ipo"
+      ];
 
-    for (const url of urls) {
-      await this.waitForHostSlot(url);
-      try {
-        const res = await fetch(url, {
-          method: "GET",
-          redirect: "follow",
-          signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-          headers: {
-            "User-Agent": DEFAULT_USER_AGENT,
-            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-            ...(cookies.size > 0
-              ? {
-                  Cookie: Array.from(cookies.entries())
-                    .map(([k, v]) => `${k}=${v}`)
-                    .join("; ")
-                }
-              : {})
+      for (const url of urls) {
+        await this.waitForHostSlot(url);
+        try {
+          const res = await fetch(url, {
+            method: "GET",
+            redirect: "follow",
+            signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+            headers: {
+              "User-Agent": DEFAULT_USER_AGENT,
+              Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+              "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+              ...(cookies.size > 0
+                ? {
+                    Cookie: Array.from(cookies.entries())
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join("; ")
+                  }
+                : {})
+            }
+          });
+
+          const setCookies =
+            typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+          for (const rawCookie of setCookies) {
+            const pair = rawCookie.split(";")[0]?.trim();
+            if (!pair) continue;
+            const eq = pair.indexOf("=");
+            if (eq > 0) {
+              cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+            }
           }
-        });
-
-        const setCookies =
-          typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
-        for (const rawCookie of setCookies) {
-          const pair = rawCookie.split(";")[0]?.trim();
-          if (!pair) continue;
-          const eq = pair.indexOf("=");
-          if (eq > 0) {
-            cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
-          }
+        } catch {
+          // Ignore NSE warmup errors; API fetch will cleanly record failure if blocked
         }
-      } catch {
-        // Ignore NSE warmup errors; API fetch will cleanly record failure if blocked
       }
-    }
 
-    this.nseCookieHeader =
-      cookies.size > 0
-        ? Array.from(cookies.entries())
-            .map(([k, v]) => `${k}=${v}`)
-            .join("; ")
-        : null;
-    return this.nseCookieHeader;
+      this.nseCookieHeader =
+        cookies.size > 0
+          ? Array.from(cookies.entries())
+              .map(([k, v]) => `${k}=${v}`)
+              .join("; ")
+          : null;
+      return this.nseCookieHeader;
+    })();
+
+    return this.nseWarmupPromise;
   }
 
   async fetchNseJson(url: string): Promise<HttpResponseResult> {

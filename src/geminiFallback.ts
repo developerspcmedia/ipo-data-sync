@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { normalizeDateString } from "./dates.js";
 import { cleanCompanyName, detectBoardType } from "./normalize.js";
-import { extractTrimmedTablesText } from "./parsers/htmlTables.js";
+import { extractTrimmedTablesText, hasHtmlTable } from "./parsers/htmlTables.js";
 import type { BoardType, RawIpoRecord, RawSubscriptionRecord } from "./types.js";
 import { filterValidIpoRecords, filterValidSubscriptionRecords } from "./validation.js";
 
@@ -131,6 +131,7 @@ export class GeminiFallbackExtractor {
     nowMs: number = Date.now()
   ): Promise<RawIpoRecord[]> {
     if (!this.isEnabled()) return [];
+    if (!hasHtmlTable(html)) return [];
     const trimmed = extractTrimmedTablesText(html, MAX_GEMINI_INPUT_CHARS);
     if (trimmed.length < 40) return [];
 
@@ -210,6 +211,7 @@ export class GeminiFallbackExtractor {
     nowMs: number = Date.now()
   ): Promise<RawSubscriptionRecord[]> {
     if (!this.isEnabled()) return [];
+    if (!hasHtmlTable(html)) return [];
     const trimmed = extractTrimmedTablesText(html, MAX_GEMINI_INPUT_CHARS);
     if (trimmed.length < 40) return [];
 

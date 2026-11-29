@@ -152,10 +152,26 @@ export interface RawSubscriptionRecord {
   subUpdatedAtMs: number;
 }
 
+export interface MergeConflict {
+  id: string;
+  companyName: string;
+  field:
+    | "openDate"
+    | "closeDate"
+    | "allotmentDate"
+    | "listingDate"
+    | "priceBand"
+    | "lotSize";
+  chosen: string;
+  chosenSource: string;
+  candidates: Array<{ source: string; value: string }>;
+}
+
 export interface SourceFetchResult {
   sourceName: string;
   kind: "catalog" | "gmp" | "subscription";
   ok: boolean;
+  httpStatus?: number;
   ipoRecords: RawIpoRecord[];
   subscriptionRecords: RawSubscriptionRecord[];
   error?: string;

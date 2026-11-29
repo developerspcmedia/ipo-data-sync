@@ -135,7 +135,7 @@ export function parseFlexibleDateMs(raw: string | null | undefined, referenceMs:
   const cleaned = cleanDateToken(raw);
   if (
     !cleaned ||
-    /^(tba|na|n\/a|nil|none|-+|--+|upcoming|to be announced|expected|not announced)$/i.test(cleaned)
+    /^(tba|na|n\/a|nil|none|[\-–—]+|upcoming|to be announced|expected|not announced)$/i.test(cleaned)
   ) {
     return null;
   }
@@ -200,60 +200,191 @@ export function normalizeDateString(raw: string | null | undefined, referenceMs:
   return ms === null ? undefined : formatIstDate(ms);
 }
 
+function hasExplicitYear(raw: string): boolean {
+  return (
+    /\b20\d{2}\b/.test(raw) ||
+    /^\d{1,2}[\s\-\/,.]+[A-Za-z]{3,9}[\s\-\/,.]+\d{2,4}\b/.test(raw) ||
+    /^[A-Za-z]{3,9}[\s\-\/]+\d{1,2}[\s,]+\d{2,4}\b/.test(raw) ||
+    /^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}$/.test(raw)
+  );
+}
+
+function extractExplicitYear(raw: string): number | null {
+  const m4 = raw.match(/\b(20\d{2})\b/);
+  if (m4) return Number(m4[1]);
+  const dmy = raw.match(/^\d{1,2}[\s\-\/,.]+[A-Za-z]{3,9}[\s\-\/,.]+(\d{2})$/);
+  if (dmy) return 2000 + Number(dmy[1]);
+  const num = raw.match(/^\d{1,2}[\/\-]\d{1,2}[\/\-](\d{2})$/);
+  if (num) return 2000 + Number(num[1]);
+  return null;
+}
+
+function parseYearlessMonthDay(raw: string): { month: number; day: number } | null {
+  const cleaned = cleanDateToken(raw);
+  const dmText = cleaned.match(/^(\d{1,2})[\s\-]+([A-Za-z]{3,9})$/);
+  if (dmText) {
+    const day = Number(dmText[1]);
+    const month = MONTH_MAP[dmText[2].toLowerCase()];
+    if (month) return { month, day };
+  }
+  const mdText = cleaned.match(/^([A-Za-z]{3,9})[\s\-]+(\d{1,2})$/);
+  if (mdText) {
+    const month = MONTH_MAP[mdText[1].toLowerCase()];
+    const day = Number(mdText[2]);
+    if (month) return { month, day };
+  }
+  return null;
+}
+
+/**
+ * Parses a date string, anchoring yearless dates (like "02-Jan") on or after an earlier
+ * anchor date (like openDate "30 Dec 2026") so Dec -> Jan year rollover is resolved accurately.
+ */
+export function normalizeDateAfterAnchor(
+  raw: string | null | undefined,
+  anchorMs: number | null,
+  referenceMs: number = Date.now()
+): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = cleanDateToken(raw);
+  if (
+    !cleaned ||
+    /^(tba|na|n\/a|nil|none|[\-–—]+|upcoming|to be announced|expected|not announced)$/i.test(cleaned)
+  ) {
+    return undefined;
+  }
+
+  if (anchorMs !== null && !hasExplicitYear(cleaned)) {
+    const md = parseYearlessMonthDay(cleaned);
+    if (md) {
+      const anchorYear = toIstParts(anchorMs).year;
+      const sameYear = istDateToUtcMs(anchorYear, md.month, md.day);
+      if (sameYear !== null && sameYear >= anchorMs) {
+        return formatIstDate(sameYear);
+      }
+      const nextYear = istDateToUtcMs(anchorYear + 1, md.month, md.day);
+      if (nextYear !== null && nextYear >= anchorMs && nextYear - anchorMs <= 90 * DAY_MS) {
+        return formatIstDate(nextYear);
+      }
+      if (sameYear !== null) {
+        return formatIstDate(sameYear);
+      }
+    }
+  }
+
+  return normalizeDateString(cleaned, anchorMs ?? referenceMs);
+}
+
 /**
  * Parses common Indian IPO date ranges such as:
- * - "25 Nov 2026 - 27 Nov 2026"
- * - "25-27 Nov 2026"
- * - "25 Nov - 27 Nov 2026"
+ * - "1 Dec 2026 – 3 Dec 2026" (en dash U+2013)
+ * - "25 Nov - 27 Nov" (yearless)
+ * - "29 Dec – 2 Jan" (yearless Dec -> Jan rollover)
+ * - "25-27 Nov 2026" / "25-27 Nov"
+ * - "25 Nov to 27 Nov 2026"
  * - "Nov 25 - 27, 2026"
- * - "25 Nov to 27 Nov"
+ * Always outputs IST "dd MMM yyyy" with closeDate >= openDate.
  */
 export function parseDateRange(
   raw: string | null | undefined,
   referenceMs: number = Date.now()
 ): { openDate?: string; closeDate?: string } {
   if (!raw) return {};
-  const cleaned = cleanDateToken(raw).replace(/[–—]/g, "-");
-  if (!cleaned) return {};
+  const cleaned = cleanDateToken(raw);
+  if (
+    !cleaned ||
+    /^(tba|na|n\/a|nil|none|[\-–—]+|upcoming|to be announced|expected|not announced)$/i.test(cleaned)
+  ) {
+    return {};
+  }
 
-  // Compact same-month range: "25-27 Nov 2026" or "25 - 27 Nov"
-  const sameMonthDmy = cleaned.match(/^(\d{1,2})\s*-\s*(\d{1,2})\s+([A-Za-z]{3,9})(?:\s*,?\s*(\d{2,4}))?$/);
+  // Compact same-month DMY range: "25-27 Nov 2026", "25 – 27 Nov", "25 to 27 Nov"
+  const sameMonthDmy = cleaned.match(
+    /^(\d{1,2})\s*(?:[\-–—]|to)\s*(\d{1,2})\s+([A-Za-z]{3,9})(?:\s*,?\s*(\d{2,4}))?$/i
+  );
   if (sameMonthDmy) {
-    const suffix = sameMonthDmy[4] ? `${sameMonthDmy[3]} ${sameMonthDmy[4]}` : sameMonthDmy[3];
+    const suffix = sameMonthDmy[4]
+      ? `${sameMonthDmy[3]} ${sameMonthDmy[4]}`
+      : sameMonthDmy[3];
     const openMs = parseFlexibleDateMs(`${sameMonthDmy[1]} ${suffix}`, referenceMs);
-    const closeMs = parseFlexibleDateMs(`${sameMonthDmy[2]} ${suffix}`, referenceMs);
+    const closeMs = parseFlexibleDateMs(`${sameMonthDmy[2]} ${suffix}`, openMs ?? referenceMs);
     return {
       openDate: openMs !== null ? formatIstDate(openMs) : undefined,
       closeDate: closeMs !== null ? formatIstDate(closeMs) : undefined
     };
   }
 
-  // Compact same-month MDY: "Nov 25-27, 2026" or "Nov 25 - 27"
-  const sameMonthMdy = cleaned.match(/^([A-Za-z]{3,9})\s+(\d{1,2})\s*-\s*(\d{1,2})(?:\s*,?\s*(\d{2,4}))?$/);
+  // Compact same-month MDY range: "Nov 25-27, 2026" or "Nov 25 – 27"
+  const sameMonthMdy = cleaned.match(
+    /^([A-Za-z]{3,9})\s+(\d{1,2})\s*(?:[\-–—]|to)\s*(\d{1,2})(?:\s*,?\s*(\d{2,4}))?$/i
+  );
   if (sameMonthMdy) {
     const yearPart = sameMonthMdy[4] ? `, ${sameMonthMdy[4]}` : "";
     const openMs = parseFlexibleDateMs(`${sameMonthMdy[1]} ${sameMonthMdy[2]}${yearPart}`, referenceMs);
-    const closeMs = parseFlexibleDateMs(`${sameMonthMdy[1]} ${sameMonthMdy[3]}${yearPart}`, referenceMs);
+    const closeMs = parseFlexibleDateMs(
+      `${sameMonthMdy[1]} ${sameMonthMdy[3]}${yearPart}`,
+      openMs ?? referenceMs
+    );
     return {
       openDate: openMs !== null ? formatIstDate(openMs) : undefined,
       closeDate: closeMs !== null ? formatIstDate(closeMs) : undefined
     };
   }
 
-  // Two-part range separated by " to " or " - "
-  const parts = cleaned.split(/\s+(?:to|-)\s+/i);
-  if (parts.length === 2) {
-    const rightMs = parseFlexibleDateMs(parts[1], referenceMs);
-    let leftStr = parts[0];
-    // If right has a year and left does not, inherit year from right
-    const rightYear = parts[1].match(/\b(20\d{2})\b/);
-    if (rightYear && !/\b20\d{2}\b/.test(leftStr)) {
-      leftStr = `${leftStr} ${rightYear[1]}`;
+  // Split two-part range:
+  // 1) En-dash / em-dash (works with or without surrounding spaces, never splits "29-Nov")
+  // 2) Spaced hyphen or "to" ("25 Nov - 27 Nov", "25 Nov to 27 Nov")
+  let parts: string[] = [];
+  if (/[–—]/.test(cleaned)) {
+    parts = cleaned.split(/\s*[–—]\s*/);
+  } else {
+    parts = cleaned.split(/\s+(?:to|-)\s+/i);
+  }
+
+  if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
+    const leftRaw = parts[0].trim();
+    const rightRaw = parts[1].trim();
+    const leftYear = extractExplicitYear(leftRaw);
+    const rightYear = extractExplicitYear(rightRaw);
+
+    let openMs: number | null = null;
+    let closeMs: number | null = null;
+
+    if (leftYear !== null && rightYear !== null) {
+      openMs = parseFlexibleDateMs(leftRaw, referenceMs);
+      closeMs = parseFlexibleDateMs(rightRaw, referenceMs);
+    } else if (rightYear !== null && leftYear === null) {
+      closeMs = parseFlexibleDateMs(rightRaw, referenceMs);
+      const md = parseYearlessMonthDay(leftRaw);
+      if (md && closeMs !== null) {
+        const sameYearOpen = istDateToUtcMs(rightYear, md.month, md.day);
+        if (sameYearOpen !== null && sameYearOpen <= closeMs) {
+          openMs = sameYearOpen;
+        } else {
+          // Handle Dec -> Jan rollover when only right side has year (e.g. "30 Dec – 2 Jan 2027")
+          openMs = istDateToUtcMs(rightYear - 1, md.month, md.day);
+        }
+      } else {
+        openMs = parseFlexibleDateMs(`${leftRaw} ${rightYear}`, closeMs ?? referenceMs);
+      }
+    } else if (leftYear !== null && rightYear === null) {
+      openMs = parseFlexibleDateMs(leftRaw, referenceMs);
+      const closeStr = normalizeDateAfterAnchor(rightRaw, openMs, referenceMs);
+      closeMs = closeStr ? parseFlexibleDateMs(closeStr, referenceMs) : null;
+    } else {
+      // Neither side has a year: infer openDate from IST referenceMs, then anchor closeDate >= openDate
+      openMs = parseFlexibleDateMs(leftRaw, referenceMs);
+      if (openMs !== null) {
+        const closeStr = normalizeDateAfterAnchor(rightRaw, openMs, referenceMs);
+        closeMs = closeStr ? parseFlexibleDateMs(closeStr, referenceMs) : null;
+      } else {
+        closeMs = parseFlexibleDateMs(rightRaw, referenceMs);
+      }
     }
-    const leftMs = parseFlexibleDateMs(leftStr, rightMs ?? referenceMs);
+
     return {
-      openDate: leftMs !== null ? formatIstDate(leftMs) : undefined,
-      closeDate: rightMs !== null ? formatIstDate(rightMs) : undefined
+      openDate: openMs !== null ? formatIstDate(openMs) : undefined,
+      closeDate: closeMs !== null ? formatIstDate(closeMs) : undefined
     };
   }
 
@@ -302,7 +433,10 @@ export function isIpoListed(
 }
 
 /**
- * Computes canonical status (LIVE | PRE_APPLY | UPCOMING | CLOSED) from IST dates.
+ * Computes canonical status from IST dates:
+ * - LIVE if open <= today <= close
+ * - UPCOMING if today < open
+ * - CLOSED if today > close (or already listed)
  */
 export function computeIpoStatus(
   item: Pick<IpoBundleItem, "openDate" | "closeDate" | "listingDate">,
@@ -316,17 +450,12 @@ export function computeIpoStatus(
   if (openMs !== null && closeMs !== null) {
     if (today >= openMs && today <= closeMs) return "LIVE";
     if (today > closeMs) return "CLOSED";
-    const daysUntilOpen = Math.round((openMs - today) / DAY_MS);
-    if (daysUntilOpen <= 2) return "PRE_APPLY";
     return "UPCOMING";
   }
 
   if (openMs !== null) {
     if (today === openMs) return "LIVE";
-    if (today < openMs) {
-      const daysUntilOpen = Math.round((openMs - today) / DAY_MS);
-      return daysUntilOpen <= 2 ? "PRE_APPLY" : "UPCOMING";
-    }
+    if (today < openMs) return "UPCOMING";
     return "CLOSED";
   }
 

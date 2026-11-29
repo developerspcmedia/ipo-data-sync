@@ -225,8 +225,8 @@ describe("GMP & field agreement merge rules", () => {
     expect(res).toEqual({ gmpRupees: 80, gmpUpdatedAtMs: NOW_MS });
   });
 
-  it("accepts dates, price band, and lot size only when >=2 independent sources agree or NSE provides them", () => {
-    // 1 non-NSE source alone -> not accepted for dates/price/lotSize -> dropped as noDates
+  it("accepts single-source validated dates/fields and resolves conflicts preferring NSE > InvestorGain > IPOWatch while recording conflicts", () => {
+    // 1. Single IPOWatch source with valid dates/price/lot -> ACCEPTED (no longer dropped as noDates)
     const singleSource: RawIpoRecord[] = [
       {
         companyName: "Delta Robotics Ltd",
@@ -240,50 +240,88 @@ describe("GMP & field agreement merge rules", () => {
       }
     ];
     const res1 = mergeIpoCatalogWithStats([], singleSource, [], NOW_MS);
-    expect(res1.ipos).toHaveLength(0);
-    expect(res1.stats.droppedByReason.noDates).toBe(1);
+    expect(res1.ipos).toHaveLength(1);
+    expect(res1.conflicts).toHaveLength(0);
+    expect(res1.ipos[0]).toMatchObject({
+      companyName: "Delta Robotics Ltd",
+      status: "UPCOMING",
+      openDate: "01 Dec 2026",
+      closeDate: "03 Dec 2026",
+      priceLow: 100,
+      priceHigh: 110,
+      lotSize: 135
+    });
 
-    // 2 independent sources agreeing -> accepted
-    const twoSources: RawIpoRecord[] = [
-      ...singleSource,
+    // 2. InvestorGain vs IPOWatch disagreement -> InvestorGain wins, conflict recorded
+    const igVsIpoWatch: RawIpoRecord[] = [
       {
-        companyName: "Delta Robotics Limited",
+        companyName: "Delta Robotics Ltd",
         boardType: "MAINBOARD",
-        source: "chittorgarh_list",
+        source: "ipowatch_upcoming",
         openDate: "01 Dec 2026",
         closeDate: "03 Dec 2026",
         priceLow: 100,
         priceHigh: 110,
         lotSize: 135
+      },
+      {
+        companyName: "Delta Robotics Limited",
+        boardType: "MAINBOARD",
+        source: "investorgain_gmp_html",
+        openDate: "02 Dec 2026",
+        closeDate: "04 Dec 2026",
+        allotmentDate: "05 Dec 2026",
+        listingDate: "08 Dec 2026",
+        priceLow: 110,
+        priceHigh: 110, // single upper price matching IPOWatch's 100-110 -> keeps full band 100-110!
+        lotSize: 135
       }
     ];
-    const res2 = mergeIpoCatalog([], twoSources, [], NOW_MS);
-    expect(res2).toHaveLength(1);
-    expect(res2[0].openDate).toBe("01 Dec 2026");
-    expect(res2[0].closeDate).toBe("03 Dec 2026");
-    expect(res2[0].priceLow).toBe(100);
-    expect(res2[0].priceHigh).toBe(110);
-    expect(res2[0].lotSize).toBe(135);
+    const resIg = mergeIpoCatalogWithStats([], igVsIpoWatch, [], NOW_MS);
+    expect(resIg.ipos).toHaveLength(1);
+    expect(resIg.ipos[0]).toMatchObject({
+      openDate: "02 Dec 2026",
+      closeDate: "04 Dec 2026",
+      allotmentDate: "05 Dec 2026",
+      listingDate: "08 Dec 2026",
+      priceLow: 100,
+      priceHigh: 110
+    });
+    expect(resIg.conflicts.map((c) => c.field)).toEqual(["openDate", "closeDate"]);
+    expect(resIg.conflicts[0]).toMatchObject({
+      field: "openDate",
+      chosen: "02 Dec 2026",
+      chosenSource: "investorgain_gmp_html"
+    });
 
-    // Single NSE authoritative source -> accepted immediately
-    const nseOnly: RawIpoRecord[] = [
+    // 3. NSE vs InvestorGain vs IPOWatch disagreement -> NSE wins, conflict recorded
+    const allThree: RawIpoRecord[] = [
+      ...igVsIpoWatch,
       {
-        companyName: "Orbit Energy Ltd",
+        companyName: "Delta Robotics Ltd",
         boardType: "MAINBOARD",
         source: "nse_current",
         isAuthoritative: true,
         openDate: "25 Nov 2026",
         closeDate: "27 Nov 2026",
-        priceLow: 400,
-        priceHigh: 420,
-        lotSize: 35
+        priceLow: 105,
+        priceHigh: 115,
+        lotSize: 130
       }
     ];
-    const resNse = mergeIpoCatalog([], nseOnly, [], NOW_MS);
-    expect(resNse).toHaveLength(1);
-    expect(resNse[0].openDate).toBe("25 Nov 2026");
-    expect(resNse[0].priceHigh).toBe(420);
-    expect(resNse[0].lotSize).toBe(35);
+    const resNse = mergeIpoCatalogWithStats([], allThree, [], NOW_MS);
+    expect(resNse.ipos).toHaveLength(1);
+    expect(resNse.ipos[0]).toMatchObject({
+      status: "LIVE", // computed from NSE dates (25 Nov <= 27 Nov <= 27 Nov)
+      openDate: "25 Nov 2026",
+      closeDate: "27 Nov 2026",
+      priceLow: 105,
+      priceHigh: 115,
+      lotSize: 130
+    });
+    expect(resNse.conflicts.some((c) => c.field === "openDate" && c.chosenSource === "nse_current")).toBe(true);
+    expect(resNse.conflicts.some((c) => c.field === "priceBand" && c.chosenSource === "nse_current")).toBe(true);
+    expect(resNse.conflicts.some((c) => c.field === "lotSize" && c.chosenSource === "nse_current")).toBe(true);
   });
 
   it("applies subscriptions ONLY to LIVE or closed-within-2-days IPOs", () => {
@@ -905,10 +943,24 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
     expect(summary.wroteBundle).toBe(true);
     expect(summary.catalogReason).toBe("last_catalog_missing");
     expect(store.bundle?.ipos).toHaveLength(2);
-    expect(loggedLines).toHaveLength(1);
-    expect(loggedLines[0]).not.toContain("\n");
+    expect(loggedLines.every((l) => !l.includes("\n"))).toBe(true);
 
-    const parsed = JSON.parse(loggedLines[0]);
+    const parsedLogs = loggedLines.map((l) => JSON.parse(l));
+    const sourceLog = parsedLogs.find((o) => o.event === "source_parsed");
+    expect(sourceLog).toMatchObject({
+      event: "source_parsed",
+      source: "nse_current",
+      ok: true,
+      rowsParsed: 4,
+      ipoRowsParsed: 3,
+      subscriptionRowsParsed: 1,
+      withOpenDate: 3,
+      withCloseDate: 3,
+      withAllotmentDate: 1,
+      withListingDate: 2
+    });
+
+    const parsed = parsedLogs.find((o) => o.event === "ipo_selection");
     expect(parsed).toEqual({
       event: "ipo_selection",
       runCatalog: true,
@@ -1107,8 +1159,7 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
     expect(beta.gmpRupees).toBe(10);
 
     // Verify logged JSON counts & source breakdown
-    expect(loggedLines).toHaveLength(1);
-    const logObj = JSON.parse(loggedLines[0]);
+    const logObj = loggedLines.map((l) => JSON.parse(l)).find((o) => o.event === "ipo_selection");
     expect(logObj.runCatalog).toBe(false);
     expect(logObj.droppedByReason.noCatalogMatch).toBe(2);
     expect(logObj.droppedByReason.noDates).toBe(0);
@@ -1721,7 +1772,7 @@ describe("Catalog trigger rules, lastCatalogRunAt persistence, RUN_MODE env, and
     expect(parseTimestampMs(store.meta?.lastCatalogRunAt)).toBe(NOW_MS);
     expect(store.meta?.lastCatalogReason).toBe("bundle_below_min_ipos");
 
-    const logEntry = JSON.parse(logs[0]);
+    const logEntry = logs.map((l) => JSON.parse(l)).find((o) => o.event === "ipo_selection");
     expect(logEntry.catalogReason).toBe("bundle_below_min_ipos");
   });
 

@@ -77,11 +77,19 @@ export function parseNseIpoJson(
     const boardType = detectBoardType(rawName, series, "MAINBOARD");
 
     const openDate = normalizeDateString(
-      asStr(row.issueStartDate) || asStr(row.openDate) || asStr(row.startDate),
+      asStr(row.issueStartDate) ||
+        asStr(row.issue_start_date) ||
+        asStr(row.biddingStartDate) ||
+        asStr(row.openDate) ||
+        asStr(row.startDate),
       referenceMs
     );
     const closeDate = normalizeDateString(
-      asStr(row.issueEndDate) || asStr(row.closeDate) || asStr(row.endDate),
+      asStr(row.issueEndDate) ||
+        asStr(row.issue_end_date) ||
+        asStr(row.biddingEndDate) ||
+        asStr(row.closeDate) ||
+        asStr(row.endDate),
       referenceMs
     );
     const listingDate = normalizeDateString(

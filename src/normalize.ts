@@ -113,6 +113,84 @@ export function isPlaceholderCompanyName(raw: string | null | undefined): boolea
 }
 
 /**
+ * Strips InvestorGain trailing badges such as "... IPOU", "... IPOC", "... IPOO",
+ * "... IPOL", "... SMEU", "... NSE SMEO", "... BSE SME IPOU", "... IPO U", etc.,
+ * and returns the inferred boardType when indicated by the badge.
+ */
+export function parseInvestorGainNameBadge(raw: string): {
+  companyName: string;
+  boardType?: BoardType;
+  statusLetter?: string;
+} {
+  const normalized = raw
+    .replace(/\u00a0/g, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // 1. SME badge: e.g. "Foo NSE SMEU", "Foo BSE SMEO", "Foo SME IPOU", "Foo SME U", "Foo SME"
+  const smeBadge = normalized.match(
+    /^(.+?)\s+(?:(?:NSE|BSE)\s+)?SME(?:\s+IPO)?(?:\s*([A-Z])|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?$/
+  );
+  if (smeBadge && smeBadge[1].trim().length >= 2) {
+    return {
+      companyName: cleanCompanyName(smeBadge[1]),
+      boardType: "SME",
+      statusLetter: smeBadge[2]
+    };
+  }
+
+  // Case-insensitive SME badge without single-letter suffix (e.g. "Foo nse sme")
+  const smeBadgeCi = normalized.match(
+    /^(.+?)\s+(?:(?:nse|bse)\s+)?sme(?:\s+ipo)?$/i
+  );
+  if (smeBadgeCi && smeBadgeCi[1].trim().length >= 2) {
+    return {
+      companyName: cleanCompanyName(smeBadgeCi[1]),
+      boardType: "SME"
+    };
+  }
+
+  // 2. Mainboard IPO badge: e.g. "Integris Medtech IPOU", "Acme Solar IPO U", "Acme Solar IPO"
+  const ipoBadge = normalized.match(
+    /^(.+?)\s+(?:Mainboard\s+)?IPO(?:\s*([A-Z])|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?$/
+  );
+  if (ipoBadge && ipoBadge[1].trim().length >= 2) {
+    return {
+      companyName: cleanCompanyName(ipoBadge[1]),
+      boardType: "MAINBOARD",
+      statusLetter: ipoBadge[2]
+    };
+  }
+
+  return {
+    companyName: cleanCompanyName(normalized),
+    boardType: detectExplicitBoardType(normalized)
+  };
+}
+
+/**
+ * Returns "SME" or "MAINBOARD" ONLY if explicitly indicated in the text, else undefined.
+ * Uses word-boundary regex so names like "Sree Cosmetics Ltd" do NOT trigger SME.
+ */
+export function detectExplicitBoardType(text: string): BoardType | undefined {
+  const lower = text.toLowerCase();
+  if (
+    /\bsme\b/.test(lower) ||
+    /\bnsesme\b/.test(lower) ||
+    /\bbsesme\b/.test(lower) ||
+    /\bemerge\b/.test(lower)
+  ) {
+    return "SME";
+  }
+  if (/\bmainboard\b/.test(lower) || /\bmain\s+board\b/.test(lower)) {
+    return "MAINBOARD";
+  }
+  return undefined;
+}
+
+/**
  * Detects MAINBOARD vs SME using word-boundary regex so names like "Sree Cosmetics Ltd"
  * are classified as MAINBOARD.
  */
@@ -121,14 +199,7 @@ export function detectBoardType(
   contextText: string = "",
   defaultBoardType: BoardType = "MAINBOARD"
 ): BoardType {
-  const combined = `${companyName} ${contextText}`.toLowerCase();
-  if (/\bsme\b/.test(combined) || /\bnsesme\b/.test(combined) || /\bbsesme\b/.test(combined) || /\bemerge\b/.test(combined)) {
-    return "SME";
-  }
-  if (/\bmainboard\b/.test(combined) || /\bmain\s+board\b/.test(combined)) {
-    return "MAINBOARD";
-  }
-  return defaultBoardType;
+  return detectExplicitBoardType(`${companyName} ${contextText}`) ?? defaultBoardType;
 }
 
 /**

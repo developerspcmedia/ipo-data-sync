@@ -10,6 +10,8 @@ export function stripHtml(raw: string | null | undefined): string {
   return $("div").text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
 }
 
+const PLACEHOLDER_VALUE_REGEX = /^([\-–—]+|na|n\/a|tba|nil|none)$/i;
+
 /** Parses first finite number from text, stripping currency symbols, commas, and suffixes. */
 export function parseNumericValue(raw: string | number | null | undefined): number | undefined {
   if (raw === null || raw === undefined) return undefined;
@@ -21,7 +23,7 @@ export function parseNumericValue(raw: string | number | null | undefined): numb
     .replace(/\u2212/g, "-")
     .trim();
 
-  if (!cleaned || /^(-+|--+|na|n\/a|tba|nil|none)$/i.test(cleaned)) {
+  if (!cleaned || PLACEHOLDER_VALUE_REGEX.test(cleaned)) {
     return undefined;
   }
 
@@ -32,7 +34,7 @@ export function parseNumericValue(raw: string | number | null | undefined): numb
 }
 
 /**
- * Parses a price band string like "₹275 to ₹289", "275 - 289", "₹120 per share", "289".
+ * Parses a price band string like "₹163.00 - ₹172.00", "₹275 to ₹289", "275 - 289", "₹180".
  */
 export function parsePriceBand(
   raw: string | number | null | undefined
@@ -48,7 +50,7 @@ export function parsePriceBand(
     .replace(/[–—]/g, "-")
     .trim();
 
-  if (!cleaned || /^(-+|--+|na|n\/a|tba|nil|none)$/i.test(cleaned)) {
+  if (!cleaned || PLACEHOLDER_VALUE_REGEX.test(cleaned)) {
     return {};
   }
 
@@ -75,30 +77,57 @@ export function parsePriceBand(
 }
 
 /**
- * Parses GMP values such as "₹45", "+45 (15.6%)", "-12", "₹-15 (-5%)", "0", "--".
- * Returns undefined when GMP is missing/placeholder ("--", "TBA", "NA").
+ * Parses GMP values such as "+₹1", "-₹5", "₹0", "₹12 (6.7%) ↑", "₹-15 (-13.6%)", "+45".
+ * Returns undefined (unknown/null) for "₹--", "-", "--", "—", empty, "TBA", "NA" — never 0.
  */
 export function parseGmpRupees(raw: string | number | null | undefined): number | undefined {
   if (raw === null || raw === undefined) return undefined;
   if (typeof raw === "number") {
-    return Number.isFinite(raw) ? raw : undefined;
+    return Number.isFinite(raw) ? Math.round(raw) : undefined;
   }
 
-  const cleaned = stripHtml(raw)
-    .replace(/\([^)]*\)/g, "") // remove percentage in parens e.g. "(15.6%)"
-    .replace(/[₹,]/g, "")
-    .replace(/rs\.?/gi, "")
+  const stripped = stripHtml(raw)
+    .replace(/,/g, "")
     .replace(/\u2212/g, "-")
     .trim();
 
-  if (!cleaned || /^(-+|--+|na|n\/a|tba|nil|none)$/i.test(cleaned)) {
+  if (!stripped || PLACEHOLDER_VALUE_REGEX.test(stripped)) {
+    return undefined;
+  }
+
+  // Explicitly catch "₹--", "₹-", "₹—", "Rs.--" before any percentage/noise can be parsed
+  if (/(?:₹|rs\.?)\s*[\-–—]+(?:\s|$|\()/i.test(stripped)) {
+    return undefined;
+  }
+
+  // If a ₹ / Rs. currency marker is present, extract the first signed ₹ number
+  // Handles "+₹1", "-₹5", "₹0", "₹-15 (-13.6%)", "₹12 (6.7%) ↑ 20"
+  const rupeeMatch = stripped.match(/([+-])?\s*(?:₹|rs\.?)\s*([+-])?\s*(\d+(?:\.\d+)?)/i);
+  if (rupeeMatch) {
+    const sign = rupeeMatch[1] === "-" || rupeeMatch[2] === "-" ? -1 : 1;
+    const magnitude = Number(rupeeMatch[3]);
+    if (Number.isFinite(magnitude)) {
+      const value = Math.round(sign * magnitude);
+      return Object.is(value, -0) ? 0 : value;
+    }
+  }
+
+  const cleaned = stripped
+    .replace(/\([^)]*\)/g, "") // remove percentage in parens e.g. "(15.6%)"
+    .replace(/[₹]/g, "")
+    .replace(/rs\.?/gi, "")
+    .trim();
+
+  if (!cleaned || PLACEHOLDER_VALUE_REGEX.test(cleaned)) {
     return undefined;
   }
 
   const match = cleaned.match(/([+-]?\s*\d+(?:\.\d+)?)/);
   if (!match) return undefined;
   const num = Number(match[1].replace(/\s+/g, ""));
-  return Number.isFinite(num) ? Math.round(num) : undefined;
+  if (!Number.isFinite(num)) return undefined;
+  const rounded = Math.round(num);
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 /**
@@ -111,7 +140,7 @@ export function parseIssueSizeCr(raw: string | number | null | undefined): numbe
   }
 
   const cleaned = stripHtml(raw).replace(/[₹,]/g, "").trim();
-  if (!cleaned || /^(-+|--+|na|n\/a|tba|nil|none)$/i.test(cleaned)) {
+  if (!cleaned || PLACEHOLDER_VALUE_REGEX.test(cleaned)) {
     return undefined;
   }
 
@@ -127,7 +156,8 @@ export function parseIssueSizeCr(raw: string | number | null | undefined): numbe
 }
 
 /**
- * Parses subscription multiplier such as "12.45x", "12.45 times", "0.85", "--".
+ * Parses subscription multiplier such as "12.45x", "12.45 times", "0.85".
+ * Returns undefined for "—", "-", "--", empty, "TBA", "NA" (never 0).
  */
 export function parseSubscriptionX(raw: string | number | null | undefined): number | undefined {
   if (raw === null || raw === undefined) return undefined;
@@ -140,7 +170,7 @@ export function parseSubscriptionX(raw: string | number | null | undefined): num
     .replace(/times|x$/gi, "")
     .trim();
 
-  if (!cleaned || /^(-+|--+|na|n\/a|tba|nil|none)$/i.test(cleaned)) {
+  if (!cleaned || PLACEHOLDER_VALUE_REGEX.test(cleaned)) {
     return undefined;
   }
 
@@ -154,6 +184,19 @@ export function parseInteger(raw: string | number | null | undefined): number | 
   const num = parseNumericValue(raw);
   if (num === undefined) return undefined;
   return Math.trunc(num);
+}
+
+/**
+ * Parses IPO lot size. Use `minValid: 2` for pages (like IPOWatch upcoming) where
+ * a lot of 1 or "—" means unknown.
+ */
+export function parseLotSize(
+  raw: string | number | null | undefined,
+  minValid: number = 1
+): number | undefined {
+  const val = parseInteger(raw);
+  if (val === undefined || val < minValid) return undefined;
+  return val;
 }
 
 /**

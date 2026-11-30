@@ -13,12 +13,14 @@ import {
   cleanCompanyName,
   detectBoardType,
   detectExplicitBoardType,
+  inferBoardTypeFromMinApplication,
   isPlaceholderCompanyName,
   isWithdrawnOrCancelled,
   parseInvestorGainNameBadge
 } from "../normalize.js";
 import type {
   BoardType,
+  BoardTypeConfidence,
   IpoStatus,
   RawIpoRecord,
   RawSubscriptionRecord
@@ -34,7 +36,6 @@ import {
 } from "./helpers.js";
 
 export const RECENT_LISTING_FILTER_DAYS = 14;
-export const SME_LOT_VALUE_THRESHOLD_RUPEES = 50_000;
 
 const SORT_GLYPHS_REGEX = /[\u2190-\u21FF\u25B2-\u25BC\u25C0\u25B6\u25C4\u25BA\u2B05-\u2B07]+/g;
 
@@ -140,20 +141,11 @@ export function parseIpoWatchUpcomingHtml(
   const ipoRecords: RawIpoRecord[] = [];
   const subscriptionRecords: RawSubscriptionRecord[] = [];
 
-  let nearestHeadingBoard: BoardType | undefined;
   let tableIdx = 0;
 
-  $("h1, h2, h3, h4, h5, h6, table").each((_, el) => {
-    const tagName = (el as { tagName?: string }).tagName?.toLowerCase() ?? "";
-    if (tagName !== "table") {
-      const headingText = $(el).text().replace(/\s+/g, " ").trim();
-      const detected = detectExplicitBoardType(headingText);
-      if (detected) {
-        nearestHeadingBoard = detected;
-      }
-      return;
-    }
-
+  // NEVER inspect page headings (<h1>..<h6>) for boardType: page titles often contain both
+  // "Mainboard" and "SME" and misclassify Mainboard IPOs as SME.
+  $("table").each((_, el) => {
     const currentTableIdx = tableIdx;
     tableIdx += 1;
 
@@ -204,18 +196,24 @@ export function parseIpoWatchUpcomingHtml(
           : "";
       const lotSize = parseLotSize(lotCell, 2);
 
-      // Board type: explicit in name -> nearest preceding heading with SME/Mainboard
-      // -> fallback to lot * priceHigh > 50,000 = SME -> fallback to table 0=Mainboard, table 1=SME
+      // Board type trust order on IPOWatch upcoming:
+      // 1. Explicit board marker in company name
+      // 2. Check (c) minimum application = lotSize * priceHigh (<= 20,000 MAINBOARD, >= 80,000 SME)
+      //    — overrides weak table-position hint (d). Skipped if lot is 1 or unknown.
+      // 3. Weak hint (d): table 0 = MAINBOARD, table 1 = SME
       const explicitNameBoard = detectExplicitBoardType(rawName);
+      const minAppBoard = inferBoardTypeFromMinApplication(lotSize, priceHigh);
       let boardType: BoardType;
+      let boardTypeConfidence: BoardTypeConfidence;
       if (explicitNameBoard) {
         boardType = explicitNameBoard;
-      } else if (nearestHeadingBoard) {
-        boardType = nearestHeadingBoard;
-      } else if (lotSize !== undefined && priceHigh !== undefined && priceHigh > 0) {
-        boardType = lotSize * priceHigh > SME_LOT_VALUE_THRESHOLD_RUPEES ? "SME" : "MAINBOARD";
+        boardTypeConfidence = "explicit";
+      } else if (minAppBoard) {
+        boardType = minAppBoard;
+        boardTypeConfidence = "min_app";
       } else {
         boardType = currentTableIdx === 1 ? "SME" : "MAINBOARD";
+        boardTypeConfidence = "weak_hint";
       }
 
       const statusCell =
@@ -228,6 +226,7 @@ export function parseIpoWatchUpcomingHtml(
       ipoRecords.push({
         companyName,
         boardType,
+        boardTypeConfidence,
         source: sourceName,
         isAuthoritative: false,
         isWithdrawn,
@@ -344,7 +343,12 @@ export function parseIpoWatchGmpPageHtml(
           colType !== -1 && colType < cells.length
             ? $(cells[colType]).text().replace(/\s+/g, " ").trim()
             : "";
-        const boardType = detectBoardType(rawName, typeCell, "MAINBOARD");
+        const explicitTypeBoard =
+          detectExplicitBoardType(typeCell) ?? detectExplicitBoardType(rawName);
+        const boardType: BoardType = explicitTypeBoard ?? "MAINBOARD";
+        const boardTypeConfidence: BoardTypeConfidence = explicitTypeBoard
+          ? "explicit"
+          : "weak_hint";
 
         const statusCell =
           colStatus !== -1 && colStatus < cells.length
@@ -363,6 +367,7 @@ export function parseIpoWatchGmpPageHtml(
         gmpRecords.push({
           companyName,
           boardType,
+          boardTypeConfidence,
           source: gmpSourceName,
           isAuthoritative: false,
           isWithdrawn,
@@ -409,11 +414,16 @@ export function parseIpoWatchGmpPageHtml(
             : "";
         const { priceLow, priceHigh } = parsePriceBand(issuePriceCell);
 
-        const boardType = detectBoardType(rawName, "", "MAINBOARD");
+        const explicitListingBoard = detectExplicitBoardType(rawName);
+        const boardType: BoardType = explicitListingBoard ?? "MAINBOARD";
+        const boardTypeConfidence: BoardTypeConfidence = explicitListingBoard
+          ? "explicit"
+          : "weak_hint";
 
         recentListings.push({
           companyName,
           boardType,
+          boardTypeConfidence,
           source: listedSourceName,
           isAuthoritative: false,
           statusHint: "CLOSED",
@@ -483,7 +493,9 @@ export function parseInvestorGainGmpHtml(
       const { companyName, boardType: badgeBoard } = parseInvestorGainNameBadge(rawNameCell);
       if (isPlaceholderCompanyName(companyName)) continue;
 
-      const boardType: BoardType = badgeBoard ?? detectBoardType(rawNameCell, "", "MAINBOARD");
+      // Trust tier (b): InvestorGain name badge (contains "SME" = SME, otherwise MAINBOARD)
+      const boardType: BoardType = badgeBoard ?? (/\bsme\b/i.test(rawNameCell) ? "SME" : "MAINBOARD");
+      const boardTypeConfidence: BoardTypeConfidence = "badge";
 
       const gmpCell =
         colGmp !== -1 && colGmp < cells.length
@@ -553,6 +565,7 @@ export function parseInvestorGainGmpHtml(
       ipoRecords.push({
         companyName,
         boardType,
+        boardTypeConfidence,
         source: sourceName,
         isAuthoritative: false,
         isWithdrawn,

@@ -7,7 +7,7 @@ import {
 } from "../src/dates.js";
 import { GeminiFallbackExtractor } from "../src/geminiFallback.js";
 import { parseInvestorGainNameBadge } from "../src/normalize.js";
-import { parseGmpRupees } from "../src/parsers/helpers.js";
+import { parseGmpRupees, parsePriceBand } from "../src/parsers/helpers.js";
 import {
   extractTrimmedTablesText,
   hasHtmlTable,
@@ -403,28 +403,63 @@ describe("A) IPOWatch Upcoming exact layout parser", () => {
     });
   });
 
-  it("falls back to lot * priceHigh > 50,000 = SME when no heading mentions SME or Mainboard", () => {
+  it("never uses page headings for boardType and lets check (c) min application override weak table-position hint (d)", () => {
     const html = `
       <html><body>
+        <h1>Upcoming IPO List 2026 - Mainboard and SME IPOs</h1>
         <table>
           <thead>
             <tr><th>Company</th><th>Dates</th><th>Price Band</th><th>Min Lot</th><th>Subscription</th><th>Status</th><th>Action</th></tr>
           </thead>
           <tbody>
             <tr>
-              <td>Big Ticket Craft Ltd</td>
+              <td>A J Packaging</td>
               <td>1 Dec 2026 – 3 Dec 2026</td>
-              <td>₹100 - ₹110</td>
-              <td>1200</td>
+              <td>₹170 - ₹180</td>
+              <td>800</td>
               <td>—</td>
               <td>Upcoming</td>
               <td>—</td>
             </tr>
             <tr>
-              <td>Retail Friendly Ltd</td>
+              <td>Unknown Lot Table0 Ltd</td>
+              <td>1 Dec 2026 – 3 Dec 2026</td>
+              <td>₹100 - ₹110</td>
+              <td>1</td>
+              <td>—</td>
+              <td>Upcoming</td>
+              <td>—</td>
+            </tr>
+          </tbody>
+        </table>
+        <table>
+          <thead>
+            <tr><th>Company</th><th>Dates</th><th>Price Band</th><th>Min Lot</th><th>Subscription</th><th>Status</th><th>Action</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Matangi Rubber</td>
               <td>1 Dec 2026 – 3 Dec 2026</td>
               <td>₹163.00 - ₹172.00</td>
               <td>87</td>
+              <td>—</td>
+              <td>Upcoming</td>
+              <td>—</td>
+            </tr>
+            <tr>
+              <td>Monomark Engineering</td>
+              <td>2 Dec 2026 – 4 Dec 2026</td>
+              <td>₹60 - ₹65</td>
+              <td>225</td>
+              <td>—</td>
+              <td>Upcoming</td>
+              <td>—</td>
+            </tr>
+            <tr>
+              <td>Unknown Lot Table1 Ltd</td>
+              <td>3 Dec 2026 – 5 Dec 2026</td>
+              <td>₹80 - ₹85</td>
+              <td>—</td>
               <td>—</td>
               <td>Upcoming</td>
               <td>—</td>
@@ -435,11 +470,43 @@ describe("A) IPOWatch Upcoming exact layout parser", () => {
     `;
 
     const { ipoRecords } = parseIpoWatchUpcomingHtml(html, "ipowatch_upcoming", REF_MS);
-    expect(ipoRecords).toHaveLength(2);
-    // 1200 * 110 = 132,000 > 50,000 -> SME
-    expect(ipoRecords[0].boardType).toBe("SME");
-    // 87 * 172 = 14,964 <= 50,000 -> MAINBOARD
-    expect(ipoRecords[1].boardType).toBe("MAINBOARD");
+    expect(ipoRecords).toHaveLength(5);
+
+    // Table 0 (weak hint MAINBOARD), but A J Packaging: 800 * 180 = 144,000 >= 80,000 -> SME!
+    expect(ipoRecords[0]).toMatchObject({
+      companyName: "A J Packaging",
+      boardType: "SME",
+      boardTypeConfidence: "min_app"
+    });
+    // Table 0 with lot = 1 -> skip check (c) -> weak hint MAINBOARD (heading with "SME" is IGNORED)
+    expect(ipoRecords[1]).toMatchObject({
+      companyName: "Unknown Lot Table0 Ltd",
+      boardType: "MAINBOARD",
+      boardTypeConfidence: "weak_hint"
+    });
+    expect(ipoRecords[1].lotSize).toBeUndefined();
+
+    // Table 1 (weak hint SME), but Matangi Rubber: 87 * 172 = 14,964 <= 20,000 -> MAINBOARD!
+    expect(ipoRecords[2]).toMatchObject({
+      companyName: "Matangi Rubber",
+      boardType: "MAINBOARD",
+      boardTypeConfidence: "min_app",
+      priceLow: 163,
+      priceHigh: 172,
+      lotSize: 87
+    });
+    // Table 1 (weak hint SME), but Monomark Engineering: 225 * 65 = 14,625 <= 20,000 -> MAINBOARD!
+    expect(ipoRecords[3]).toMatchObject({
+      companyName: "Monomark Engineering",
+      boardType: "MAINBOARD",
+      boardTypeConfidence: "min_app"
+    });
+    // Table 1 with lot = "—" -> skip check (c) -> weak hint SME
+    expect(ipoRecords[4]).toMatchObject({
+      companyName: "Unknown Lot Table1 Ltd",
+      boardType: "SME",
+      boardTypeConfidence: "weak_hint"
+    });
   });
 });
 
@@ -692,6 +759,9 @@ describe("C) InvestorGain GMP HTML exact layout parser", () => {
       allotmentDate: "28 Nov 2026",
       listingDate: "02 Dec 2026"
     });
+    // Single-price column on InvestorGain MUST leave priceLow undefined (never copy priceHigh into priceLow)
+    expect(ipoRecords[0].priceLow).toBeUndefined();
+    expect(ipoRecords[1].priceLow).toBeUndefined();
     // "₹--" MUST be undefined (null/unknown), NEVER 0
     expect(ipoRecords[1].gmpRupees).toBeUndefined();
     expect(ipoRecords[1].gmpUpdatedAtMs).toBeUndefined();
@@ -1176,6 +1246,36 @@ describe("InvestorGain live subscription HTML parser (report 333)", () => {
       "Non Institutional Investors",
       "Retail Individual Investors (RIIs)"
     ]);
+  });
+
+  it("single-price source fills priceHigh only and leaves priceLow undefined", () => {
+    expect(parsePriceBand("₹172")).toEqual({ priceHigh: 172 });
+    expect(parsePriceBand("172")).toEqual({ priceHigh: 172 });
+    expect(parsePriceBand(172)).toEqual({ priceHigh: 172 });
+    expect(parsePriceBand("₹163.00 - ₹172.00")).toEqual({ priceLow: 163, priceHigh: 172 });
+    expect(parsePriceBand("₹172 - ₹172")).toEqual({ priceHigh: 172 });
+    expect(parsePriceBand("—")).toEqual({});
+
+    // InvestorGain JSON single price ("80") also leaves priceLow undefined
+    const igRows = parseInvestorGainJson(
+      JSON.stringify({
+        reportTableData: [
+          {
+            "~ipo_name": "Matangi Rubber IPO",
+            "~IPO_Category": "IPO",
+            Price: "172",
+            Lot: "87",
+            Open: "01-Dec-2026",
+            Close: "03-Dec-2026"
+          }
+        ]
+      }),
+      "investorgain_gmp",
+      REF_MS
+    );
+    expect(igRows).toHaveLength(1);
+    expect(igRows[0].priceHigh).toBe(172);
+    expect(igRows[0].priceLow).toBeUndefined();
   });
 });
 

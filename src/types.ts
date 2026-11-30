@@ -1,5 +1,7 @@
 export type BoardType = "MAINBOARD" | "SME";
 
+export type BoardTypeConfidence = "explicit" | "badge" | "min_app" | "weak_hint";
+
 export type IpoStatus = "LIVE" | "PRE_APPLY" | "UPCOMING" | "CLOSED";
 
 export type RunMode = "all" | "catalog" | "gmp" | "subscription";
@@ -121,6 +123,8 @@ export interface IpoLiveMetaDoc {
 export interface RawIpoRecord {
   companyName: string;
   boardType: BoardType;
+  /** Trust level of the boardType signal: explicit (a) > badge (b) > min_app (c) > weak_hint (d). */
+  boardTypeConfidence?: BoardTypeConfidence;
   source: string;
   /** True when the source is an exchange authority (NSE/BSE). */
   isAuthoritative?: boolean;
@@ -172,12 +176,14 @@ export interface MergeConflict {
   id: string;
   companyName: string;
   field:
+    | "boardType"
     | "openDate"
     | "closeDate"
     | "allotmentDate"
     | "listingDate"
     | "priceBand"
     | "lotSize"
+    | "issueSizeCr"
     | "totalSubX"
     | "qibSubX"
     | "sNiiSubX"
@@ -188,6 +194,21 @@ export interface MergeConflict {
   chosen: string;
   chosenSource: string;
   candidates: Array<{ source: string; value: string }>;
+}
+
+export interface BoardTypeConflict {
+  id: string;
+  companyName: string;
+  chosen: BoardType;
+  chosenSource: string;
+  candidates: Array<{ source: string; boardType: BoardType }>;
+}
+
+export interface PriceBandIncompleteNotice {
+  id: string;
+  companyName: string;
+  priceHigh: number;
+  sources: string[];
 }
 
 export interface SourceFetchResult {

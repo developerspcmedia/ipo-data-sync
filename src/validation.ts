@@ -10,11 +10,13 @@ export const MAX_SUB_X = 100000;
 export const MAX_BIDDING_WINDOW_DAYS = 45;
 
 export const BoardTypeSchema = z.enum(["MAINBOARD", "SME"]);
+export const BoardTypeConfidenceSchema = z.enum(["explicit", "badge", "min_app", "weak_hint"]);
 export const IpoStatusSchema = z.enum(["LIVE", "PRE_APPLY", "UPCOMING", "CLOSED"]);
 
 export const RawIpoRecordSchema = z.object({
   companyName: z.string().min(2),
   boardType: BoardTypeSchema,
+  boardTypeConfidence: BoardTypeConfidenceSchema.optional(),
   source: z.string().min(1),
   isAuthoritative: z.boolean().optional(),
   isWithdrawn: z.boolean().optional(),

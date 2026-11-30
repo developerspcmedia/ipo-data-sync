@@ -407,12 +407,32 @@ export async function runSyncPipeline(
   const nextIpos = mergeResult.ipos;
   const selectionStats = mergeResult.stats;
 
-  // Log any field/date/subscription conflicts resolved by priority (NSE > InvestorGain > IPOWatch)
+  // Log any field/date/subscription/issueSize/boardType conflicts resolved by priority
   for (const conflict of mergeResult.conflicts) {
     log(
       JSON.stringify({
         event: "merge_conflict",
         ...conflict
+      })
+    );
+  }
+
+  // Log explicit boardTypeConflict events whenever sources disagree on MAINBOARD vs SME
+  for (const btConflict of mergeResult.boardTypeConflicts) {
+    log(
+      JSON.stringify({
+        event: "boardTypeConflict",
+        ...btConflict
+      })
+    );
+  }
+
+  // Log priceBandIncomplete whenever no source had a real band and priceLow == priceHigh was accepted
+  for (const incomplete of mergeResult.priceBandIncomplete) {
+    log(
+      JSON.stringify({
+        event: "priceBandIncomplete",
+        ...incomplete
       })
     );
   }

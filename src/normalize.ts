@@ -230,6 +230,32 @@ export function detectBoardType(
   return detectExplicitBoardType(`${companyName} ${contextText}`) ?? defaultBoardType;
 }
 
+export const MAINBOARD_MAX_MIN_APP_RUPEES = 20_000;
+export const SME_MIN_MIN_APP_RUPEES = 80_000;
+
+/**
+ * Infers boardType from minimum application amount = lotSize * priceHigh:
+ * - lotSize <= 1 or unknown, or priceHigh <= 0 or unknown => undefined (skip check)
+ * - <= 20,000 => "MAINBOARD"
+ * - >= 80,000 => "SME"
+ * - (20,000, 80,000) => undefined (inconclusive)
+ */
+export function inferBoardTypeFromMinApplication(
+  lotSize: number | undefined,
+  priceHigh: number | undefined
+): BoardType | undefined {
+  if (lotSize === undefined || !Number.isFinite(lotSize) || lotSize <= 1) {
+    return undefined;
+  }
+  if (priceHigh === undefined || !Number.isFinite(priceHigh) || priceHigh <= 0) {
+    return undefined;
+  }
+  const minApp = lotSize * priceHigh;
+  if (minApp <= MAINBOARD_MAX_MIN_APP_RUPEES) return "MAINBOARD";
+  if (minApp >= SME_MIN_MIN_APP_RUPEES) return "SME";
+  return undefined;
+}
+
 /**
  * Tokenizes a company name into lowercase alphanumeric tokens, dropping ONLY legal suffixes.
  */
@@ -260,18 +286,15 @@ export function makeIpoId(normalizedKey: string, boardType: BoardType): string {
 }
 
 /**
- * Company identity matcher:
- * - Always requires the SAME boardType.
- * - Uses ONLY legal suffixes as stop words.
- * - "Alpha Industries Ltd" and "Alpha Technologies Ltd" do NOT match.
- * - "Alpha Industries Ltd" and "Alpha Industries Limited" DO match.
+ * Matches two company records purely by normalized company name (ignoring boardType).
+ * Used during catalog grouping so conflicting boardType labels across sources (e.g.
+ * IPOWatch upcoming mislabelling a Mainboard IPO as SME) merge into ONE record and
+ * resolve boardType by trust hierarchy.
  */
-export function areSameCompany(
-  a: { companyName: string; normalizedKey?: string; boardType: BoardType },
-  b: { companyName: string; normalizedKey?: string; boardType: BoardType }
+export function areSameCompanyName(
+  a: { companyName: string; normalizedKey?: string },
+  b: { companyName: string; normalizedKey?: string }
 ): boolean {
-  if (a.boardType !== b.boardType) return false;
-
   const tokensA = a.normalizedKey ? a.normalizedKey.split(/\s+/).filter(Boolean) : tokenizeCompanyName(a.companyName);
   const tokensB = b.normalizedKey ? b.normalizedKey.split(/\s+/).filter(Boolean) : tokenizeCompanyName(b.companyName);
 
@@ -284,4 +307,19 @@ export function areSameCompany(
   if (tokensA.join("") === tokensB.join("")) return true;
 
   return false;
+}
+
+/**
+ * Company identity matcher:
+ * - Always requires the SAME boardType.
+ * - Uses ONLY legal suffixes as stop words.
+ * - "Alpha Industries Ltd" and "Alpha Technologies Ltd" do NOT match.
+ * - "Alpha Industries Ltd" and "Alpha Industries Limited" DO match.
+ */
+export function areSameCompany(
+  a: { companyName: string; normalizedKey?: string; boardType: BoardType },
+  b: { companyName: string; normalizedKey?: string; boardType: BoardType }
+): boolean {
+  if (a.boardType !== b.boardType) return false;
+  return areSameCompanyName(a, b);
 }

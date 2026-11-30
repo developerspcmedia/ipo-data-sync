@@ -150,6 +150,7 @@ export function parseInvestorGainJson(
     results.push({
       companyName,
       boardType,
+      boardTypeConfidence: "badge",
       source: sourceName,
       isAuthoritative: false,
       isWithdrawn,

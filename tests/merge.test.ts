@@ -148,7 +148,7 @@ describe("Company matching & deduplication", () => {
     ).toBe(true);
   });
 
-  it("requires identical boardType to merge and deduplicates same company across multiple sources", () => {
+  it("deduplicates same company across sources, resolves boardType conflicts by trust hierarchy, and logs boardTypeConflict", () => {
     expect(
       areSameCompany(
         { companyName: "Alpha Industries Ltd", boardType: "MAINBOARD" },
@@ -156,7 +156,7 @@ describe("Company matching & deduplication", () => {
       )
     ).toBe(false);
 
-    const merged = mergeIpoCatalog(
+    const res = mergeIpoCatalogWithStats(
       [],
       [
         {
@@ -199,14 +199,23 @@ describe("Company matching & deduplication", () => {
       NOW_MS
     );
 
-    expect(merged).toHaveLength(2);
-    expect(merged.map((m) => m.id).sort()).toEqual([
-      "alpha-industries-mainboard",
-      "alpha-industries-sme"
+    // Same company across conflicting boardTypes merges into ONE record; NSE explicit exchange wins (SME)
+    expect(res.ipos).toHaveLength(1);
+    expect(res.ipos[0].id).toBe("alpha-industries-sme");
+    expect(res.ipos[0].boardType).toBe("SME");
+    expect(res.ipos[0].sources).toEqual([
+      "chittorgarh_list",
+      "investorgain_gmp",
+      "ipowatch_gmp",
+      "nse_current"
     ]);
-    const mainboard = merged.find((m) => m.id === "alpha-industries-mainboard")!;
-    expect(mainboard.sources).toEqual(["chittorgarh_list", "investorgain_gmp", "ipowatch_gmp"]);
-    expect(mainboard.gmpRupees).toBe(27);
+    expect(res.ipos[0].gmpRupees).toBe(27);
+    expect(res.boardTypeConflicts).toHaveLength(1);
+    expect(res.boardTypeConflicts[0]).toMatchObject({
+      id: "alpha-industries-sme",
+      chosen: "SME",
+      chosenSource: "nse_current"
+    });
   });
 });
 
@@ -2327,6 +2336,420 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
         "Retail Individual Investors (RIIs)"
       ]
     });
+  });
+});
+
+describe("Board type trust, real price band, total issue size, and stale-value correction rules", () => {
+  it("Matangi Rubber: merges IPOWatch upcoming (SME label, band 163-172, lot 87, open 01 Dec 2026) + InvestorGain & IPOWatch GMP (MAINBOARD, single price 172) into ONE MAINBOARD record with band 163-172 and lot 87", () => {
+    const res = mergeIpoCatalogWithStats(
+      [],
+      [
+        // Record A: IPOWatch upcoming mislabelled as SME, but carries real band 163-172 and lot 87
+        {
+          companyName: "Matangi Rubber",
+          boardType: "SME",
+          source: "ipowatch_upcoming",
+          openDate: "01 Dec 2026",
+          closeDate: "03 Dec 2026",
+          priceLow: 163,
+          priceHigh: 172,
+          lotSize: 87
+        },
+        // Record B1: InvestorGain MAINBOARD badge, single price 172 (priceLow undefined)
+        {
+          companyName: "Matangi Rubber Ltd",
+          boardType: "MAINBOARD",
+          boardTypeConfidence: "badge",
+          source: "investorgain_gmp_html",
+          openDate: "01 Dec 2026",
+          closeDate: "03 Dec 2026",
+          priceHigh: 172,
+          gmpRupees: 15,
+          gmpUpdatedAtMs: NOW_MS
+        },
+        // Record B2: IPOWatch GMP TYPE=Mainboard, single price 172
+        {
+          companyName: "Matangi Rubber",
+          boardType: "MAINBOARD",
+          boardTypeConfidence: "explicit",
+          source: "ipowatch_gmp",
+          priceHigh: 172,
+          gmpRupees: 16,
+          gmpUpdatedAtMs: NOW_MS + 1_000
+        }
+      ],
+      [],
+      NOW_MS
+    );
+
+    expect(res.ipos).toHaveLength(1);
+    expect(res.ipos[0]).toMatchObject({
+      id: "matangi-rubber-mainboard",
+      boardType: "MAINBOARD",
+      openDate: "01 Dec 2026",
+      closeDate: "03 Dec 2026",
+      priceLow: 163,
+      priceHigh: 172,
+      lotSize: 87,
+      gmpRupees: 16
+    });
+    // No priceBandIncomplete because a real band (163-172) existed
+    expect(res.priceBandIncomplete).toHaveLength(0);
+    // boardTypeConflict logged with disagreeing sources
+    expect(res.boardTypeConflicts).toHaveLength(1);
+    expect(res.boardTypeConflicts[0].chosen).toBe("MAINBOARD");
+    expect(res.boardTypeConflicts[0].candidates.some((c) => c.source === "ipowatch_upcoming" && c.boardType === "SME")).toBe(true);
+    expect(res.boardTypeConflicts[0].candidates.some((c) => c.source === "investorgain_gmp_html" && c.boardType === "MAINBOARD")).toBe(true);
+  });
+
+  it("Foodlink: NSE 200.05 (fresh-only) + InvestorGain 360.76 (total) resolves issueSizeCr to 360.76 and logs conflict in mergeConflicts", () => {
+    const res = mergeIpoCatalogWithStats(
+      [],
+      [
+        {
+          companyName: "Foodlink F&B Holdings Ltd",
+          boardType: "MAINBOARD",
+          source: "nse_current",
+          isAuthoritative: true,
+          openDate: "25 Nov 2026",
+          closeDate: "27 Nov 2026",
+          priceLow: 210,
+          priceHigh: 222,
+          lotSize: 67,
+          issueSizeCr: 200.05
+        },
+        {
+          companyName: "Foodlink F&B Holdings",
+          boardType: "MAINBOARD",
+          source: "investorgain_gmp_html",
+          openDate: "25 Nov 2026",
+          closeDate: "27 Nov 2026",
+          priceHigh: 222,
+          lotSize: 67,
+          issueSizeCr: 360.76
+        }
+      ],
+      [],
+      NOW_MS
+    );
+
+    expect(res.ipos).toHaveLength(1);
+    expect(res.ipos[0].issueSizeCr).toBe(360.76);
+    const issueConflict = res.conflicts.find((c) => c.field === "issueSizeCr");
+    expect(issueConflict).toBeDefined();
+    expect(issueConflict).toMatchObject({
+      field: "issueSizeCr",
+      chosen: "360.76",
+      chosenSource: "investorgain_gmp_html"
+    });
+    expect(issueConflict!.candidates).toEqual([
+      { source: "investorgain_gmp_html", value: "360.76" },
+      { source: "nse_current", value: "200.05" }
+    ]);
+
+    // NSE issue size is still used when no other source provides one
+    const nseOnly = mergeIpoCatalogWithStats(
+      [],
+      [
+        {
+          companyName: "Foodlink F&B Holdings Ltd",
+          boardType: "MAINBOARD",
+          source: "nse_current",
+          isAuthoritative: true,
+          openDate: "25 Nov 2026",
+          closeDate: "27 Nov 2026",
+          priceLow: 210,
+          priceHigh: 222,
+          lotSize: 67,
+          issueSizeCr: 200.05
+        }
+      ],
+      [],
+      NOW_MS
+    );
+    expect(nseOnly.ipos[0].issueSizeCr).toBe(200.05);
+    expect(nseOnly.conflicts.some((c) => c.field === "issueSizeCr")).toBe(false);
+  });
+
+  it("single-price-only sources accept priceLow == priceHigh and log priceBandIncomplete, and never replace an existing real band", () => {
+    // 1. Only single-price source -> accepted as 172..172 and logs priceBandIncomplete
+    const singleOnly = mergeIpoCatalogWithStats(
+      [],
+      [
+        {
+          companyName: "Single Price Corp",
+          boardType: "MAINBOARD",
+          source: "investorgain_gmp_html",
+          openDate: "01 Dec 2026",
+          closeDate: "03 Dec 2026",
+          priceHigh: 172,
+          lotSize: 87
+        }
+      ],
+      [],
+      NOW_MS
+    );
+    expect(singleOnly.ipos).toHaveLength(1);
+    expect(singleOnly.ipos[0].priceLow).toBe(172);
+    expect(singleOnly.ipos[0].priceHigh).toBe(172);
+    expect(singleOnly.priceBandIncomplete).toHaveLength(1);
+    expect(singleOnly.priceBandIncomplete[0]).toMatchObject({
+      id: "single-price-mainboard",
+      priceHigh: 172,
+      sources: ["investorgain_gmp_html"]
+    });
+
+    // 2. Existing stored item already has a real band (163-172) -> single-price 172 MUST NOT overwrite it
+    const existingWithBand = makeExistingItem({
+      id: "matangi-rubber-mainboard",
+      companyName: "Matangi Rubber",
+      normalizedKey: "matangi rubber",
+      boardType: "MAINBOARD",
+      openDate: "01 Dec 2026",
+      closeDate: "03 Dec 2026",
+      priceLow: 163,
+      priceHigh: 172,
+      lotSize: 87,
+      lastSeenAtMs: NOW_MS - 3_600_000
+    });
+    const preserved = mergeIpoCatalogWithStats(
+      [existingWithBand],
+      [
+        {
+          companyName: "Matangi Rubber",
+          boardType: "MAINBOARD",
+          source: "investorgain_gmp_html",
+          openDate: "01 Dec 2026",
+          closeDate: "03 Dec 2026",
+          priceHigh: 172
+        }
+      ],
+      [],
+      NOW_MS
+    );
+    expect(preserved.ipos[0].priceLow).toBe(163);
+    expect(preserved.ipos[0].priceHigh).toBe(172);
+    expect(preserved.priceBandIncomplete).toHaveLength(0);
+  });
+
+  it("corrects stored stale priceLow of 172, wrong boardType, and stale issueSizeCr when authoritative/higher-priority data arrives", () => {
+    const staleStored = makeExistingItem({
+      id: "matangi-rubber-sme",
+      companyName: "Matangi Rubber",
+      normalizedKey: "matangi rubber",
+      boardType: "SME",
+      openDate: "01 Dec 2026",
+      closeDate: "03 Dec 2026",
+      priceLow: 172,
+      priceHigh: 172,
+      lotSize: 87,
+      issueSizeCr: 200.05,
+      gmpRupees: 14,
+      gmpUpdatedAtMs: NOW_MS - 1_800_000,
+      lastSeenAtMs: NOW_MS - 3_600_000
+    });
+
+    const corrected = mergeIpoCatalogWithStats(
+      [staleStored],
+      [
+        {
+          companyName: "Matangi Rubber",
+          boardType: "MAINBOARD",
+          boardTypeConfidence: "explicit",
+          source: "ipowatch_gmp",
+          priceLow: 160,
+          priceHigh: 170
+        },
+        {
+          companyName: "Matangi Rubber",
+          boardType: "SME",
+          boardTypeConfidence: "weak_hint",
+          source: "ipowatch_upcoming",
+          openDate: "01 Dec 2026",
+          closeDate: "03 Dec 2026",
+          priceLow: 163,
+          priceHigh: 172,
+          lotSize: 87
+        },
+        {
+          companyName: "Matangi Rubber",
+          boardType: "MAINBOARD",
+          boardTypeConfidence: "badge",
+          source: "investorgain_gmp_html",
+          priceHigh: 172,
+          issueSizeCr: 360.76
+        }
+      ],
+      [],
+      NOW_MS
+    );
+
+    expect(corrected.ipos).toHaveLength(1);
+    // Stored priceLow=172 is corrected to real band 163-172 (IPOWatch upcoming > IPOWatch GMP),
+    // boardType SME -> MAINBOARD, issueSizeCr 200.05 -> 360.76, while non-fetched GMP 14 is preserved
+    expect(corrected.ipos[0]).toMatchObject({
+      id: "matangi-rubber-mainboard",
+      boardType: "MAINBOARD",
+      priceLow: 163,
+      priceHigh: 172,
+      lotSize: 87,
+      issueSizeCr: 360.76,
+      gmpRupees: 14
+    });
+  });
+
+  it("weak table-position hint does not override check (c) minimum application in merge", () => {
+    const res = mergeIpoCatalogWithStats(
+      [],
+      [
+        // Matangi Rubber: weak hint SME, but 87 * 172 = 14,964 <= 20,000 -> MAINBOARD
+        {
+          companyName: "Matangi Rubber",
+          boardType: "SME",
+          boardTypeConfidence: "weak_hint",
+          source: "ipowatch_upcoming",
+          openDate: "01 Dec 2026",
+          closeDate: "03 Dec 2026",
+          priceLow: 163,
+          priceHigh: 172,
+          lotSize: 87
+        },
+        // Monomark Engineering: weak hint SME, but 225 * 65 = 14,625 <= 20,000 -> MAINBOARD
+        {
+          companyName: "Monomark Engineering",
+          boardType: "SME",
+          boardTypeConfidence: "weak_hint",
+          source: "ipowatch_upcoming",
+          openDate: "02 Dec 2026",
+          closeDate: "04 Dec 2026",
+          priceLow: 60,
+          priceHigh: 65,
+          lotSize: 225
+        },
+        // A J Packaging: weak hint MAINBOARD, but 800 * 180 = 144,000 >= 80,000 -> SME
+        {
+          companyName: "A J Packaging",
+          boardType: "MAINBOARD",
+          boardTypeConfidence: "weak_hint",
+          source: "ipowatch_upcoming",
+          openDate: "02 Dec 2026",
+          closeDate: "04 Dec 2026",
+          priceLow: 170,
+          priceHigh: 180,
+          lotSize: 800
+        },
+        // Lot 1 (unknown) -> skip check (c), keep weak hint SME
+        {
+          companyName: "Tiny Lot Hint Ltd",
+          boardType: "SME",
+          boardTypeConfidence: "weak_hint",
+          source: "ipowatch_upcoming",
+          openDate: "03 Dec 2026",
+          closeDate: "05 Dec 2026",
+          priceLow: 100,
+          priceHigh: 110,
+          lotSize: 1
+        }
+      ],
+      [],
+      NOW_MS
+    );
+
+    expect(res.ipos).toHaveLength(4);
+    expect(res.ipos.find((i) => i.companyName === "Matangi Rubber")?.boardType).toBe("MAINBOARD");
+    expect(res.ipos.find((i) => i.companyName === "Monomark Engineering")?.boardType).toBe("MAINBOARD");
+    expect(res.ipos.find((i) => i.companyName === "A J Packaging")?.boardType).toBe("SME");
+    expect(res.ipos.find((i) => i.companyName === "Tiny Lot Hint Ltd")?.boardType).toBe("SME");
+  });
+
+  it("emits boardTypeConflict, priceBandIncomplete, and issueSizeCr merge_conflict logs in runSyncPipeline", async () => {
+    const store = new InMemorySyncStore();
+    const logs: string[] = [];
+
+    await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs: NOW_MS,
+      log: (line) => logs.push(line),
+      fetchSources: async () => [
+        {
+          sourceName: "ipowatch_upcoming",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Matangi Rubber",
+              boardType: "SME",
+              boardTypeConfidence: "weak_hint",
+              source: "ipowatch_upcoming",
+              openDate: "01 Dec 2026",
+              closeDate: "03 Dec 2026",
+              priceLow: 163,
+              priceHigh: 172,
+              lotSize: 87
+            }
+          ],
+          subscriptionRecords: []
+        },
+        {
+          sourceName: "investorgain_gmp_html",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Matangi Rubber",
+              boardType: "MAINBOARD",
+              boardTypeConfidence: "badge",
+              source: "investorgain_gmp_html",
+              openDate: "01 Dec 2026",
+              closeDate: "03 Dec 2026",
+              priceHigh: 172,
+              issueSizeCr: 360.76
+            },
+            {
+              companyName: "Single Price Only Ltd",
+              boardType: "MAINBOARD",
+              boardTypeConfidence: "badge",
+              source: "investorgain_gmp_html",
+              openDate: "02 Dec 2026",
+              closeDate: "04 Dec 2026",
+              priceHigh: 250
+            }
+          ],
+          subscriptionRecords: []
+        },
+        {
+          sourceName: "nse_current",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Matangi Rubber",
+              boardType: "MAINBOARD",
+              boardTypeConfidence: "explicit",
+              source: "nse_current",
+              isAuthoritative: true,
+              openDate: "01 Dec 2026",
+              closeDate: "03 Dec 2026",
+              issueSizeCr: 200.05
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(parsedLogs.some((e) => e.event === "boardTypeConflict" && e.id === "matangi-rubber-mainboard")).toBe(true);
+    expect(parsedLogs.some((e) => e.event === "priceBandIncomplete" && e.id === "single-price-only-mainboard")).toBe(true);
+    expect(
+      parsedLogs.some(
+        (e) =>
+          e.event === "merge_conflict" &&
+          e.field === "issueSizeCr" &&
+          e.chosen === "360.76"
+      )
+    ).toBe(true);
   });
 });
 

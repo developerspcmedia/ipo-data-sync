@@ -35,13 +35,16 @@ export function parseNumericValue(raw: string | number | null | undefined): numb
 
 /**
  * Parses a price band string like "₹163.00 - ₹172.00", "₹275 to ₹289", "275 - 289", "₹180".
+ * - A real price band (low < high) sets both `priceLow` and `priceHigh`.
+ * - A single price (e.g. "₹172" or numeric 172) fills `priceHigh` ONLY and leaves `priceLow`
+ *   undefined (never copies `priceHigh` into `priceLow`).
  */
 export function parsePriceBand(
   raw: string | number | null | undefined
 ): { priceLow?: number; priceHigh?: number } {
   if (raw === null || raw === undefined) return {};
   if (typeof raw === "number") {
-    return Number.isFinite(raw) && raw > 0 ? { priceLow: raw, priceHigh: raw } : {};
+    return Number.isFinite(raw) && raw > 0 ? { priceHigh: raw } : {};
   }
 
   const cleaned = stripHtml(raw)
@@ -59,17 +62,20 @@ export function parsePriceBand(
   if (rangeMatch) {
     const low = Number(rangeMatch[1]);
     const high = Number(rangeMatch[2]);
-    if (Number.isFinite(low) && Number.isFinite(high)) {
+    if (Number.isFinite(low) && Number.isFinite(high) && low > 0 && high > 0) {
+      if (low === high) {
+        return { priceHigh: high };
+      }
       return { priceLow: low, priceHigh: high };
     }
   }
 
-  // Single price
+  // Single price: fill priceHigh ONLY, leaving priceLow undefined
   const singleMatch = cleaned.match(/(\d+(?:\.\d+)?)/);
   if (singleMatch) {
     const val = Number(singleMatch[1]);
-    if (Number.isFinite(val)) {
-      return { priceLow: val, priceHigh: val };
+    if (Number.isFinite(val) && val > 0) {
+      return { priceHigh: val };
     }
   }
 

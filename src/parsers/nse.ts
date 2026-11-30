@@ -79,7 +79,9 @@ export function parseNseIpoJson(
     if (isPlaceholderCompanyName(companyName)) continue;
 
     const series = asStr(row.series) || asStr(row.subType) || asStr(row.category);
-    const boardType = detectBoardType(rawName, series, "MAINBOARD");
+    const boardType = /^sm$/i.test(series.trim())
+      ? "SME"
+      : detectBoardType(rawName, series, "MAINBOARD");
 
     const openDate = normalizeDateString(
       asStr(row.issueStartDate) ||
@@ -131,6 +133,7 @@ export function parseNseIpoJson(
     results.push({
       companyName,
       boardType,
+      boardTypeConfidence: "explicit",
       source: sourceName,
       isAuthoritative: true,
       isWithdrawn,

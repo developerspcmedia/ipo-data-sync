@@ -183,23 +183,30 @@ export class GeminiFallbackExtractor {
       return [];
     }
 
-    const candidates: RawIpoRecord[] = parsed.data.items.map((item) => ({
-      companyName: cleanCompanyName(item.companyName),
-      boardType: item.boardType ?? detectBoardType(item.companyName, "", defaultBoardType),
-      source: `${sourceName}:gemini`,
-      isAuthoritative: false,
-      openDate: normalizeDateString(item.openDate ?? undefined, nowMs),
-      closeDate: normalizeDateString(item.closeDate ?? undefined, nowMs),
-      allotmentDate: normalizeDateString(item.allotmentDate ?? undefined, nowMs),
-      listingDate: normalizeDateString(item.listingDate ?? undefined, nowMs),
-      priceLow: item.priceLow ?? undefined,
-      priceHigh: item.priceHigh ?? undefined,
-      lotSize: item.lotSize ?? undefined,
-      issueSizeCr: item.issueSizeCr ?? undefined,
-      gmpRupees: item.gmpRupees ?? undefined,
-      gmpUpdatedAtMs: item.gmpRupees !== null && item.gmpRupees !== undefined ? nowMs : undefined,
-      registrarName: item.registrarName?.trim() || undefined
-    }));
+    const candidates: RawIpoRecord[] = parsed.data.items.map((item) => {
+      const rawLow = item.priceLow ?? undefined;
+      const rawHigh = item.priceHigh ?? undefined;
+      const priceLow =
+        rawLow !== undefined && rawHigh !== undefined && rawLow === rawHigh ? undefined : rawLow;
+      return {
+        companyName: cleanCompanyName(item.companyName),
+        boardType: item.boardType ?? detectBoardType(item.companyName, "", defaultBoardType),
+        boardTypeConfidence: "weak_hint",
+        source: `${sourceName}:gemini`,
+        isAuthoritative: false,
+        openDate: normalizeDateString(item.openDate ?? undefined, nowMs),
+        closeDate: normalizeDateString(item.closeDate ?? undefined, nowMs),
+        allotmentDate: normalizeDateString(item.allotmentDate ?? undefined, nowMs),
+        listingDate: normalizeDateString(item.listingDate ?? undefined, nowMs),
+        priceLow,
+        priceHigh: rawHigh,
+        lotSize: item.lotSize ?? undefined,
+        issueSizeCr: item.issueSizeCr ?? undefined,
+        gmpRupees: item.gmpRupees ?? undefined,
+        gmpUpdatedAtMs: item.gmpRupees !== null && item.gmpRupees !== undefined ? nowMs : undefined,
+        registrarName: item.registrarName?.trim() || undefined
+      };
+    });
 
     return filterValidIpoRecords(candidates, nowMs).valid;
   }

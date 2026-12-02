@@ -1,6 +1,13 @@
-import { computeIpoStatus, isSubscriptionWindowIst } from "./dates.js";
+import {
+  computeIpoStatus,
+  getSubscriptionRefreshPhase,
+  isSubscriptionWindowIst,
+  toIstParts
+} from "./dates.js";
 import type { SyncStore } from "./firestore.js";
 import {
+  assertNoDuplicatesBeforeWrite,
+  cleanAndDedupeBaseList,
   computeIposHash,
   finalizePriceBandsForWrite,
   hasLegacyGmpFields,
@@ -52,6 +59,8 @@ export interface SyncRunSummary {
   ipoCount: number;
   bundleBytes: number;
   geminiCallsUsed: number;
+  junkPurged?: number;
+  duplicatesMerged?: number;
   selectionStats?: SelectionStats;
 }
 
@@ -279,7 +288,23 @@ export async function runSyncPipeline(
   ]);
   const rawBaseList = existingBundle?.ipos ?? [];
   const existingHadLegacyGmpFields = hasLegacyGmpFields(rawBaseList);
-  const baseList = rawBaseList.map(stripLegacyGmpFields);
+  const strippedBaseList = rawBaseList.map(stripLegacyGmpFields);
+
+  // Requirement A: On EVERY run mode (catalog, subscription, all), purge junk and
+  // re-run canonical dedupe on the stored base list BEFORE any other step.
+  const baseCleanup = cleanAndDedupeBaseList(strippedBaseList, nowMs);
+  const baseList = baseCleanup.cleaned;
+
+  if (baseCleanup.purgedIds.length > 0) {
+    log(
+      JSON.stringify({
+        event: "purgedJunkRecords",
+        count: baseCleanup.purgedIds.length,
+        ids: baseCleanup.purgedIds
+      })
+    );
+  }
+
   const lastCatalogRunAtMs =
     parseTimestampMs(existingMeta?.lastCatalogRunAt) ??
     parseTimestampMs(existingMeta?.lastCatalogSyncAtMs);
@@ -288,16 +313,47 @@ export async function runSyncPipeline(
     isManualDispatch: manualDispatch,
     storedIpoCount: baseList.length
   });
+
+  // Requirement C: In "all" mode, also run a final subscription refresh when any
+  // closing/closed IPO still needs its post-17:30 IST evening (17:30-20:00 IST)
+  // or next-morning first run (06:00-12:00 IST).
+  const istNow = toIstParts(nowMs);
+  const minutesOfDay = istNow.hour * 60 + istNow.minute;
+  const needsPostCloseRefresh =
+    runMode === "all" &&
+    baseList.some((item) => {
+      const phase = getSubscriptionRefreshPhase(item, nowMs);
+      if (phase === "post_close_evening") {
+        return minutesOfDay >= 17 * 60 + 30 && minutesOfDay <= 20 * 60;
+      }
+      if (phase === "post_close_next_morning") {
+        return minutesOfDay >= 6 * 60 && minutesOfDay < 12 * 60;
+      }
+      return false;
+    });
+
   const phases: SyncPhases = {
     runCatalog: resolvedPhases.runCatalog,
-    runSubscription: resolvedPhases.runSubscription
+    runSubscription: resolvedPhases.runSubscription || needsPostCloseRefresh
   };
   const catalogReason = resolvedPhases.catalogReason;
 
   // Outside subscription hours when catalog is fresh: nothing to fetch,
-  // EXCEPT if existing stored items still carry legacy GMP fields, purge them immediately.
+  // EXCEPT if existing stored items carried legacy GMP fields, junk, or duplicates, persist the cleaned bundle.
   if (!phases.runCatalog && !phases.runSubscription) {
-    if (existingBundle && existingHadLegacyGmpFields && baseList.length > 0) {
+    const needsCleanupWrite =
+      existingHadLegacyGmpFields ||
+      baseCleanup.junkPurged > 0 ||
+      baseCleanup.duplicatesMerged > 0;
+
+    if (existingBundle && needsCleanupWrite && baseList.length > 0) {
+      log(
+        JSON.stringify({
+          event: "dedupe_and_purge_summary",
+          duplicatesMerged: baseCleanup.duplicatesMerged,
+          junkPurged: baseCleanup.junkPurged
+        })
+      );
       const cleanedIpos = finalizePriceBandsForWrite(baseList);
       const cleanedDoc = trimBundleToByteLimit(
         {
@@ -310,6 +366,7 @@ export async function runSyncPipeline(
         nowMs,
         maxBundleBytes
       );
+      assertNoDuplicatesBeforeWrite(cleanedDoc.ipos);
       const bundleBytes = Buffer.byteLength(JSON.stringify(cleanedDoc), "utf8");
       const nextHash = computeIposHash(cleanedDoc.ipos);
       await deps.store.writeBundle(cleanedDoc);
@@ -319,7 +376,9 @@ export async function runSyncPipeline(
         sourcesFailed: existingBundle.sourcesFailed ?? [],
         sourceErrors: existingMeta?.sourceErrors ?? {},
         lastError: "",
-        lastEvent: "sync_purged_legacy_gmp",
+        lastEvent: existingHadLegacyGmpFields
+          ? "sync_purged_legacy_gmp"
+          : "sync_cleaned_base_list",
         lastCatalogReason: catalogReason,
         lastCatalogRunAt: existingMeta?.lastCatalogRunAt,
         lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
@@ -340,7 +399,9 @@ export async function runSyncPipeline(
         allSourcesFailed: false,
         ipoCount: cleanedDoc.ipos.length,
         bundleBytes,
-        geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0
+        geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0,
+        junkPurged: baseCleanup.junkPurged,
+        duplicatesMerged: baseCleanup.duplicatesMerged
       };
     }
 
@@ -358,7 +419,9 @@ export async function runSyncPipeline(
       allSourcesFailed: false,
       ipoCount: baseList.length,
       bundleBytes: 0,
-      geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0
+      geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0,
+      junkPurged: baseCleanup.junkPurged,
+      duplicatesMerged: baseCleanup.duplicatesMerged
     };
   }
 
@@ -465,11 +528,34 @@ export async function runSyncPipeline(
 
   // 2 & 3. Full selection when runCatalog is true; incremental in-place patch when runCatalog is false
   const mergeResult = phases.runCatalog
-    ? mergeIpoCatalogWithStats(baseList, allIpoRecords, allSubRecords, nowMs, maxIpos)
-    : patchCatalogWithIncrementalUpdates(baseList, allSubRecords, nowMs, maxIpos);
+    ? mergeIpoCatalogWithStats(
+        baseList,
+        allIpoRecords,
+        allSubRecords,
+        nowMs,
+        maxIpos,
+        phases.runSubscription
+      )
+    : patchCatalogWithIncrementalUpdates(
+        baseList,
+        allSubRecords,
+        nowMs,
+        maxIpos,
+        phases.runSubscription
+      );
   // Final write step ONLY: strip any legacy GMP fields and normalize incomplete price bands
   const finalizedIpos = finalizePriceBandsForWrite(mergeResult.ipos);
   const selectionStats = mergeResult.stats;
+  const totalJunkPurged = baseCleanup.junkPurged;
+  const totalDuplicatesMerged = baseCleanup.duplicatesMerged + mergeResult.duplicatesMerged;
+
+  log(
+    JSON.stringify({
+      event: "dedupe_and_purge_summary",
+      duplicatesMerged: totalDuplicatesMerged,
+      junkPurged: totalJunkPurged
+    })
+  );
 
   // Log any field/date/subscription/issueSize/boardType conflicts resolved by priority
   for (const conflict of mergeResult.conflicts) {
@@ -477,6 +563,16 @@ export async function runSyncPipeline(
       JSON.stringify({
         event: "merge_conflict",
         ...conflict
+      })
+    );
+  }
+
+  // Log explicit subscriptionInconsistent events whenever a totalSubX candidate fails category bounds
+  for (const inconsistency of mergeResult.subscriptionInconsistencies) {
+    log(
+      JSON.stringify({
+        event: "subscriptionInconsistent",
+        ...inconsistency
       })
     );
   }
@@ -598,7 +694,8 @@ export async function runSyncPipeline(
   const trimmedDoc = trimBundleToByteLimit(candidateDoc, nowMs, maxBundleBytes);
   const bundleBytes = Buffer.byteLength(JSON.stringify(trimmedDoc), "utf8");
 
-  // 4. Data-loss guard: never write an empty array or an array with < 50% as many items as existing
+  // 4. Data-loss guard: compare against the cleaned, deduplicated base count (`baseList.length`),
+  // so purging junk or collapsing duplicates never triggers an abort.
   const existingCount = baseList.length;
   const newCount = trimmedDoc.ipos.length;
   const isShrunkBelowHalf = existingCount > 0 && newCount < existingCount * 0.5;
@@ -650,11 +747,16 @@ export async function runSyncPipeline(
       ipoCount: existingCount,
       bundleBytes: 0,
       geminiCallsUsed,
+      junkPurged: totalJunkPurged,
+      duplicatesMerged: totalDuplicatesMerged,
       selectionStats
     };
   }
 
-  // ONE compact final_selection log before writing
+  // Requirement A.4: Assert no two items share a canonical name or an id before writing
+  assertNoDuplicatesBeforeWrite(trimmedDoc.ipos);
+
+  // Requirement E: ONE compact final_selection log before writing
   log(
     JSON.stringify({
       event: "final_selection",
@@ -670,8 +772,16 @@ export async function runSyncPipeline(
         listingDate: item.listingDate,
         priceLow: item.priceLow,
         priceHigh: item.priceHigh,
-        ...(item.listingPrice !== undefined ? { listingPrice: item.listingPrice } : {}),
+        issueSizeCr: item.issueSizeCr,
+        listingPrice: item.listingPrice ?? null,
         lotSize: item.lotSize,
+        totalSubX: item.totalSubX,
+        qibSubX: item.qibSubX,
+        sNiiSubX: item.sNiiSubX,
+        bNiiSubX: item.bNiiSubX,
+        niiSubX: item.niiSubX ?? 0,
+        retailSubX: item.retailSubX,
+        subUpdatedAtMs: item.subUpdatedAtMs,
         sources: item.sources
       }))
     })
@@ -698,10 +808,12 @@ export async function runSyncPipeline(
         nowMs - item.lastSeenAtMs >= LAST_SEEN_REFRESH_INTERVAL_MS
     );
 
-  // Never skip writing if existing stored bundle still had legacy GMP fields — force overwrite to delete them
+  // Never skip writing if existing stored bundle had legacy GMP fields, junk, or duplicates
   if (
     existingBundle &&
     !existingHadLegacyGmpFields &&
+    totalJunkPurged === 0 &&
+    totalDuplicatesMerged === 0 &&
     prevHash === nextHash &&
     !needsLastSeenRefresh
   ) {
@@ -734,6 +846,8 @@ export async function runSyncPipeline(
       ipoCount: trimmedDoc.ipos.length,
       bundleBytes,
       geminiCallsUsed,
+      junkPurged: totalJunkPurged,
+      duplicatesMerged: totalDuplicatesMerged,
       selectionStats
     };
   }
@@ -769,6 +883,8 @@ export async function runSyncPipeline(
     ipoCount: trimmedDoc.ipos.length,
     bundleBytes,
     geminiCallsUsed,
+    junkPurged: totalJunkPurged,
+    duplicatesMerged: totalDuplicatesMerged,
     selectionStats
   };
 }

@@ -4,11 +4,15 @@ import {
   formatIstDate,
   isSubscriptionWindowIst,
   istDateToUtcMs,
+  parseOrdinalIstTimestampMs,
   shouldRunCatalogInAllMode
 } from "../src/dates.js";
 import type { SyncStore } from "../src/firestore.js";
 import {
+  assertNoDuplicatesBeforeWrite,
+  cleanAndDedupeBaseList,
   computeIposHash,
+  deduplicateBundleItemsWithStats,
   DEFAULT_MAX_IPOS,
   finalizePriceBandsForWrite,
   hasLegacyGmpFields,
@@ -28,6 +32,7 @@ import {
   parseInvestorGainCatalogHtml,
   parseInvestorGainSubscriptionHtmlWithDebug
 } from "../src/parsers/htmlTables.js";
+import { parseNseIpoJson } from "../src/parsers/nse.js";
 import { filterValidIpoRecords, filterValidSubscriptionRecords } from "../src/validation.js";
 import type { PoliteHttpClient } from "../src/http.js";
 import {
@@ -2255,55 +2260,98 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
     expect(resolvePhasesForRun("subscription", sun1400 - 10 * 60_000, sun1400, { storedIpoCount: 15 }).runSubscription).toBe(true);
   });
 
-  it("samples GET /api/ipo-bid-details?symbol=<SYMBOL> for ONE live NSE symbol and logs nse_bid_details_sample with status, content-type, topLevelKeys, and 600-char bodySample", async () => {
+  it("probes 3 GET /api/ipo-bid-details variants for ONE live NSE symbol, logs 300-char bodySample (no cookies), and parses JSON category rows when available", async () => {
     const requestedUrls: string[] = [];
     const logs: string[] = [];
     const longPayload = JSON.stringify({
       dataList: [
         { category: "Qualified Institutional Buyers (QIBs)", noOfTime: "1.00" },
         { category: "Non Institutional Investors", noOfTime: "0.74" },
-        { category: "Retail Individual Investors (RIIs)", noOfTime: "4.09" }
+        { category: "Retail Individual Investors (RIIs)", noOfTime: "4.09" },
+        { category: "Total", noOfTime: "1.49" }
       ],
       updateTime: "27-Nov-2026 17:55",
-      padding: "x".repeat(700)
+      padding: "x".repeat(500)
     });
 
     const stubClient = {
       fetchNseJson: async (url: string) => {
         requestedUrls.push(url);
+        if (url.includes("series=EQ&type=Active")) {
+          return {
+            ok: true,
+            status: 200,
+            contentType: "application/json; charset=utf-8",
+            body: longPayload
+          };
+        }
         return {
           ok: true,
           status: 200,
-          contentType: "application/json; charset=utf-8",
-          body: longPayload
+          contentType: "text/html; charset=utf-8",
+          body: "<html><body>missing params</body></html>"
         };
       }
     } as unknown as PoliteHttpClient;
 
-    await probeNseBidDetailsForLiveIpos(
+    const parsedRecords = await probeNseBidDetailsForLiveIpos(
       stubClient,
       [
-        { symbol: "FOODLINK", companyName: "Foodlink F&B Holdings (India) Limited" },
-        { symbol: "SECONDIPO", companyName: "Second Live IPO Ltd" } // must NOT be fetched (ONE live symbol only)
+        { symbol: "FOODLINK", companyName: "Foodlink F&B Holdings (India) Limited", boardType: "MAINBOARD" },
+        { symbol: "SECONDIPO", companyName: "Second Live IPO Ltd", boardType: "MAINBOARD" } // must NOT be fetched (ONE live symbol only)
       ],
-      (line) => logs.push(line)
+      (line) => logs.push(line),
+      NOW_MS
     );
 
     expect(requestedUrls).toEqual([
-      "https://www.nseindia.com/api/ipo-bid-details?symbol=FOODLINK"
+      "https://www.nseindia.com/api/ipo-bid-details?symbol=FOODLINK&series=EQ",
+      "https://www.nseindia.com/api/ipo-bid-details?symbol=FOODLINK&series=SME",
+      "https://www.nseindia.com/api/ipo-bid-details?symbol=FOODLINK&series=EQ&type=Active"
     ]);
-    expect(logs).toHaveLength(1);
-    const sample = JSON.parse(logs[0]);
-    expect(sample).toEqual({
-      event: "nse_bid_details_sample",
+    expect(logs).toHaveLength(3);
+    const activeProbe = JSON.parse(logs[2]);
+    expect(activeProbe).toEqual({
+      event: "nse_bid_details_probe",
       symbol: "FOODLINK",
       companyName: "Foodlink F&B Holdings (India) Limited",
+      variant: "series=EQ&type=Active",
       httpStatus: 200,
       contentType: "application/json; charset=utf-8",
       topLevelKeys: ["dataList", "updateTime", "padding"],
-      bodySample: longPayload.slice(0, 600)
+      bodySample: longPayload.slice(0, 300),
+      parsedCategories: true
     });
-    expect(sample.bodySample.length).toBe(600);
+    expect(activeProbe.bodySample.length).toBe(300);
+    expect(JSON.stringify(activeProbe).toLowerCase()).not.toContain("cookie");
+    expect(parsedRecords).toHaveLength(1);
+    expect(parsedRecords[0]).toMatchObject({
+      source: "nse_bid_details",
+      nseSymbol: "FOODLINK",
+      qibSubX: 1.0,
+      niiSubX: 0.74,
+      retailSubX: 4.09,
+      totalSubX: 1.49
+    });
+
+    // When all 3 variants return HTML "missing params", probe returns [] (keeps source disabled)
+    const htmlLogs: string[] = [];
+    const htmlOnlyClient = {
+      fetchNseJson: async () => ({
+        ok: true,
+        status: 200,
+        contentType: "text/html",
+        body: "<html><body>missing params</body></html>"
+      })
+    } as unknown as PoliteHttpClient;
+    const htmlOnlyRecords = await probeNseBidDetailsForLiveIpos(
+      htmlOnlyClient,
+      [{ symbol: "FOODLINK", companyName: "Foodlink F&B Holdings (India) Limited" }],
+      (line) => htmlLogs.push(line),
+      NOW_MS
+    );
+    expect(htmlLogs).toHaveLength(3);
+    expect(htmlOnlyRecords).toEqual([]);
   });
 });
 
@@ -2966,7 +3014,16 @@ describe("Board type trust, real price band, total issue size, and stale-value c
       listingDate: "",
       priceLow: 181,
       priceHigh: 191,
+      issueSizeCr: 200.05,
+      listingPrice: null,
       lotSize: 78,
+      totalSubX: 1.49,
+      qibSubX: 1,
+      sNiiSubX: 1,
+      bNiiSubX: 0.61,
+      niiSubX: 0.74,
+      retailSubX: 4.09,
+      subUpdatedAtMs: parseOrdinalIstTimestampMs("27th Nov 17:55", NOW_MS),
       sources: ["investorgain_subscription", "nse_current"]
     });
   });
@@ -3410,6 +3467,816 @@ describe("InvestorGain Page A + Page B join via investorgainId and unknown-cell 
     expect(JSON.stringify(patched.ipos)).not.toMatch(/gmp/i);
   });
 });
+
+describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consistency, post-close freezing, and data-loss baseline", () => {
+  it("merges the 3 canonical duplicate pairs into one each, keeping longer official name, richer id, non-zero fields, and unioned sources", () => {
+    const monomarkFull = makeExistingItem({
+      id: "monomark-engineering-india-sme",
+      companyName: "Monomark Engineering (India) Limited",
+      normalizedKey: "monomark engineering india",
+      boardType: "SME",
+      openDate: istDateOffset(1),
+      closeDate: istDateOffset(3),
+      allotmentDate: istDateOffset(4),
+      listingDate: istDateOffset(6),
+      priceLow: 0,
+      priceHigh: 120,
+      lotSize: 0, // NSE 0 must NOT override 1200 from the other record
+      issueSizeCr: 42.5,
+      sources: ["nse_current"]
+    });
+    const monomarkShort = makeExistingItem({
+      id: "monomark-engineering-sme",
+      companyName: "Monomark Engineering",
+      normalizedKey: "monomark engineering",
+      boardType: "SME",
+      openDate: istDateOffset(1),
+      closeDate: istDateOffset(3),
+      allotmentDate: "",
+      listingDate: "",
+      priceLow: 114,
+      priceHigh: 120,
+      lotSize: 1200,
+      issueSizeCr: 0,
+      sources: ["ipowatch_upcoming"]
+    });
+
+    const tmcIndia = makeExistingItem({
+      id: "tmc-transformers-india-mainboard",
+      companyName: "Tmc Transformers (India)",
+      normalizedKey: "tmc transformers india",
+      boardType: "MAINBOARD",
+      openDate: istDateOffset(2),
+      closeDate: istDateOffset(4),
+      priceLow: 200,
+      priceHigh: 210,
+      lotSize: 70,
+      issueSizeCr: 300,
+      sources: ["investorgain_catalog"]
+    });
+    const tmcShort = makeExistingItem({
+      id: "tmc-transformers-mainboard",
+      companyName: "Tmc Transformers",
+      normalizedKey: "tmc transformers",
+      boardType: "MAINBOARD",
+      openDate: istDateOffset(2),
+      closeDate: "",
+      priceLow: 0,
+      priceHigh: 210,
+      lotSize: 0,
+      issueSizeCr: 0,
+      sources: ["ipowatch_upcoming"]
+    });
+
+    const gujaratSingular = makeExistingItem({
+      id: "gujarat-victory-forging-sme",
+      companyName: "Gujarat Victory Forging",
+      normalizedKey: "gujarat victory forging",
+      boardType: "SME",
+      openDate: istDateOffset(0),
+      closeDate: istDateOffset(2),
+      priceLow: 85,
+      priceHigh: 90,
+      lotSize: 1600,
+      issueSizeCr: 28,
+      sources: ["investorgain_catalog"]
+    });
+    const gujaratPlural = makeExistingItem({
+      id: "gujarat-victory-forgings-sme",
+      companyName: "Gujarat Victory Forgings",
+      normalizedKey: "gujarat victory forgings",
+      boardType: "SME",
+      openDate: istDateOffset(0),
+      closeDate: istDateOffset(2),
+      priceLow: 85,
+      priceHigh: 90,
+      lotSize: 0,
+      issueSizeCr: 0,
+      sources: ["nse_current"]
+    });
+
+    const { items, duplicatesMerged } = deduplicateBundleItemsWithStats(
+      [monomarkFull, monomarkShort, tmcIndia, tmcShort, gujaratSingular, gujaratPlural],
+      NOW_MS
+    );
+
+    expect(duplicatesMerged).toBe(3);
+    expect(items).toHaveLength(3);
+    expect(() => assertNoDuplicatesBeforeWrite(items)).not.toThrow();
+
+    const mono = items.find((i) => i.companyName.includes("Monomark"))!;
+    expect(mono.companyName).toBe("Monomark Engineering (India) Limited");
+    expect(mono.priceLow).toBe(114);
+    expect(mono.priceHigh).toBe(120);
+    expect(mono.lotSize).toBe(1200);
+    expect(mono.issueSizeCr).toBe(42.5);
+    expect(mono.sources).toEqual(["ipowatch_upcoming", "nse_current"]);
+
+    const tmc = items.find((i) => i.companyName.includes("Tmc"))!;
+    expect(tmc.companyName).toBe("Tmc Transformers (India)");
+    expect(tmc.id).toBe("tmc-transformers-india-mainboard");
+    expect(tmc.lotSize).toBe(70);
+    expect(tmc.sources).toEqual(["investorgain_catalog", "ipowatch_upcoming"]);
+
+    const guj = items.find((i) => i.companyName.includes("Gujarat"))!;
+    expect(guj.companyName).toBe("Gujarat Victory Forgings");
+    expect(guj.id).toBe("gujarat-victory-forging-sme"); // richer record's id kept
+    expect(guj.lotSize).toBe(1600);
+    expect(guj.sources).toEqual(["investorgain_catalog", "nse_current"]);
+  });
+
+  it("purges the 3 real junk records and stale undated records on EVERY run mode (catalog, subscription, all) and logs purgedJunkRecords with ids", async () => {
+    const buildDirtyBase = (): IpoBundleItem[] => [
+      makeExistingItem({
+        id: "crystal-crop-junk-mainboard",
+        companyName: "Crystal Crop Protection IPO[email protected] (2.21%)",
+        normalizedKey: "crystal crop protection"
+      }),
+      makeExistingItem({
+        id: "watrana-rentals-junk-sme",
+        companyName: "Watrana Rentals NSE SME[email protected] (-0.82%)",
+        normalizedKey: "watrana rentals",
+        boardType: "SME"
+      }),
+      makeExistingItem({
+        id: "johnsoncab-electricals-junk-sme",
+        companyName: "Johnsoncab Electricals BSE SME[email protected] (19.25%)",
+        normalizedKey: "johnsoncab electricals",
+        boardType: "SME"
+      }),
+      makeExistingItem({
+        id: "stale-undated-past-allot-mainboard",
+        companyName: "Old Undated Corp",
+        normalizedKey: "old undated",
+        openDate: "",
+        closeDate: "",
+        allotmentDate: istDateOffset(-4),
+        listingDate: ""
+      }),
+      makeExistingItem({
+        id: "valid-alpha-industries-mainboard",
+        companyName: "Valid Alpha Industries Limited",
+        normalizedKey: "valid alpha industries",
+        openDate: istDateOffset(-1),
+        closeDate: istDateOffset(1),
+        allotmentDate: istDateOffset(2),
+        listingDate: istDateOffset(5)
+      }),
+      makeExistingItem({
+        id: "valid-beta-logistics-mainboard",
+        companyName: "Valid Beta Logistics Limited",
+        normalizedKey: "valid beta logistics",
+        openDate: istDateOffset(2),
+        closeDate: istDateOffset(4),
+        allotmentDate: istDateOffset(5),
+        listingDate: istDateOffset(8)
+      })
+    ];
+
+    for (const runMode of ["catalog", "subscription", "all"] as const) {
+      const store = new InMemorySyncStore();
+      store.bundle = {
+        version: 1,
+        updatedAt: "DIRTY",
+        lastSuccessAt: new Date(NOW_MS - 600_000).toISOString(),
+        sourcesOk: ["investorgain_catalog"],
+        sourcesFailed: [],
+        ipos: buildDirtyBase()
+      };
+      const logs: string[] = [];
+
+      const summary = await runSyncPipeline({
+        store,
+        runMode,
+        nowMs: NOW_MS,
+        log: (line) => logs.push(line),
+        fetchSources: async () => [
+          {
+            sourceName: runMode === "subscription" ? "investorgain_subscription" : "investorgain_catalog",
+            kind: runMode === "subscription" ? "subscription" : "catalog",
+            ok: true,
+            ipoRecords:
+              runMode === "subscription"
+                ? []
+                : [
+                    {
+                      companyName: "Valid Alpha Industries Limited",
+                      boardType: "MAINBOARD",
+                      source: "investorgain_catalog",
+                      openDate: istDateOffset(-1),
+                      closeDate: istDateOffset(1),
+                      allotmentDate: istDateOffset(2),
+                      listingDate: istDateOffset(5),
+                      priceLow: 275,
+                      priceHigh: 289,
+                      lotSize: 51,
+                      issueSizeCr: 2900
+                    },
+                    {
+                      companyName: "Valid Beta Logistics Limited",
+                      boardType: "MAINBOARD",
+                      source: "investorgain_catalog",
+                      openDate: istDateOffset(2),
+                      closeDate: istDateOffset(4),
+                      allotmentDate: istDateOffset(5),
+                      listingDate: istDateOffset(8),
+                      priceLow: 275,
+                      priceHigh: 289,
+                      lotSize: 51,
+                      issueSizeCr: 2900
+                    }
+                  ],
+            subscriptionRecords:
+              runMode === "catalog"
+                ? []
+                : [
+                    {
+                      companyName: "Valid Alpha Industries Limited",
+                      boardType: "MAINBOARD",
+                      source: "investorgain_subscription",
+                      totalSubX: 8.5,
+                      qibSubX: 11.0,
+                      niiSubX: 12.0,
+                      retailSubX: 4.5,
+                      subUpdatedAtMs: NOW_MS
+                    }
+                  ]
+          }
+        ]
+      });
+
+      expect(summary.wroteBundle).toBe(true);
+      expect(summary.abortedByDataLossGuard).toBe(false);
+      expect(summary.junkPurged).toBe(4);
+      expect(store.bundle?.ipos.map((i) => i.id).sort()).toEqual([
+        "valid-alpha-industries-mainboard",
+        "valid-beta-logistics-mainboard"
+      ]);
+
+      const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+      const purgeLog = parsedLogs.find((e) => e.event === "purgedJunkRecords");
+      expect(purgeLog).toEqual({
+        event: "purgedJunkRecords",
+        count: 4,
+        ids: [
+          "crystal-crop-junk-mainboard",
+          "watrana-rentals-junk-sme",
+          "johnsoncab-electricals-junk-sme",
+          "stale-undated-past-allot-mainboard"
+        ]
+      });
+      const summaryLog = parsedLogs.find((e) => e.event === "dedupe_and_purge_summary");
+      expect(summaryLog).toEqual({
+        event: "dedupe_and_purge_summary",
+        duplicatesMerged: 0,
+        junkPurged: 4
+      });
+    }
+  });
+
+  it("never lets an NSE lotSize of 0 override an existing or peer lotSize of 225", () => {
+    const nsePayload = JSON.stringify([
+      {
+        companyName: "Precision Components Limited",
+        symbol: "PRECOMP",
+        series: "EQ",
+        issueStartDate: istDateOffset(0),
+        issueEndDate: istDateOffset(2),
+        issuePrice: "62 - 66",
+        marketLot: 0
+      }
+    ]);
+
+    const parsedNse = parseNseIpoJson(nsePayload, "nse_current", NOW_MS);
+    expect(parsedNse).toHaveLength(1);
+    expect(parsedNse[0].lotSize).toBeUndefined();
+
+    const validNse = filterValidIpoRecords(parsedNse).valid;
+    expect(validNse).toHaveLength(1);
+
+    const existing = makeExistingItem({
+      id: "precision-components-mainboard",
+      companyName: "Precision Components Limited",
+      normalizedKey: "precision components",
+      openDate: istDateOffset(0),
+      closeDate: istDateOffset(2),
+      priceLow: 62,
+      priceHigh: 66,
+      lotSize: 225,
+      sources: ["ipowatch_upcoming"]
+    });
+
+    const merged = mergeIpoCatalogWithStats(
+      [existing],
+      [
+        ...validNse,
+        {
+          companyName: "Precision Components",
+          boardType: "MAINBOARD",
+          source: "ipowatch_upcoming",
+          openDate: istDateOffset(0),
+          closeDate: istDateOffset(2),
+          priceLow: 62,
+          priceHigh: 66,
+          lotSize: 225,
+          issueSizeCr: 150
+        }
+      ],
+      [],
+      NOW_MS
+    );
+
+    expect(merged.ipos).toHaveLength(1);
+    expect(merged.ipos[0].lotSize).toBe(225);
+  });
+
+  it("Matangi Rubber subscription consistency: rejects NSE 5.23 outside category bounds [8.47, 11.42], chooses IG 9.68 with IG timestamp, and logs subscriptionInconsistent with both candidates", async () => {
+    const dec1RunMs = istDateToUtcMs(2026, 12, 1)! + 17 * 60 * 60 * 1000;
+    const igTs = parseOrdinalIstTimestampMs("1st Dec 17:55", dec1RunMs)!;
+
+    const baseMatangi = makeExistingItem({
+      id: "matangi-rubber-mainboard",
+      companyName: "Matangi Rubber Limited",
+      normalizedKey: "matangi rubber",
+      boardType: "MAINBOARD",
+      status: "LIVE",
+      openDate: "01 Dec 2026",
+      closeDate: "03 Dec 2026",
+      allotmentDate: "04 Dec 2026",
+      listingDate: "08 Dec 2026",
+      priceLow: 163,
+      priceHigh: 172,
+      lotSize: 87,
+      qibSubX: 0,
+      sNiiSubX: 0,
+      bNiiSubX: 0,
+      niiSubX: 0,
+      retailSubX: 0,
+      employeeSubX: 0,
+      totalSubX: 0,
+      subUpdatedAtMs: 0,
+      sources: ["investorgain_catalog", "ipowatch_upcoming"]
+    });
+
+    const store = new InMemorySyncStore();
+    store.bundle = {
+      version: 1,
+      updatedAt: "INIT",
+      lastSuccessAt: new Date(dec1RunMs - 600_000).toISOString(),
+      sourcesOk: ["investorgain_catalog"],
+      sourcesFailed: [],
+      ipos: [baseMatangi]
+    };
+
+    const logs: string[] = [];
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "subscription",
+      nowMs: dec1RunMs,
+      log: (line) => logs.push(line),
+      fetchSources: async () => [
+        {
+          sourceName: "investorgain_subscription",
+          kind: "subscription",
+          ok: true,
+          ipoRecords: [],
+          subscriptionRecords: [
+            {
+              companyName: "Matangi Rubber",
+              boardType: "MAINBOARD",
+              source: "investorgain_subscription",
+              totalSubX: 9.68,
+              qibSubX: 10.52,
+              sNiiSubX: 14.11,
+              bNiiSubX: 10.07,
+              niiSubX: 11.42,
+              retailSubX: 8.47,
+              subUpdatedAtMs: igTs,
+              hasExplicitTimestamp: true
+            }
+          ]
+        },
+        {
+          sourceName: "nse_subscription",
+          kind: "subscription",
+          ok: true,
+          ipoRecords: [],
+          subscriptionRecords: [
+            {
+              companyName: "Matangi Rubber Limited",
+              boardType: "MAINBOARD",
+              source: "nse_subscription",
+              isAuthoritative: true,
+              nseSymbol: "MATANGI",
+              totalSubX: 5.23,
+              subUpdatedAtMs: dec1RunMs,
+              hasExplicitTimestamp: false
+            }
+          ]
+        }
+      ]
+    });
+
+    expect(summary.wroteBundle).toBe(true);
+    const matangi = store.bundle!.ipos.find((i) => i.id === "matangi-rubber-mainboard")!;
+    expect(matangi.totalSubX).toBe(9.68);
+    expect(matangi.qibSubX).toBe(10.52);
+    expect(matangi.sNiiSubX).toBe(14.11);
+    expect(matangi.bNiiSubX).toBe(10.07);
+    expect(matangi.niiSubX).toBe(11.42);
+    expect(matangi.retailSubX).toBe(8.47);
+    expect(matangi.subUpdatedAtMs).toBe(igTs);
+
+    const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    const inconsistentLog = parsedLogs.find((e) => e.event === "subscriptionInconsistent");
+    expect(inconsistentLog).toMatchObject({
+      event: "subscriptionInconsistent",
+      id: "matangi-rubber-mainboard",
+      rejectedSource: "nse_subscription",
+      rejectedTotalSubX: 5.23
+    });
+    expect(inconsistentLog?.candidates).toEqual(
+      expect.arrayContaining([
+        { source: "investorgain_subscription", totalSubX: 9.68 },
+        { source: "nse_subscription", totalSubX: 5.23 }
+      ])
+    );
+
+    // Follow-up run: NSE sends unchanged/lower value without explicit timestamp -> must NOT overwrite 9.68 or bump subUpdatedAtMs
+    const laterMs = dec1RunMs + 30 * 60_000;
+    await runSyncPipeline({
+      store,
+      runMode: "subscription",
+      nowMs: laterMs,
+      log: () => {},
+      fetchSources: async () => [
+        {
+          sourceName: "nse_subscription",
+          kind: "subscription",
+          ok: true,
+          ipoRecords: [],
+          subscriptionRecords: [
+            {
+              companyName: "Matangi Rubber Limited",
+              boardType: "MAINBOARD",
+              source: "nse_subscription",
+              isAuthoritative: true,
+              totalSubX: 9.68,
+              subUpdatedAtMs: laterMs,
+              hasExplicitTimestamp: false
+            }
+          ]
+        }
+      ]
+    });
+    expect(store.bundle!.ipos[0].totalSubX).toBe(9.68);
+    expect(store.bundle!.ipos[0].subUpdatedAtMs).toBe(igTs);
+
+    // Follow-up run: NSE sends strictly higher & sane total (11.10 within [8.47, 11.42]) -> overrides & updates subUpdatedAtMs to run time
+    const higherMs = dec1RunMs + 60 * 60_000;
+    await runSyncPipeline({
+      store,
+      runMode: "subscription",
+      nowMs: higherMs,
+      log: () => {},
+      fetchSources: async () => [
+        {
+          sourceName: "nse_subscription",
+          kind: "subscription",
+          ok: true,
+          ipoRecords: [],
+          subscriptionRecords: [
+            {
+              companyName: "Matangi Rubber Limited",
+              boardType: "MAINBOARD",
+              source: "nse_subscription",
+              isAuthoritative: true,
+              totalSubX: 11.1,
+              subUpdatedAtMs: higherMs,
+              hasExplicitTimestamp: false
+            }
+          ]
+        }
+      ]
+    });
+    expect(store.bundle!.ipos[0].totalSubX).toBe(11.1);
+    expect(store.bundle!.ipos[0].subUpdatedAtMs).toBe(higherMs);
+  });
+
+  it("refreshes a closed IPO once after 17:30 IST on closing day, once on next morning, then freezes subscription values against lower, blank, or missing rows", async () => {
+    const closeDay = istDateToUtcMs(2026, 12, 3)!; // Thu 03 Dec 2026
+    const closingEvening1815 = closeDay + 18 * 60 * 60 * 1000 + 15 * 60 * 1000;
+    const nextMorning0830 = closeDay + DAY_MS + 8 * 60 * 60 * 1000 + 30 * 60 * 1000;
+    const nextAfternoon1400 = closeDay + DAY_MS + 14 * 60 * 60 * 1000;
+    const eveningIgTs = parseOrdinalIstTimestampMs("3rd Dec 18:05", closingEvening1815)!;
+    const morningIgTs = parseOrdinalIstTimestampMs("4th Dec 08:15", nextMorning0830)!;
+
+    const store = new InMemorySyncStore();
+    store.bundle = {
+      version: 1,
+      updatedAt: "BEFORE_CLOSE",
+      lastSuccessAt: new Date(closeDay + 16 * 60 * 60 * 1000).toISOString(),
+      sourcesOk: ["investorgain_catalog", "investorgain_subscription"],
+      sourcesFailed: [],
+      ipos: [
+        makeExistingItem({
+          id: "closing-hero-mainboard",
+          companyName: "Closing Hero Limited",
+          normalizedKey: "closing hero",
+          openDate: "01 Dec 2026",
+          closeDate: "03 Dec 2026",
+          allotmentDate: "04 Dec 2026",
+          listingDate: "08 Dec 2026",
+          qibSubX: 12.0,
+          sNiiSubX: 9.0,
+          bNiiSubX: 11.0,
+          niiSubX: 10.3,
+          retailSubX: 6.5,
+          totalSubX: 9.8,
+          subUpdatedAtMs: closeDay + 16 * 60 * 60 * 1000,
+          subTotalSource: "investorgain_subscription",
+          lastSeenAtMs: closeDay + 16 * 60 * 60 * 1000,
+          sources: ["investorgain_catalog", "investorgain_subscription"]
+        }),
+        ...Array.from({ length: 8 }, (_, idx) =>
+          makeExistingItem({
+            id: `upcoming-peer-${idx}-mainboard`,
+            companyName: `Upcoming Peer ${idx} Limited`,
+            normalizedKey: `upcoming peer ${idx}`,
+            status: "UPCOMING",
+            openDate: "07 Dec 2026",
+            closeDate: "09 Dec 2026",
+            allotmentDate: "10 Dec 2026",
+            listingDate: "14 Dec 2026",
+            lastSeenAtMs: closeDay + 16 * 60 * 60 * 1000
+          })
+        )
+      ]
+    };
+    store.meta = {
+      updatedAt: "META",
+      lastRunMode: "all",
+      sourcesOk: ["investorgain_catalog"],
+      sourcesFailed: [],
+      lastCatalogRunAt: new Date(closingEvening1815 - 10 * 60 * 1000)
+    };
+
+    // 1. Closing day 18:15 IST (> 17:30 IST): triggers ONE evening post-close subscription refresh even in "all" mode
+    const eveningSummary = await runSyncPipeline({
+      store,
+      runMode: "all",
+      nowMs: closingEvening1815,
+      log: () => {},
+      fetchSources: async (phases) => {
+        expect(phases.runSubscription).toBe(true);
+        return [
+          {
+            sourceName: "investorgain_subscription",
+            kind: "subscription",
+            ok: true,
+            ipoRecords: [],
+            subscriptionRecords: [
+              {
+                companyName: "Closing Hero Limited",
+                boardType: "MAINBOARD",
+                source: "investorgain_subscription",
+                qibSubX: 14.5,
+                sNiiSubX: 10.2,
+                bNiiSubX: 12.8,
+                niiSubX: 11.9,
+                retailSubX: 7.4,
+                totalSubX: 11.4,
+                subUpdatedAtMs: eveningIgTs,
+                hasExplicitTimestamp: true
+              }
+            ]
+          }
+        ];
+      }
+    });
+    expect(eveningSummary.wroteBundle).toBe(true);
+    expect(store.bundle!.ipos[0]).toMatchObject({
+      totalSubX: 11.4,
+      qibSubX: 14.5,
+      retailSubX: 7.4,
+      subPostCloseEveningRefreshed: true
+    });
+    expect(store.bundle!.ipos[0].subFrozen).toBeFalsy();
+
+    // 2. Next morning 08:30 IST: triggers ONE next-morning final refresh and then FREEZES subscription
+    store.meta = {
+      ...store.meta,
+      lastCatalogRunAt: new Date(nextMorning0830 - 10 * 60 * 1000)
+    };
+    const morningSummary = await runSyncPipeline({
+      store,
+      runMode: "all",
+      nowMs: nextMorning0830,
+      log: () => {},
+      fetchSources: async (phases) => {
+        expect(phases.runSubscription).toBe(true);
+        return [
+          {
+            sourceName: "investorgain_subscription",
+            kind: "subscription",
+            ok: true,
+            ipoRecords: [],
+            subscriptionRecords: [
+              {
+                companyName: "Closing Hero Limited",
+                boardType: "MAINBOARD",
+                source: "investorgain_subscription",
+                qibSubX: 15.1,
+                sNiiSubX: 10.6,
+                bNiiSubX: 13.0,
+                niiSubX: 12.2,
+                retailSubX: 7.8,
+                totalSubX: 11.9,
+                subUpdatedAtMs: morningIgTs,
+                hasExplicitTimestamp: true
+              }
+            ]
+          }
+        ];
+      }
+    });
+    expect(morningSummary.wroteBundle).toBe(true);
+    expect(store.bundle!.ipos[0]).toMatchObject({
+      totalSubX: 11.9,
+      qibSubX: 15.1,
+      retailSubX: 7.8,
+      subNextMorningRefreshed: true,
+      subFrozen: true
+    });
+
+    // 3. Subsequent run (afternoon): InvestorGain drops the IPO or sends lower/blank values -> frozen values stay intact!
+    await runSyncPipeline({
+      store,
+      runMode: "subscription",
+      nowMs: nextAfternoon1400,
+      log: () => {},
+      fetchSources: async () => [
+        {
+          sourceName: "investorgain_subscription",
+          kind: "subscription",
+          ok: true,
+          ipoRecords: [],
+          subscriptionRecords: [
+            {
+              companyName: "Closing Hero Limited",
+              boardType: "MAINBOARD",
+              source: "investorgain_subscription",
+              qibSubX: 0,
+              retailSubX: 1.0,
+              totalSubX: 2.0,
+              subUpdatedAtMs: nextAfternoon1400,
+              hasExplicitTimestamp: true
+            }
+          ]
+        }
+      ]
+    });
+    expect(store.bundle!.ipos[0]).toMatchObject({
+      totalSubX: 11.9,
+      qibSubX: 15.1,
+      sNiiSubX: 10.6,
+      bNiiSubX: 13.0,
+      niiSubX: 12.2,
+      retailSubX: 7.8,
+      subUpdatedAtMs: morningIgTs,
+      subFrozen: true
+    });
+  });
+
+  it("compares the 50% data-loss guard against the cleaned, deduplicated base count so purging junk & duplicates never aborts", async () => {
+    const store = new InMemorySyncStore();
+    // Raw stored list has 10 records: 4 valid + 3 junk + 3 duplicates -> cleaned base count is 4!
+    // Without cleaning before the 50% guard, writing 4 items vs 10 (< 50%) would falsely abort.
+    const validRecords = [
+      { id: "delta-one-mainboard", name: "Delta One Limited", key: "delta one" },
+      { id: "delta-two-mainboard", name: "Delta Two Limited", key: "delta two" },
+      { id: "delta-three-mainboard", name: "Delta Three Limited", key: "delta three" },
+      { id: "delta-four-mainboard", name: "Delta Four Limited", key: "delta four" }
+    ];
+
+    store.bundle = {
+      version: 1,
+      updatedAt: "DIRTY_10",
+      lastSuccessAt: new Date(NOW_MS - 3_600_000).toISOString(),
+      sourcesOk: ["investorgain_catalog"],
+      sourcesFailed: [],
+      ipos: [
+        ...validRecords.map((r, i) =>
+          makeExistingItem({
+            id: r.id,
+            companyName: r.name,
+            normalizedKey: r.key,
+            openDate: istDateOffset(i),
+            closeDate: istDateOffset(i + 2),
+            allotmentDate: istDateOffset(i + 3),
+            listingDate: istDateOffset(i + 6)
+          })
+        ),
+        // 3 duplicates of valid records
+        makeExistingItem({
+          id: "delta-one-dup-mainboard",
+          companyName: "Delta One (India)",
+          normalizedKey: "delta one india",
+          openDate: istDateOffset(0),
+          closeDate: istDateOffset(2)
+        }),
+        makeExistingItem({
+          id: "delta-two-dup-mainboard",
+          companyName: "Delta Two",
+          normalizedKey: "delta two",
+          openDate: istDateOffset(1),
+          closeDate: istDateOffset(3)
+        }),
+        makeExistingItem({
+          id: "delta-three-dup-mainboard",
+          companyName: "Delta Three",
+          normalizedKey: "delta three",
+          openDate: istDateOffset(2),
+          closeDate: istDateOffset(4)
+        }),
+        // 3 junk records
+        makeExistingItem({
+          id: "junk-1-mainboard",
+          companyName: "Crystal Crop Protection IPO[email protected] (2.21%)",
+          normalizedKey: "crystal crop"
+        }),
+        makeExistingItem({
+          id: "junk-2-sme",
+          companyName: "Watrana Rentals NSE SME[email protected] (-0.82%)",
+          normalizedKey: "watrana rentals",
+          boardType: "SME"
+        }),
+        makeExistingItem({
+          id: "junk-3-sme",
+          companyName: "Johnsoncab Electricals BSE SME[email protected] (19.25%)",
+          normalizedKey: "johnsoncab electricals",
+          boardType: "SME"
+        })
+      ]
+    };
+
+    const cleanedPreview = cleanAndDedupeBaseList(store.bundle.ipos, NOW_MS);
+    expect(cleanedPreview.junkPurged).toBe(3);
+    expect(cleanedPreview.duplicatesMerged).toBe(3);
+    expect(cleanedPreview.cleaned).toHaveLength(4);
+
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs: NOW_MS,
+      log: () => {},
+      fetchSources: async () => [
+        {
+          sourceName: "investorgain_catalog",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: validRecords.map((r, i) => ({
+            companyName: r.name,
+            boardType: "MAINBOARD" as const,
+            source: "investorgain_catalog",
+            openDate: istDateOffset(i),
+            closeDate: istDateOffset(i + 2),
+            allotmentDate: istDateOffset(i + 3),
+            listingDate: istDateOffset(i + 6),
+            priceLow: 275,
+            priceHigh: 289,
+            lotSize: 51,
+            issueSizeCr: 2900
+          })),
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    expect(summary.abortedByDataLossGuard).toBe(false);
+    expect(summary.wroteBundle).toBe(true);
+    expect(summary.ipoCount).toBe(4);
+    expect(summary.junkPurged).toBe(3);
+    expect(summary.duplicatesMerged).toBe(3);
+    expect(store.bundle?.ipos).toHaveLength(4);
+
+    // Pre-write assertion throws if two items share an id or canonical name
+    expect(() =>
+      assertNoDuplicatesBeforeWrite([
+        makeExistingItem({ id: "dup-id", companyName: "First Co Ltd" }),
+        makeExistingItem({ id: "dup-id", companyName: "Second Co Ltd" })
+      ])
+    ).toThrow(/duplicate id/i);
+
+    expect(() =>
+      assertNoDuplicatesBeforeWrite([
+        makeExistingItem({ id: "id-a", companyName: "Monomark Engineering (India) Limited" }),
+        makeExistingItem({ id: "id-b", companyName: "Monomark Engineering" })
+      ])
+    ).toThrow(/duplicate canonical/i);
+  });
+});
+
 
 
 

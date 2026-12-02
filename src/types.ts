@@ -29,6 +29,10 @@ export interface IpoBundleItem {
   employeeSubX: number;
   totalSubX: number;
   subUpdatedAtMs: number;
+  subTotalSource?: string;
+  subPostCloseEveningRefreshed?: boolean;
+  subNextMorningRefreshed?: boolean;
+  subFrozen?: boolean;
   registrarName: string;
   registrarUrl: string;
   sources: string[];
@@ -168,11 +172,24 @@ export interface RawSubscriptionRecord {
   priceHigh?: number;
   closeDate?: string;
   subUpdatedAtMs: number;
+  /** True when subUpdatedAtMs was parsed from the source itself (not defaulted to run time). */
+  hasExplicitTimestamp?: boolean;
 }
 
 export interface LiveNseSymbolTarget {
   symbol: string;
   companyName: string;
+  boardType?: BoardType;
+}
+
+export interface SubscriptionInconsistencyNotice {
+  id: string;
+  companyName: string;
+  rejectedSource: string;
+  rejectedTotalSubX: number;
+  minCategory: number;
+  maxCategory: number;
+  candidates: Array<{ source: string; totalSubX: number }>;
 }
 
 export interface MergeConflict {

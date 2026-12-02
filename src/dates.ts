@@ -659,6 +659,60 @@ export function isEligibleForSubscription(
   return daysSinceClose >= 0 && daysSinceClose <= 2;
 }
 
+export type SubscriptionRefreshPhase =
+  | "live"
+  | "post_close_evening"
+  | "post_close_next_morning"
+  | "frozen"
+  | "ineligible";
+
+/**
+ * Classifies an IPO's subscription refresh lifecycle in IST:
+ * - Frozen if `item.subFrozen` is already true, or closeDate is > 2 days in the past.
+ * - On closing day at/after 17:30 IST: allows ONE evening refresh (`post_close_evening`)
+ *   if `subPostCloseEveningRefreshed` is not yet true, otherwise holds (`frozen` until next day).
+ * - On the day(s) after closeDate (1..2 days): allows ONE final next-morning refresh
+ *   (`post_close_next_morning`) if `subNextMorningRefreshed` is not yet true, then freezes.
+ * - During live bidding (open <= today < close, or closing day before 17:30 IST): `live`.
+ */
+export function getSubscriptionRefreshPhase(
+  item: Pick<
+    IpoBundleItem,
+    | "status"
+    | "openDate"
+    | "closeDate"
+    | "listingDate"
+    | "subPostCloseEveningRefreshed"
+    | "subNextMorningRefreshed"
+    | "subFrozen"
+  >,
+  nowMs: number = Date.now()
+): SubscriptionRefreshPhase {
+  if (item.subFrozen) return "frozen";
+
+  const status = computeIpoStatus(item, nowMs, item.status);
+  const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
+  const today = startOfIstDayMs(nowMs);
+  const parts = toIstParts(nowMs);
+  const minutesOfDay = parts.hour * 60 + parts.minute;
+
+  if (closeMs !== null) {
+    const daysSinceClose = Math.round((today - closeMs) / DAY_MS);
+    if (daysSinceClose === 0 && minutesOfDay >= 17 * 60 + 30) {
+      return item.subPostCloseEveningRefreshed ? "frozen" : "post_close_evening";
+    }
+    if (daysSinceClose >= 1 && daysSinceClose <= 2) {
+      return item.subNextMorningRefreshed ? "frozen" : "post_close_next_morning";
+    }
+    if (daysSinceClose > 2) {
+      return "frozen";
+    }
+  }
+
+  if (status === "LIVE") return "live";
+  return "ineligible";
+}
+
 /**
  * In "all" mode, subscription scraping runs only between 10:00 and 18:00 IST on weekdays (Mon-Fri).
  */

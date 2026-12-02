@@ -51,7 +51,8 @@ export const RawSubscriptionRecordSchema = z.object({
   issueSizeCr: z.number().finite().optional(),
   priceHigh: z.number().finite().optional(),
   closeDate: z.string().optional(),
-  subUpdatedAtMs: z.number().finite().nonnegative()
+  subUpdatedAtMs: z.number().finite().nonnegative(),
+  hasExplicitTimestamp: z.boolean().optional()
 });
 
 export interface ValidationResult<T> {

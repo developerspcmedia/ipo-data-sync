@@ -867,7 +867,7 @@ function parseInvestorGainTotalCell(
   $: cheerio.CheerioAPI,
   cell: GridCell,
   nowMs: number
-): { totalSubX?: number; subUpdatedAtMs: number } {
+): { totalSubX?: number; subUpdatedAtMs: number; hasExplicitTimestamp: boolean } {
   if (cell.element) {
     const $el = $(cell.element);
 
@@ -890,7 +890,8 @@ function parseInvestorGainTotalCell(
       if (boldVal !== undefined || parsedSmallTs !== null) {
         return {
           totalSubX: boldVal,
-          subUpdatedAtMs: parsedSmallTs ?? nowMs
+          subUpdatedAtMs: parsedSmallTs ?? nowMs,
+          hasExplicitTimestamp: parsedSmallTs !== null
         };
       }
     }
@@ -903,7 +904,8 @@ function parseInvestorGainTotalCell(
       const totalSubX = parseSubscriptionX(valueText);
       return {
         totalSubX,
-        subUpdatedAtMs: parsedSmallTs
+        subUpdatedAtMs: parsedSmallTs,
+        hasExplicitTimestamp: true
       };
     }
 
@@ -941,10 +943,10 @@ function parseInvestorGainTotalCell(
       const tsPart = segments.slice(1).join(" ").trim();
       const parsedTs = parseOrdinalIstTimestampMs(tsPart, nowMs);
       if (firstVal !== undefined && parsedTs !== null) {
-        return { totalSubX: firstVal, subUpdatedAtMs: parsedTs };
+        return { totalSubX: firstVal, subUpdatedAtMs: parsedTs, hasExplicitTimestamp: true };
       }
       if (firstVal === undefined && parsedTs !== null) {
-        return { totalSubX: undefined, subUpdatedAtMs: parsedTs };
+        return { totalSubX: undefined, subUpdatedAtMs: parsedTs, hasExplicitTimestamp: true };
       }
     }
   }
@@ -953,7 +955,8 @@ function parseInvestorGainTotalCell(
   const totalSubX = parseSubscriptionX(split.valueText);
   return {
     totalSubX,
-    subUpdatedAtMs: split.subUpdatedAtMs ?? nowMs
+    subUpdatedAtMs: split.subUpdatedAtMs ?? nowMs,
+    hasExplicitTimestamp: split.subUpdatedAtMs !== undefined
   };
 }
 
@@ -1170,8 +1173,8 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
               { text: extractCellTextWithoutGmp($, row.totalEl), element: row.totalEl },
               nowMs
             )
-          : { totalSubX: undefined, subUpdatedAtMs: nowMs };
-        const { totalSubX, subUpdatedAtMs } = totalResult;
+          : { totalSubX: undefined, subUpdatedAtMs: nowMs, hasExplicitTimestamp: false };
+        const { totalSubX, subUpdatedAtMs, hasExplicitTimestamp } = totalResult;
 
         const readSubEl = (el: any): number | undefined => {
           if (!el) return undefined;
@@ -1240,7 +1243,8 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
           issueSizeCr,
           priceHigh,
           closeDate,
-          subUpdatedAtMs
+          subUpdatedAtMs,
+          hasExplicitTimestamp
         });
       }
 
@@ -1391,7 +1395,7 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
         continue;
       }
 
-      const { totalSubX, subUpdatedAtMs } = parseInvestorGainTotalCell(
+      const { totalSubX, subUpdatedAtMs, hasExplicitTimestamp } = parseInvestorGainTotalCell(
         $,
         rowCells[colTotal],
         nowMs
@@ -1464,7 +1468,8 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
         issueSizeCr,
         priceHigh,
         closeDate,
-        subUpdatedAtMs
+        subUpdatedAtMs,
+        hasExplicitTimestamp
       });
     }
 

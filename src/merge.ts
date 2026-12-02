@@ -3,7 +3,7 @@ import {
   addWorkingDaysIst,
   computeIpoStatus,
   DAY_MS,
-  isEligibleForSubscription,
+  getSubscriptionRefreshPhase,
   isIpoListed,
   parseFlexibleDateMs,
   startOfIstDayMs
@@ -11,8 +11,10 @@ import {
 import {
   areSameCompany,
   areSameCompanyName,
+  canonicalComparisonName,
   cleanCompanyName,
   inferBoardTypeFromMinApplication,
+  isJunkCompanyName,
   isPlaceholderCompanyName,
   isWithdrawnOrCancelled,
   makeIpoId,
@@ -31,7 +33,8 @@ import type {
   PriceBandIncompleteNotice,
   RawIpoRecord,
   RawSubscriptionRecord,
-  SelectionStats
+  SelectionStats,
+  SubscriptionInconsistencyNotice
 } from "./types.js";
 import {
   isValidSubscriptionValue,
@@ -569,16 +572,66 @@ type SubscriptionFieldKey =
   | "retailSubX"
   | "employeeSubX";
 
+const SUBSCRIPTION_SANITY_TOLERANCE = 0.05; // 5%
+
+function isSameSourceOrFamily(sourceA: string, sourceB: string | undefined): boolean {
+  if (!sourceB) return false;
+  return sourceA === sourceB || getSourceFamily(sourceA) === getSourceFamily(sourceB);
+}
+
+function isSameStoredSource(
+  candidateSource: string,
+  item: Pick<IpoBundleItem, "subTotalSource" | "sources">
+): boolean {
+  if (item.subTotalSource) {
+    return isSameSourceOrFamily(candidateSource, item.subTotalSource);
+  }
+  if (item.sources.length === 0) return false;
+  const candFamily = getSourceFamily(candidateSource);
+  const storedFamilies = new Set(item.sources.map((s) => getSourceFamily(s)));
+  return storedFamilies.size === 1 && storedFamilies.has(candFamily);
+}
+
+/**
+ * Merges subscription records into an IPO bundle item while enforcing:
+ * - Post-close lifecycle: allows one refresh on closing day after 17:30 IST, one on the next
+ *   morning's first run, then freezes subscription fields so later runs never overwrite with
+ *   blank or lower values (preserving last known values even if InvestorGain drops the IPO).
+ * - Cumulative rule: never replace a stored or other-source total with a LOWER value, unless
+ *   it comes from the same source with a newer timestamp.
+ * - Category sanity check: totalSubX must lie within [minCat, maxCat] with 5% tolerance;
+ *   violating candidates are rejected and recorded in `inconsistencies` with all candidates.
+ * - Consistent set: when InvestorGain supplies categories, take totalSubX from the SAME row;
+ *   NSE overrides it ONLY if its value is higher and passes the sanity check.
+ * - Timestamps: use chosen value's own timestamp; for NSE without explicit timestamp use
+ *   run time ONLY when a subscription value actually changed.
+ */
 function mergeSubscriptionsIntoItem(
   item: IpoBundleItem,
   subRecords: RawSubscriptionRecord[],
   nowMs: number,
-  conflicts?: MergeConflict[]
+  conflicts?: MergeConflict[],
+  inconsistencies?: SubscriptionInconsistencyNotice[],
+  didRunSubscriptionRefresh: boolean = subRecords.length > 0
 ): IpoBundleItem {
-  if (subRecords.length === 0) return item;
-  if (!isEligibleForSubscription(item, nowMs)) return item;
+  const refreshPhase = getSubscriptionRefreshPhase(item, nowMs);
 
-  // Prefer authoritative (NSE) first, then InvestorGain, then most recently updated
+  if (refreshPhase === "ineligible" || refreshPhase === "frozen") {
+    return item;
+  }
+
+  if (subRecords.length === 0) {
+    if (!didRunSubscriptionRefresh) return item;
+    if (refreshPhase === "post_close_evening") {
+      return { ...item, subPostCloseEveningRefreshed: true };
+    }
+    if (refreshPhase === "post_close_next_morning") {
+      return { ...item, subNextMorningRefreshed: true, subFrozen: true };
+    }
+    return item;
+  }
+
+  // Prefer InvestorGain / higher-timestamp rows deterministically; NSE override is gated below.
   const ordered = [...subRecords].sort((a, b) => {
     const aPriority = getSourcePriority(a.source, a.isAuthoritative);
     const bPriority = getSourcePriority(b.source, b.isAuthoritative);
@@ -586,12 +639,11 @@ function mergeSubscriptionsIntoItem(
     return b.subUpdatedAtMs - a.subUpdatedAtMs;
   });
 
-  const pickSub = (
-    field: SubscriptionFieldKey,
+  const pickCategorySub = (
+    field: Exclude<SubscriptionFieldKey, "totalSubX">,
     extractor: (r: RawSubscriptionRecord) => number | undefined,
     existingVal: number
-  ): number => {
-    // Find best valid NSE value and best valid InvestorGain value for >10% conflict check
+  ): { value: number; hasValue: boolean; changed: boolean; winnerRec?: RawSubscriptionRecord } => {
     const validCandidates: Array<{ rec: RawSubscriptionRecord; val: number; family: string }> = [];
     for (const rec of ordered) {
       const val = extractor(rec);
@@ -601,28 +653,44 @@ function mergeSubscriptionsIntoItem(
     }
 
     if (validCandidates.length === 0) {
-      return existingVal;
+      return { value: existingVal, hasValue: existingVal > 0, changed: false };
     }
 
-    const nseCand = validCandidates.find((c) => c.family === "nse" || c.rec.isAuthoritative);
-    const igCand = validCandidates.find((c) => c.family === "investorgain");
+    const hasAnyPositive = existingVal > 0 || validCandidates.some((c) => c.val > 0);
+    const eligible = validCandidates.filter((cand) => {
+      if (cand.val === 0 && hasAnyPositive) return false;
+      if (existingVal > 0 && cand.val < existingVal) {
+        const sameSrcNewer =
+          isSameStoredSource(cand.rec.source, item) &&
+          cand.rec.hasExplicitTimestamp !== false &&
+          cand.rec.subUpdatedAtMs > item.subUpdatedAtMs;
+        if (!sameSrcNewer) return false;
+      }
+      return true;
+    });
 
-    // Choose winning candidate: prefer NSE > InvestorGain > other, NEVER overwriting good non-zero with 0
-    let winner: { rec: RawSubscriptionRecord; val: number; family: string } | undefined;
-    for (const cand of validCandidates) {
-      // Skip 0 if existing value is already positive
-      if (cand.val === 0 && existingVal > 0) continue;
-      // Skip 0 if another valid source (e.g., InvestorGain) reports a non-zero value
-      if (cand.val === 0 && validCandidates.some((other) => other.val > 0)) continue;
-      winner = cand;
-      break;
+    if (eligible.length === 0) {
+      return { value: existingVal, hasValue: existingVal > 0, changed: false };
     }
 
-    if (!winner) {
-      return existingVal;
+    const nseCand = eligible.find((c) => c.family === "nse" || c.rec.isAuthoritative);
+    const igCand = eligible.find((c) => c.family === "investorgain");
+
+    let winner: { rec: RawSubscriptionRecord; val: number; family: string };
+    if (nseCand && igCand) {
+      // Never let a lower NSE value override a higher InvestorGain value
+      winner = nseCand.val >= igCand.val ? nseCand : igCand;
+    } else {
+      // Among remaining eligible sources, prefer higher cumulative value, then priority
+      winner = [...eligible].sort((a, b) => {
+        if (Math.abs(b.val - a.val) > 1e-9) return b.val - a.val;
+        return (
+          getSourcePriority(a.rec.source, a.rec.isAuthoritative) -
+          getSourcePriority(b.rec.source, b.rec.isAuthoritative)
+        );
+      })[0];
     }
 
-    // Log conflict if NSE and InvestorGain both gave valid values and differ by > 10%
     if (nseCand && igCand && winner === nseCand) {
       const igVal = igCand.val;
       const nseVal = nseCand.val;
@@ -646,20 +714,219 @@ function mergeSubscriptionsIntoItem(
       }
     }
 
-    return winner.val;
+    return {
+      value: winner.val,
+      hasValue: true,
+      changed: Math.abs(winner.val - existingVal) > 1e-9,
+      winnerRec: winner.rec
+    };
   };
 
-  const qibSubX = pickSub("qibSubX", (r) => r.qibSubX, item.qibSubX);
-  const bNiiSubX = pickSub("bNiiSubX", (r) => r.bNiiSubX, item.bNiiSubX);
-  const sNiiSubX = pickSub("sNiiSubX", (r) => r.sNiiSubX, item.sNiiSubX);
-  const niiSubX = pickSub("niiSubX", (r) => r.niiSubX, item.niiSubX ?? 0);
-  const retailSubX = pickSub("retailSubX", (r) => r.retailSubX, item.retailSubX);
-  const employeeSubX = pickSub("employeeSubX", (r) => r.employeeSubX, item.employeeSubX);
-  const totalSubX = pickSub("totalSubX", (r) => r.totalSubX, item.totalSubX);
-  const latestSubTs = Math.max(
-    item.subUpdatedAtMs,
-    ...ordered.map((r) => r.subUpdatedAtMs)
+  const qibRes = pickCategorySub("qibSubX", (r) => r.qibSubX, item.qibSubX);
+  const bNiiRes = pickCategorySub("bNiiSubX", (r) => r.bNiiSubX, item.bNiiSubX);
+  const sNiiRes = pickCategorySub("sNiiSubX", (r) => r.sNiiSubX, item.sNiiSubX);
+  const niiRes = pickCategorySub("niiSubX", (r) => r.niiSubX, item.niiSubX ?? 0);
+  const retailRes = pickCategorySub("retailSubX", (r) => r.retailSubX, item.retailSubX);
+  const employeeRes = pickCategorySub("employeeSubX", (r) => r.employeeSubX, item.employeeSubX);
+
+  const qibSubX = qibRes.value;
+  const bNiiSubX = bNiiRes.value;
+  const sNiiSubX = sNiiRes.value;
+  const niiSubX = niiRes.value;
+  const retailSubX = retailRes.value;
+  const employeeSubX = employeeRes.value;
+
+  // Build category bounds for B.2 sanity check: (qibSubX, niiSubX or sNiiSubX/bNiiSubX, retailSubX)
+  const categoryBoundValues: number[] = [];
+  if (qibRes.hasValue) categoryBoundValues.push(qibSubX);
+  if (niiRes.hasValue) {
+    categoryBoundValues.push(niiSubX);
+  } else {
+    if (sNiiRes.hasValue) categoryBoundValues.push(sNiiSubX);
+    if (bNiiRes.hasValue) categoryBoundValues.push(bNiiSubX);
+  }
+  if (retailRes.hasValue) categoryBoundValues.push(retailSubX);
+
+  const hasSanityBounds = categoryBoundValues.length >= 2;
+  const minCategory = hasSanityBounds ? Math.min(...categoryBoundValues) : 0;
+  const maxCategory = hasSanityBounds ? Math.max(...categoryBoundValues) : 0;
+  const lowerBound = minCategory * (1 - SUBSCRIPTION_SANITY_TOLERANCE) - 1e-9;
+  const upperBound = maxCategory * (1 + SUBSCRIPTION_SANITY_TOLERANCE) + 1e-9;
+  const passesSanityCheck = (val: number): boolean =>
+    !hasSanityBounds || (val >= lowerBound && val <= upperBound);
+
+  // Evaluate totalSubX candidates
+  interface TotalCandidate {
+    rec: RawSubscriptionRecord;
+    val: number;
+    family: string;
+    isNse: boolean;
+    isIg: boolean;
+  }
+
+  const allTotalCandidates: TotalCandidate[] = [];
+  for (const rec of ordered) {
+    if (rec.totalSubX !== undefined && isValidSubscriptionValue(rec.totalSubX)) {
+      const family = getSourceFamily(rec.source);
+      allTotalCandidates.push({
+        rec,
+        val: rec.totalSubX,
+        family,
+        isNse: family === "nse" || Boolean(rec.isAuthoritative),
+        isIg: family === "investorgain"
+      });
+    }
+  }
+
+  const sanityPassingTotals: TotalCandidate[] = [];
+  for (const cand of allTotalCandidates) {
+    if (!passesSanityCheck(cand.val)) {
+      if (inconsistencies) {
+        inconsistencies.push({
+          id: item.id,
+          companyName: item.companyName,
+          rejectedSource: cand.rec.source,
+          rejectedTotalSubX: cand.val,
+          minCategory,
+          maxCategory,
+          candidates: allTotalCandidates.map((c) => ({
+            source: c.rec.source,
+            totalSubX: c.val
+          }))
+        });
+      }
+      continue;
+    }
+    sanityPassingTotals.push(cand);
+  }
+
+  const hasPositiveTotal =
+    item.totalSubX > 0 || sanityPassingTotals.some((c) => c.val > 0);
+
+  // Enforce B.1 cumulative rule vs stored totalSubX
+  const cumulativePassingTotals = sanityPassingTotals.filter((cand) => {
+    if (cand.val === 0 && hasPositiveTotal) return false;
+    if (item.totalSubX > 0 && cand.val < item.totalSubX) {
+      const sameSourceNewer =
+        isSameStoredSource(cand.rec.source, item) &&
+        cand.rec.hasExplicitTimestamp !== false &&
+        cand.rec.subUpdatedAtMs > item.subUpdatedAtMs;
+      return sameSourceNewer;
+    }
+    return true;
+  });
+
+  // Check if InvestorGain supplied categories on Page A (consistent set rule B.3)
+  const igSuppliedCategories = subRecords.some(
+    (r) =>
+      getSourceFamily(r.source) === "investorgain" &&
+      (r.qibSubX !== undefined ||
+        r.sNiiSubX !== undefined ||
+        r.bNiiSubX !== undefined ||
+        r.niiSubX !== undefined ||
+        r.retailSubX !== undefined)
   );
+
+  const igTotalCandidates = cumulativePassingTotals
+    .filter((c) => c.isIg)
+    .sort((a, b) => b.rec.subUpdatedAtMs - a.rec.subUpdatedAtMs || b.val - a.val);
+  const nseTotalCandidates = cumulativePassingTotals
+    .filter((c) => c.isNse)
+    .sort((a, b) => b.val - a.val || b.rec.subUpdatedAtMs - a.rec.subUpdatedAtMs);
+
+  let chosenTotal: TotalCandidate | undefined;
+  const bestIgTotal = igTotalCandidates[0];
+  const bestNseTotal = nseTotalCandidates[0];
+
+  if (igSuppliedCategories && bestIgTotal) {
+    // B.3: Take total from the SAME InvestorGain row; NSE overrides ONLY if strictly higher & sane
+    if (bestNseTotal && bestNseTotal.val > bestIgTotal.val) {
+      chosenTotal = bestNseTotal;
+    } else {
+      chosenTotal = bestIgTotal;
+    }
+  } else if (cumulativePassingTotals.length > 0) {
+    // Collapse multiple rows from the same source by newest timestamp first
+    const bySource = new Map<string, TotalCandidate>();
+    for (const c of cumulativePassingTotals) {
+      const prev = bySource.get(c.rec.source);
+      if (!prev || c.rec.subUpdatedAtMs > prev.rec.subUpdatedAtMs) {
+        bySource.set(c.rec.source, c);
+      }
+    }
+    // Across different sources, never pick a lower total over a higher total (B.1)
+    chosenTotal = Array.from(bySource.values()).sort((a, b) => {
+      if (Math.abs(b.val - a.val) > 1e-9) return b.val - a.val;
+      const aExp = a.rec.hasExplicitTimestamp !== false ? 0 : 1;
+      const bExp = b.rec.hasExplicitTimestamp !== false ? 0 : 1;
+      if (aExp !== bExp) return aExp - bExp;
+      return (
+        getSourcePriority(a.rec.source, a.rec.isAuthoritative) -
+        getSourcePriority(b.rec.source, b.rec.isAuthoritative)
+      );
+    })[0];
+  }
+
+  // Log merge_conflict when NSE overrides InvestorGain and differs by > 10%
+  if (bestNseTotal && bestIgTotal && chosenTotal === bestNseTotal) {
+    const igVal = bestIgTotal.val;
+    const nseVal = bestNseTotal.val;
+    const differsOver10Pct =
+      igVal === 0
+        ? nseVal !== 0
+        : Math.abs(nseVal - igVal) / Math.abs(igVal) > SUBSCRIPTION_CONFLICT_THRESHOLD;
+
+    if (differsOver10Pct && conflicts) {
+      conflicts.push({
+        id: item.id,
+        companyName: item.companyName,
+        field: "totalSubX",
+        chosen: String(nseVal),
+        chosenSource: bestNseTotal.rec.source,
+        candidates: [
+          { source: bestNseTotal.rec.source, value: String(nseVal) },
+          { source: bestIgTotal.rec.source, value: String(igVal) }
+        ]
+      });
+    }
+  }
+
+  const totalSubX = chosenTotal ? chosenTotal.val : item.totalSubX;
+  const totalChanged = Math.abs(totalSubX - item.totalSubX) > 1e-9;
+  const categoriesChanged =
+    qibRes.changed ||
+    bNiiRes.changed ||
+    sNiiRes.changed ||
+    niiRes.changed ||
+    retailRes.changed ||
+    employeeRes.changed;
+  const anySubChanged = totalChanged || categoriesChanged;
+
+  // B.4: subUpdatedAtMs comes from the chosen value's own timestamp;
+  // for NSE without an explicit timestamp, use run time ONLY when a value actually changed.
+  let subUpdatedAtMs = item.subUpdatedAtMs;
+  if (chosenTotal) {
+    if (chosenTotal.rec.hasExplicitTimestamp !== false) {
+      subUpdatedAtMs =
+        chosenTotal.rec.subUpdatedAtMs > 0
+          ? chosenTotal.rec.subUpdatedAtMs
+          : anySubChanged
+            ? nowMs
+            : item.subUpdatedAtMs;
+    } else if (anySubChanged) {
+      subUpdatedAtMs = chosenTotal.rec.subUpdatedAtMs;
+    }
+  } else if (categoriesChanged) {
+    const changedWinner = [qibRes, niiRes, sNiiRes, bNiiRes, retailRes, employeeRes].find(
+      (r) => r.changed && r.winnerRec
+    )?.winnerRec;
+    if (changedWinner) {
+      subUpdatedAtMs =
+        changedWinner.hasExplicitTimestamp !== false ? changedWinner.subUpdatedAtMs : nowMs;
+    }
+  }
+
+  const subTotalSource = chosenTotal ? chosenTotal.rec.source : item.subTotalSource;
 
   const nseSymbol =
     item.nseSymbol ||
@@ -673,6 +940,14 @@ function mergeSubscriptionsIntoItem(
     new Set([...item.sources, ...ordered.map((r) => r.source)])
   ).sort();
 
+  const postCloseFlags: Partial<IpoBundleItem> = {};
+  if (refreshPhase === "post_close_evening") {
+    postCloseFlags.subPostCloseEveningRefreshed = true;
+  } else if (refreshPhase === "post_close_next_morning") {
+    postCloseFlags.subNextMorningRefreshed = true;
+    postCloseFlags.subFrozen = true;
+  }
+
   return {
     ...item,
     ...(nseSymbol ? { nseSymbol } : {}),
@@ -684,33 +959,107 @@ function mergeSubscriptionsIntoItem(
     retailSubX,
     employeeSubX,
     totalSubX,
-    subUpdatedAtMs: latestSubTs,
+    subUpdatedAtMs,
+    ...(subTotalSource ? { subTotalSource } : {}),
+    ...postCloseFlags,
     sources: mergedSources
   };
 }
 
 /**
  * Matches a subscription row to a catalog item by `investorgainId` first,
- * then falls back to canonical company name + `boardType`.
+ * then falls back to canonical company name + `boardType` (and word-boundary prefix with shared dates).
  */
 function findMatchingCatalogIndex(
   items: IpoBundleItem[],
   sub: RawSubscriptionRecord,
   cleanedName: string,
-  normalizedKey: string
+  normalizedKey: string,
+  nowMs: number = Date.now()
 ): number {
   const subIgId = sub.investorgainId?.trim();
   if (subIgId) {
     const byIdIdx = items.findIndex((item) => item.investorgainId?.trim() === subIgId);
     if (byIdIdx >= 0) return byIdIdx;
   }
-  return items.findIndex((item) =>
+  const exactIdx = items.findIndex((item) =>
     areSameCompany(item, {
       companyName: cleanedName,
       normalizedKey,
       boardType: sub.boardType
     })
   );
+  if (exactIdx >= 0) return exactIdx;
+
+  return items.findIndex(
+    (item) =>
+      item.boardType === sub.boardType &&
+      areCanonicalSameCompanyWithDates(
+        item,
+        { companyName: cleanedName, normalizedKey, closeDate: sub.closeDate },
+        nowMs
+      )
+  );
+}
+
+/**
+ * Returns true if a stored base-list item is junk that must be purged at the start of every run:
+ * - companyName contains "[email", "protected", "@", or "%", or ends with "IPO", OR
+ * - no openDate AND no closeDate AND (allotmentDate or listingDate is > 2 days in the past).
+ */
+export function isJunkStoredItem(
+  item: Pick<IpoBundleItem, "companyName" | "openDate" | "closeDate" | "allotmentDate" | "listingDate">,
+  nowMs: number = Date.now()
+): boolean {
+  if (isJunkCompanyName(item.companyName)) return true;
+
+  const openMs = parseFlexibleDateMs(item.openDate, nowMs);
+  const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
+  if (openMs === null && closeMs === null) {
+    const today = startOfIstDayMs(nowMs);
+    const allotMs = parseFlexibleDateMs(item.allotmentDate, nowMs);
+    const listMs = parseFlexibleDateMs(item.listingDate, nowMs);
+    if (allotMs !== null && today - allotMs > 2 * DAY_MS) return true;
+    if (listMs !== null && today - listMs > 2 * DAY_MS) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Canonical duplicate matcher per specification:
+ * - Equal canonical comparison names (lowercase, "&" -> "and", drop punctuation & parenthesised words,
+ *   strip trailing legal words, singularize trailing "s"), OR
+ * - One canonical name is a word-boundary prefix of the other (shorter >= 8 chars) AND
+ *   they share an openDate or closeDate, or one record has no dates.
+ */
+export function areCanonicalSameCompanyWithDates(
+  a: { companyName: string; normalizedKey?: string; openDate?: string; closeDate?: string },
+  b: { companyName: string; normalizedKey?: string; openDate?: string; closeDate?: string },
+  nowMs: number = Date.now()
+): boolean {
+  if (areSameCompanyName(a, b)) return true;
+
+  const canA = canonicalComparisonName(a.companyName || a.normalizedKey || "");
+  const canB = canonicalComparisonName(b.companyName || b.normalizedKey || "");
+  if (!canA || !canB) return false;
+
+  const [shorter, longer] = canA.length <= canB.length ? [canA, canB] : [canB, canA];
+  if (shorter.length < 8) return false;
+  if (!longer.startsWith(`${shorter} `)) return false;
+
+  const openA = a.openDate ? parseFlexibleDateMs(a.openDate, nowMs) : null;
+  const closeA = a.closeDate ? parseFlexibleDateMs(a.closeDate, nowMs) : null;
+  const openB = b.openDate ? parseFlexibleDateMs(b.openDate, nowMs) : null;
+  const closeB = b.closeDate ? parseFlexibleDateMs(b.closeDate, nowMs) : null;
+
+  const hasDatesA = openA !== null || closeA !== null;
+  const hasDatesB = openB !== null || closeB !== null;
+  if (!hasDatesA || !hasDatesB) return true;
+  if (openA !== null && openB !== null && openA === openB) return true;
+  if (closeA !== null && closeB !== null && closeA === closeB) return true;
+
+  return false;
 }
 
 function getRecencyMs(item: IpoBundleItem, nowMs: number): number {
@@ -724,21 +1073,55 @@ function getRecencyMs(item: IpoBundleItem, nowMs: number): number {
 
 function computeRichnessScore(item: IpoBundleItem): number {
   let score = 0;
-  if (item.priceLow > 0 && item.priceHigh >= item.priceLow) score += 4;
+  if (item.openDate.trim()) score += 2;
+  if (item.closeDate.trim()) score += 2;
+  if (item.priceLow > 0 && item.priceHigh > item.priceLow) {
+    score += 4;
+  } else if (item.priceHigh > 0) {
+    score += 2;
+  }
   if (item.lotSize > 0) score += 2;
   if (item.issueSizeCr > 0) score += 2;
   if (item.listingPrice !== undefined && item.listingPrice > 0) score += 1;
-  if (item.allotmentDate) score += 1;
-  if (item.listingDate) score += 1;
-  if (item.registrarName) score += 1;
+  if (item.allotmentDate.trim()) score += 1;
+  if (item.listingDate.trim()) score += 1;
+  if (item.registrarName.trim()) score += 1;
+  if (item.totalSubX > 0) score += 2;
+  if (item.qibSubX > 0) score += 1;
+  if ((item.niiSubX ?? 0) > 0) score += 1;
+  if (item.retailSubX > 0) score += 1;
+  if (item.nseSymbol) score += 1;
+  if (item.investorgainId) score += 1;
   score += Math.min(item.sources.length, 4);
   return score;
 }
 
-function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): IpoBundleItem {
-  // Keep richer base and backfill missing fields from the duplicate
-  const primary = computeRichnessScore(a) >= computeRichnessScore(b) ? a : b;
+function chooseLongerOfficialCompanyName(nameA: string, nameB: string): string {
+  const cleanA = nameA.trim();
+  const cleanB = nameB.trim();
+  if (!cleanA) return cleanB;
+  if (!cleanB) return cleanA;
+  const aJunk = isJunkCompanyName(cleanA);
+  const bJunk = isJunkCompanyName(cleanB);
+  if (aJunk !== bJunk) return aJunk ? cleanB : cleanA;
+  const aAllCaps = cleanA === cleanA.toUpperCase() ? 1 : 0;
+  const bAllCaps = cleanB === cleanB.toUpperCase() ? 1 : 0;
+  if (aAllCaps !== bAllCaps) return aAllCaps < bAllCaps ? cleanA : cleanB;
+  return cleanB.length > cleanA.length ? cleanB : cleanA;
+}
+
+export function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): IpoBundleItem {
+  // Keep id from the record with more complete data; keep longer official companyName;
+  // merge field by field taking non-empty, non-zero values; union sources.
+  const scoreA = computeRichnessScore(a);
+  const scoreB = computeRichnessScore(b);
+  const primary =
+    scoreA > scoreB || (scoreA === scoreB && a.companyName.length >= b.companyName.length)
+      ? a
+      : b;
   const secondary = primary === a ? b : a;
+
+  const companyName = chooseLongerOfficialCompanyName(primary.companyName, secondary.companyName);
   const primaryHasRealBand = primary.priceLow > 0 && primary.priceHigh > primary.priceLow;
   const secondaryHasRealBand = secondary.priceLow > 0 && secondary.priceHigh > secondary.priceLow;
   let priceLow: number;
@@ -764,8 +1147,22 @@ function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): IpoBundl
         ? secondary.listingPrice
         : undefined;
 
+  const pickHigherOrNonZero = (p: number, s: number): number => {
+    if (p > 0 && s > 0) return Math.max(p, s);
+    return p > 0 ? p : s;
+  };
+
+  const totalSubX = pickHigherOrNonZero(primary.totalSubX, secondary.totalSubX);
+  const subTotalSource =
+    totalSubX === primary.totalSubX && primary.totalSubX > 0
+      ? primary.subTotalSource || secondary.subTotalSource
+      : secondary.subTotalSource || primary.subTotalSource;
+
   const merged: IpoBundleItem = stripLegacyGmpFields({
     ...primary,
+    id: primary.id,
+    companyName,
+    normalizedKey: primary.normalizedKey || normalizeCompanyKey(companyName),
     openDate: primary.openDate || secondary.openDate,
     closeDate: primary.closeDate || secondary.closeDate,
     allotmentDate: primary.allotmentDate || secondary.allotmentDate,
@@ -774,15 +1171,28 @@ function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): IpoBundl
     priceHigh,
     ...(resolvedListingPrice !== undefined ? { listingPrice: resolvedListingPrice } : {}),
     lotSize: primary.lotSize > 0 ? primary.lotSize : secondary.lotSize,
-    issueSizeCr: primary.issueSizeCr > 0 ? primary.issueSizeCr : secondary.issueSizeCr,
-    qibSubX: primary.qibSubX > 0 ? primary.qibSubX : secondary.qibSubX,
-    bNiiSubX: primary.bNiiSubX > 0 ? primary.bNiiSubX : secondary.bNiiSubX,
-    sNiiSubX: primary.sNiiSubX > 0 ? primary.sNiiSubX : secondary.sNiiSubX,
-    niiSubX: (primary.niiSubX ?? 0) > 0 ? primary.niiSubX ?? 0 : secondary.niiSubX ?? 0,
-    retailSubX: primary.retailSubX > 0 ? primary.retailSubX : secondary.retailSubX,
-    employeeSubX: primary.employeeSubX > 0 ? primary.employeeSubX : secondary.employeeSubX,
-    totalSubX: primary.totalSubX > 0 ? primary.totalSubX : secondary.totalSubX,
+    issueSizeCr:
+      primary.issueSizeCr > 0 && secondary.issueSizeCr > 0
+        ? Math.max(primary.issueSizeCr, secondary.issueSizeCr)
+        : primary.issueSizeCr > 0
+          ? primary.issueSizeCr
+          : secondary.issueSizeCr,
+    qibSubX: pickHigherOrNonZero(primary.qibSubX, secondary.qibSubX),
+    bNiiSubX: pickHigherOrNonZero(primary.bNiiSubX, secondary.bNiiSubX),
+    sNiiSubX: pickHigherOrNonZero(primary.sNiiSubX, secondary.sNiiSubX),
+    niiSubX: pickHigherOrNonZero(primary.niiSubX ?? 0, secondary.niiSubX ?? 0),
+    retailSubX: pickHigherOrNonZero(primary.retailSubX, secondary.retailSubX),
+    employeeSubX: pickHigherOrNonZero(primary.employeeSubX, secondary.employeeSubX),
+    totalSubX,
     subUpdatedAtMs: Math.max(primary.subUpdatedAtMs, secondary.subUpdatedAtMs),
+    ...(subTotalSource ? { subTotalSource } : {}),
+    ...(primary.subPostCloseEveningRefreshed || secondary.subPostCloseEveningRefreshed
+      ? { subPostCloseEveningRefreshed: true }
+      : {}),
+    ...(primary.subNextMorningRefreshed || secondary.subNextMorningRefreshed
+      ? { subNextMorningRefreshed: true }
+      : {}),
+    ...(primary.subFrozen || secondary.subFrozen ? { subFrozen: true } : {}),
     registrarName: primary.registrarName || secondary.registrarName,
     registrarUrl: primary.registrarUrl || secondary.registrarUrl,
     ...(primary.nseSymbol || secondary.nseSymbol
@@ -802,10 +1212,16 @@ function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): IpoBundl
   return merged;
 }
 
-function deduplicateBundleItems(items: IpoBundleItem[]): IpoBundleItem[] {
+export function deduplicateBundleItemsWithStats(
+  items: IpoBundleItem[],
+  nowMs: number = Date.now()
+): { items: IpoBundleItem[]; duplicatesMerged: number } {
   const deduped: IpoBundleItem[] = [];
+  let duplicatesMerged = 0;
+
   for (const item of items) {
     const idx = deduped.findIndex((existing) => {
+      if (existing.id && item.id && existing.id === item.id) return true;
       if (
         existing.investorgainId &&
         item.investorgainId &&
@@ -813,15 +1229,83 @@ function deduplicateBundleItems(items: IpoBundleItem[]): IpoBundleItem[] {
       ) {
         return true;
       }
-      return areSameCompany(existing, item);
+      return areCanonicalSameCompanyWithDates(existing, item, nowMs);
     });
     if (idx >= 0) {
       deduped[idx] = mergeDuplicateBundleItems(deduped[idx], item);
+      duplicatesMerged += 1;
     } else {
       deduped.push({ ...item, niiSubX: item.niiSubX ?? 0, sources: [...item.sources] });
     }
   }
-  return deduped;
+
+  return { items: deduped, duplicatesMerged };
+}
+
+function deduplicateBundleItems(
+  items: IpoBundleItem[],
+  nowMs: number = Date.now()
+): IpoBundleItem[] {
+  return deduplicateBundleItemsWithStats(items, nowMs).items;
+}
+
+/**
+ * Purges junk items and collapses canonical duplicates on the stored base list.
+ * Runs at the start of EVERY run mode (catalog, subscription, all) before any other step.
+ */
+export function cleanAndDedupeBaseList(
+  items: IpoBundleItem[],
+  nowMs: number = Date.now()
+): {
+  cleaned: IpoBundleItem[];
+  purgedIds: string[];
+  junkPurged: number;
+  duplicatesMerged: number;
+} {
+  const purgedIds: string[] = [];
+  const kept: IpoBundleItem[] = [];
+
+  for (const rawItem of items) {
+    const stripped = stripLegacyGmpFields(rawItem);
+    if (isJunkStoredItem(stripped, nowMs)) {
+      purgedIds.push(stripped.id || stripped.companyName);
+      continue;
+    }
+    kept.push(stripped);
+  }
+
+  const { items: cleaned, duplicatesMerged } = deduplicateBundleItemsWithStats(kept, nowMs);
+  return {
+    cleaned,
+    purgedIds,
+    junkPurged: purgedIds.length,
+    duplicatesMerged
+  };
+}
+
+/**
+ * Pre-write invariant assertion: throws if any two items share an `id` or a canonical company name.
+ */
+export function assertNoDuplicatesBeforeWrite(items: IpoBundleItem[]): void {
+  const seenIds = new Set<string>();
+  const seenCanonicalNames = new Set<string>();
+
+  for (const item of items) {
+    if (seenIds.has(item.id)) {
+      throw new Error(`Pre-write duplicate id detected: "${item.id}"`);
+    }
+    seenIds.add(item.id);
+
+    const canonical = canonicalComparisonName(item.companyName || item.normalizedKey);
+    if (canonical) {
+      if (seenCanonicalNames.has(canonical)) {
+        throw new Error(
+          `Pre-write duplicate canonical name detected: "${canonical}" (id="${item.id}")`
+        );
+      }
+      seenCanonicalNames.add(canonical);
+    }
+  }
 }
 
 function canonicalItemPayload(item: IpoBundleItem): string {
@@ -849,6 +1333,9 @@ function canonicalItemPayload(item: IpoBundleItem): string {
     employeeSubX: item.employeeSubX,
     totalSubX: item.totalSubX,
     subUpdatedAtMs: item.subUpdatedAtMs,
+    subPostCloseEveningRefreshed: Boolean(item.subPostCloseEveningRefreshed),
+    subNextMorningRefreshed: Boolean(item.subNextMorningRefreshed),
+    subFrozen: Boolean(item.subFrozen),
     registrarName: item.registrarName,
     registrarUrl: item.registrarUrl,
     nseSymbol: item.nseSymbol ?? "",
@@ -973,7 +1460,7 @@ export function selectRelevantIpos(
   };
 
   const today = startOfIstDayMs(nowMs);
-  const deduped = deduplicateBundleItems(candidates);
+  const deduped = deduplicateBundleItems(candidates, nowMs);
 
   interface BucketEntry {
     item: IpoBundleItem;
@@ -1170,14 +1657,17 @@ export function patchCatalogWithIncrementalUpdates(
   baseItems: IpoBundleItem[],
   newSubRecords: RawSubscriptionRecord[],
   nowMs: number = Date.now(),
-  maxIpos: number = parseMaxIpos(process.env.MAX_IPOS)
+  maxIpos: number = parseMaxIpos(process.env.MAX_IPOS),
+  didRunSubscriptionRefresh: boolean = true
 ): {
   ipos: IpoBundleItem[];
   stats: SelectionStats;
   conflicts: MergeConflict[];
   boardTypeConflicts: BoardTypeConflict[];
   priceBandIncomplete: PriceBandIncompleteNotice[];
+  subscriptionInconsistencies: SubscriptionInconsistencyNotice[];
   subscriptionRowsMatched: number;
+  duplicatesMerged: number;
 } {
   const effectiveCap = parseMaxIpos(maxIpos);
   const droppedByReason: DroppedByReason = {
@@ -1191,14 +1681,18 @@ export function patchCatalogWithIncrementalUpdates(
     noCatalogMatch: 0
   };
   const conflicts: MergeConflict[] = [];
+  const subscriptionInconsistencies: SubscriptionInconsistencyNotice[] = [];
   let subscriptionRowsMatched = 0;
 
-  const workingList: IpoBundleItem[] = baseItems.map((item) =>
-    stripLegacyGmpFields({
-      ...item,
-      niiSubX: item.niiSubX ?? 0,
-      sources: [...item.sources]
-    })
+  const { items: workingList, duplicatesMerged } = deduplicateBundleItemsWithStats(
+    baseItems.map((item) =>
+      stripLegacyGmpFields({
+        ...item,
+        niiSubX: item.niiSubX ?? 0,
+        sources: [...item.sources]
+      })
+    ),
+    nowMs
   );
 
   const matchedSubByIndex = new Map<number, RawSubscriptionRecord[]>();
@@ -1215,7 +1709,7 @@ export function patchCatalogWithIncrementalUpdates(
       continue;
     }
 
-    const idx = findMatchingCatalogIndex(workingList, sub, cleanedName, normalizedKey);
+    const idx = findMatchingCatalogIndex(workingList, sub, cleanedName, normalizedKey, nowMs);
     if (idx < 0) {
       droppedByReason.noCatalogMatch += 1;
       continue;
@@ -1239,9 +1733,16 @@ export function patchCatalogWithIncrementalUpdates(
       sources: [...original.sources]
     };
 
-    const subRecs = matchedSubByIndex.get(idx);
-    if (subRecs && subRecs.length > 0) {
-      candidate = mergeSubscriptionsIntoItem(candidate, subRecs, nowMs, conflicts);
+    const subRecs = matchedSubByIndex.get(idx) ?? [];
+    if (subRecs.length > 0 || didRunSubscriptionRefresh) {
+      candidate = mergeSubscriptionsIntoItem(
+        candidate,
+        subRecs,
+        nowMs,
+        conflicts,
+        subscriptionInconsistencies,
+        didRunSubscriptionRefresh
+      );
     }
 
     const changed = canonicalItemPayload(candidate) !== canonicalItemPayload(original);
@@ -1275,7 +1776,9 @@ export function patchCatalogWithIncrementalUpdates(
     conflicts,
     boardTypeConflicts: [],
     priceBandIncomplete: [],
-    subscriptionRowsMatched
+    subscriptionInconsistencies,
+    subscriptionRowsMatched,
+    duplicatesMerged
   };
 }
 
@@ -1375,6 +1878,9 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
       employeeSubX: item.employeeSubX,
       totalSubX: item.totalSubX,
       subUpdatedAtMs: item.subUpdatedAtMs,
+      subPostCloseEveningRefreshed: Boolean(item.subPostCloseEveningRefreshed),
+      subNextMorningRefreshed: Boolean(item.subNextMorningRefreshed),
+      subFrozen: Boolean(item.subFrozen),
       registrarName: item.registrarName,
       registrarUrl: item.registrarUrl,
       nseSymbol: item.nseSymbol ?? "",
@@ -1402,17 +1908,21 @@ export function mergeIpoCatalogWithStats(
   newIpoRecords: RawIpoRecord[],
   newSubRecords: RawSubscriptionRecord[],
   nowMs: number = Date.now(),
-  maxIpos: number = parseMaxIpos(process.env.MAX_IPOS)
+  maxIpos: number = parseMaxIpos(process.env.MAX_IPOS),
+  didRunSubscriptionRefresh: boolean = newSubRecords.length > 0
 ): {
   ipos: IpoBundleItem[];
   stats: SelectionStats;
   conflicts: MergeConflict[];
   boardTypeConflicts: BoardTypeConflict[];
   priceBandIncomplete: PriceBandIncompleteNotice[];
+  subscriptionInconsistencies: SubscriptionInconsistencyNotice[];
   subscriptionRowsMatched: number;
+  duplicatesMerged: number;
 } {
   interface CompanyGroup {
     normalizedKey: string;
+    representativeName: string;
     fallbackBoardType: BoardType;
     records: RawIpoRecord[];
     hasWithdrawn: boolean;
@@ -1425,9 +1935,8 @@ export function mergeIpoCatalogWithStats(
 
   const groups: CompanyGroup[] = [];
 
-  // Group strictly by normalized company name so conflicting boardType labels across sources
-  // (e.g. IPOWatch upcoming labelling Matangi Rubber as SME vs InvestorGain/IPOWatch GMP MAINBOARD)
-  // merge into ONE company group and resolve boardType via the trust hierarchy.
+  // Group strictly by canonical company name (plus word-boundary prefix with shared dates)
+  // so conflicting boardType labels or naming variants merge into ONE company group.
   for (const rec of newIpoRecords) {
     const cleanedName = cleanCompanyName(rec.companyName);
     const normalizedKey = normalizeCompanyKey(cleanedName);
@@ -1443,17 +1952,34 @@ export function mergeIpoCatalogWithStats(
       if (recIgId && g.records.some((r) => r.investorgainId?.trim() === recIgId)) {
         return true;
       }
-      return areSameCompanyName(
-        { companyName: cleanedName, normalizedKey },
-        { companyName: g.normalizedKey, normalizedKey: g.normalizedKey }
+      const groupOpen = g.records.find((r) => r.openDate)?.openDate;
+      const groupClose = g.records.find((r) => r.closeDate)?.closeDate;
+      return areCanonicalSameCompanyWithDates(
+        {
+          companyName: cleanedName,
+          normalizedKey,
+          openDate: rec.openDate,
+          closeDate: rec.closeDate
+        },
+        {
+          companyName: g.representativeName,
+          normalizedKey: g.normalizedKey,
+          openDate: groupOpen,
+          closeDate: groupClose
+        },
+        nowMs
       );
     });
     if (existingGroup) {
       existingGroup.records.push({ ...rec, companyName: cleanedName });
+      if (cleanedName.length > existingGroup.representativeName.length) {
+        existingGroup.representativeName = cleanedName;
+      }
       if (withdrawn) existingGroup.hasWithdrawn = true;
     } else {
       groups.push({
         normalizedKey,
+        representativeName: cleanedName,
         fallbackBoardType: rec.boardType,
         records: [{ ...rec, companyName: cleanedName }],
         hasWithdrawn: withdrawn
@@ -1475,14 +2001,16 @@ export function mergeIpoCatalogWithStats(
         continue;
       }
       const exists = groups.some((g) =>
-        areSameCompanyName(
-          { companyName: cleanedName, normalizedKey },
-          { companyName: g.normalizedKey, normalizedKey: g.normalizedKey }
+        areCanonicalSameCompanyWithDates(
+          { companyName: cleanedName, normalizedKey, closeDate: sub.closeDate },
+          { companyName: g.representativeName, normalizedKey: g.normalizedKey },
+          nowMs
         )
       );
       if (!exists) {
         groups.push({
           normalizedKey,
+          representativeName: cleanedName,
           fallbackBoardType: sub.boardType,
           records: [],
           hasWithdrawn: false
@@ -1495,6 +2023,7 @@ export function mergeIpoCatalogWithStats(
   const conflicts: MergeConflict[] = [];
   const boardTypeConflicts: BoardTypeConflict[] = [];
   const priceBandIncomplete: PriceBandIncompleteNotice[] = [];
+  const subscriptionInconsistencies: SubscriptionInconsistencyNotice[] = [];
 
   for (const group of groups) {
     if (group.hasWithdrawn) {
@@ -1638,16 +2167,22 @@ export function mergeIpoCatalogWithStats(
         : undefined) ??
       existingItems.find((item) =>
         areSameCompany(item, {
-          companyName: group.normalizedKey,
+          companyName: group.representativeName,
           normalizedKey: group.normalizedKey,
           boardType: resolvedBoardType
         })
       ) ??
       existingItems.find((item) =>
-        areSameCompanyName(item, {
-          companyName: group.normalizedKey,
-          normalizedKey: group.normalizedKey
-        })
+        areCanonicalSameCompanyWithDates(
+          item,
+          {
+            companyName: group.representativeName,
+            normalizedKey: group.normalizedKey,
+            openDate: resolvedOpen,
+            closeDate: resolvedClose
+          },
+          nowMs
+        )
       );
 
     // Per-field fallback from existing item is allowed ONLY if lastSeenAtMs is within 24 hours
@@ -1841,7 +2376,13 @@ export function mergeIpoCatalogWithStats(
     candidateItems.push(stripLegacyGmpFields(target));
   }
 
-  // Match subscription records to catalog items by normalized name + boardType.
+  // Collapse any remaining canonical duplicates among candidate items before matching subscriptions
+  const { items: dedupedCandidates, duplicatesMerged } = deduplicateBundleItemsWithStats(
+    candidateItems,
+    nowMs
+  );
+
+  // Match subscription records to catalog items by investorgainId first, then canonical name + boardType.
   // Unmatched rows go to droppedByReason.noCatalogMatch.
   const matchedSubByCandidate = new Map<number, RawSubscriptionRecord[]>();
   let subscriptionRowsMatched = 0;
@@ -1858,7 +2399,7 @@ export function mergeIpoCatalogWithStats(
       continue;
     }
 
-    const idx = findMatchingCatalogIndex(candidateItems, sub, cleanedName, normalizedKey);
+    const idx = findMatchingCatalogIndex(dedupedCandidates, sub, cleanedName, normalizedKey, nowMs);
     if (idx < 0) {
       preDropped.noCatalogMatch = (preDropped.noCatalogMatch ?? 0) + 1;
       continue;
@@ -1873,10 +2414,17 @@ export function mergeIpoCatalogWithStats(
     }
   }
 
-  // Apply subscription records ONLY to LIVE or recently closed (<= 2 days) IPOs in the new selection
-  const withSubscriptions = candidateItems.map((item, idx) => {
+  // Apply subscription records with consistency checks & post-close freezing
+  const withSubscriptions = dedupedCandidates.map((item, idx) => {
     const matchingSubs = matchedSubByCandidate.get(idx) ?? [];
-    return mergeSubscriptionsIntoItem(item, matchingSubs, nowMs, conflicts);
+    return mergeSubscriptionsIntoItem(
+      item,
+      matchingSubs,
+      nowMs,
+      conflicts,
+      subscriptionInconsistencies,
+      didRunSubscriptionRefresh
+    );
   });
 
   const selection = selectRelevantIpos(withSubscriptions, nowMs, maxIpos, preDropped);
@@ -1888,7 +2436,7 @@ export function mergeIpoCatalogWithStats(
   for (const item of selection.ipos) {
     const prev =
       existingItems.find((e) => areSameCompany(e, item)) ??
-      existingItems.find((e) => areSameCompanyName(e, item));
+      existingItems.find((e) => areCanonicalSameCompanyWithDates(e, item, nowMs));
     if (!prev) {
       newlySelected += 1;
     } else if (
@@ -1917,7 +2465,9 @@ export function mergeIpoCatalogWithStats(
     conflicts,
     boardTypeConflicts,
     priceBandIncomplete,
-    subscriptionRowsMatched
+    subscriptionInconsistencies,
+    subscriptionRowsMatched,
+    duplicatesMerged
   };
 }
 

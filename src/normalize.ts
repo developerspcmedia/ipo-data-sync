@@ -20,6 +20,27 @@ export const LEGAL_STOP_WORDS = new Set<string>([
   "company"
 ]);
 
+/**
+ * Trailing legal/descriptor words stripped from the end of canonical comparison names:
+ * limited, ltd, pvt, private, llp, inc, corp, company, india, ipo, sme (plus plc/corporation/co).
+ */
+export const TRAILING_CANONICAL_STOP_WORDS = new Set<string>([
+  "limited",
+  "ltd",
+  "pvt",
+  "private",
+  "llp",
+  "inc",
+  "plc",
+  "corp",
+  "corporation",
+  "co",
+  "company",
+  "india",
+  "ipo",
+  "sme"
+]);
+
 const PLACEHOLDER_EXACT = new Set<string>([
   "tba",
   "tbd",
@@ -145,6 +166,29 @@ export function hasUncleanNameArtifacts(name: string): boolean {
     lower.includes("%") ||
     lower.includes("@")
   );
+}
+
+/**
+ * Returns true if a stored companyName is junk that must be purged:
+ * contains "[email", "protected", "@", or "%", or ends with "IPO".
+ */
+export function isJunkCompanyName(name: string | null | undefined): boolean {
+  if (!name) return true;
+  const trimmed = name.trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.includes("[email") ||
+    lower.includes("protected") ||
+    trimmed.includes("@") ||
+    trimmed.includes("%")
+  ) {
+    return true;
+  }
+  if (trimmed.endsWith("IPO") || /\bipo$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -333,6 +377,44 @@ export function normalizeCompanyKey(raw: string): string {
   return tokenizeCompanyName(raw).join(" ");
 }
 
+/**
+ * Produces canonical comparison tokens per specification:
+ * - decode HTML entities, drop parenthesised words such as "(India)"
+ * - lowercase, "&" -> "and", drop punctuation
+ * - strip trailing legal words (limited, ltd, pvt, private, llp, inc, corp, company, india, ipo, sme)
+ * - strip a trailing "s" from words (length > 2) so singular/plural variants match
+ *   (e.g. "Gujarat Victory Forging" === "Gujarat Victory Forgings").
+ */
+export function canonicalComparisonTokens(raw: string): string[] {
+  if (!raw) return [];
+  const prepared = raw
+    .replace(/\u00a0/g, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\[[^\]]*\]/g, " ")
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!prepared) return [];
+  const words = prepared.split(" ").filter(Boolean);
+
+  // Strip trailing legal/descriptor words while preserving at least one core token
+  while (words.length > 1 && TRAILING_CANONICAL_STOP_WORDS.has(words[words.length - 1])) {
+    words.pop();
+  }
+
+  return words.map((w) => (w.length > 2 && w.endsWith("s") ? w.slice(0, -1) : w));
+}
+
+/** Returns space-joined canonical comparison name. */
+export function canonicalComparisonName(raw: string): string {
+  return canonicalComparisonTokens(raw).join(" ");
+}
+
 export function makeIpoId(normalizedKey: string, boardType: BoardType): string {
   const slug = normalizedKey
     .toLowerCase()
@@ -342,30 +424,48 @@ export function makeIpoId(normalizedKey: string, boardType: BoardType): string {
 }
 
 /**
- * Matches two company records purely by normalized company name (ignoring boardType).
- * Used during catalog grouping so conflicting boardType labels across sources (e.g.
- * IPOWatch upcoming mislabelling a Mainboard IPO as SME) merge into ONE record and
- * resolve boardType by trust hierarchy.
+ * Matches two company records purely by canonical company name (ignoring boardType).
+ * Used during catalog grouping and base-list deduplication so duplicates like
+ * "Monomark Engineering (India) Limited" = "Monomark Engineering",
+ * "Tmc Transformers (India)" = "Tmc Transformers", and
+ * "Gujarat Victory Forging" = "Gujarat Victory Forgings" collapse into ONE record.
  */
 export function areSameCompanyName(
   a: { companyName: string; normalizedKey?: string },
   b: { companyName: string; normalizedKey?: string }
 ): boolean {
+  const srcA = a.companyName?.trim() || a.normalizedKey?.trim() || "";
+  const srcB = b.companyName?.trim() || b.normalizedKey?.trim() || "";
+  const canA = canonicalComparisonTokens(srcA);
+  const canB = canonicalComparisonTokens(srcB);
+
+  if (canA.length > 0 && canB.length > 0) {
+    if (canA.join(" ") === canB.join(" ")) return true;
+    if (canA.join("") === canB.join("")) return true;
+  }
+
+  // Fallback compatibility when one side was already normalized via normalizeCompanyKey
+  // (where "&" was turned into space instead of "and")
   const tokensA = a.normalizedKey ? a.normalizedKey.split(/\s+/).filter(Boolean) : tokenizeCompanyName(a.companyName);
   const tokensB = b.normalizedKey ? b.normalizedKey.split(/\s+/).filter(Boolean) : tokenizeCompanyName(b.companyName);
 
   if (tokensA.length === 0 || tokensB.length === 0) return false;
 
-  // Exact normalized token sequence match
-  if (tokensA.join(" ") === tokensB.join(" ")) return true;
+  const singularize = (arr: string[]): string[] => {
+    const copy = [...arr];
+    while (copy.length > 1 && TRAILING_CANONICAL_STOP_WORDS.has(copy[copy.length - 1])) {
+      copy.pop();
+    }
+    return copy.map((w) => (w.length > 2 && w.endsWith("s") ? w.slice(0, -1) : w));
+  };
 
-  // Concatenated form match (handles e.g. "Pay tm" vs "Paytm" while keeping "alphaindustries" !== "alphatechnologies")
-  if (tokensA.join("") === tokensB.join("")) return true;
+  const sA = singularize(tokensA);
+  const sB = singularize(tokensB);
+  if (sA.join(" ") === sB.join(" ") || sA.join("") === sB.join("")) return true;
 
   // Optional "india" qualifier match when at least 2 distinguishing tokens remain
-  // (e.g. "Foodlink F&B Holdings" vs "Foodlink F&B Holdings India Limited", without collapsing "Coal India" to "Coal")
-  const noIndiaA = tokensA.filter((t) => t !== "india");
-  const noIndiaB = tokensB.filter((t) => t !== "india");
+  const noIndiaA = sA.filter((t) => t !== "india");
+  const noIndiaB = sB.filter((t) => t !== "india");
   if (
     noIndiaA.length >= 2 &&
     noIndiaB.length >= 2 &&
@@ -380,7 +480,7 @@ export function areSameCompanyName(
 /**
  * Company identity matcher:
  * - Always requires the SAME boardType.
- * - Uses ONLY legal suffixes as stop words.
+ * - Uses canonical comparison tokens.
  * - "Alpha Industries Ltd" and "Alpha Technologies Ltd" do NOT match.
  * - "Alpha Industries Ltd" and "Alpha Industries Limited" DO match.
  */

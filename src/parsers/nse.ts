@@ -1,14 +1,15 @@
-import { normalizeDateString } from "../dates.js";
+import { normalizeDateString, parseOrdinalIstTimestampMs } from "../dates.js";
 import {
   cleanCompanyName,
   detectBoardType,
   isPlaceholderCompanyName,
   isWithdrawnOrCancelled
 } from "../normalize.js";
-import type { IpoStatus, RawIpoRecord, RawSubscriptionRecord } from "../types.js";
+import type { BoardType, IpoStatus, RawIpoRecord, RawSubscriptionRecord } from "../types.js";
 import {
   parseInteger,
   parseIssueSizeCr,
+  parseLotSize,
   parsePriceBand,
   parseSubscriptionX,
   stripHtml
@@ -108,8 +109,10 @@ export function parseNseIpoJson(
       asStr(row.issuePrice) || asStr(row.priceRange) || asStr(row.priceBand);
     const { priceLow, priceHigh } = parsePriceBand(priceRaw);
 
-    const lotSize = parseInteger(
-      asStr(row.minBidQuantity) || asStr(row.lotSize) || asStr(row.marketLot)
+    // NSE lotSize of 0 (or negative) means unknown — never emit 0 so it cannot override a real lot size
+    const lotSize = parseLotSize(
+      asStr(row.minBidQuantity) || asStr(row.lotSize) || asStr(row.marketLot),
+      1
     );
 
     // NSE issueSize can be shares or Cr; only accept if explicitly labeled Cr or reasonable <= 100000
@@ -217,7 +220,8 @@ export function parseNseSubscriptionJson(
       retailSubX,
       employeeSubX,
       totalSubX,
-      subUpdatedAtMs: nowMs
+      subUpdatedAtMs: nowMs,
+      hasExplicitTimestamp: false
     });
   }
 
@@ -279,4 +283,170 @@ export function extractNseBidDetailCategories(jsonText: string): string[] {
   }
 
   return categories;
+}
+
+/**
+ * Parses NSE `/api/ipo-bid-details` JSON when it contains category rows
+ * (QIB, NII / sNII / bNII, Retail, Employee, Total). Returns null if the response
+ * is not JSON or does not contain recognizable category subscription rows.
+ */
+export function parseNseBidDetailsJson(
+  jsonText: string,
+  target: { symbol: string; companyName: string; boardType?: BoardType },
+  sourceName: string = "nse_bid_details",
+  nowMs: number = Date.now()
+): RawSubscriptionRecord | null {
+  if (!jsonText.trim()) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return null;
+  }
+
+  const arraysToScan: unknown[][] = [];
+  let updateTimeRaw = "";
+
+  const collectArrays = (node: unknown, depth: number): void => {
+    if (depth > 3 || node === null || node === undefined) return;
+    if (Array.isArray(node)) {
+      arraysToScan.push(node);
+      return;
+    }
+    if (typeof node === "object") {
+      const obj = node as Record<string, unknown>;
+      if (!updateTimeRaw) {
+        updateTimeRaw =
+          asStr(obj.updateTime) ||
+          asStr(obj.lastUpdated) ||
+          asStr(obj.asOnDate) ||
+          asStr(obj.updatedTime);
+      }
+      for (const val of Object.values(obj)) {
+        if (Array.isArray(val) || (typeof val === "object" && val !== null)) {
+          collectArrays(val, depth + 1);
+        }
+      }
+    }
+  };
+
+  collectArrays(parsed, 0);
+
+  let qibSubX: number | undefined;
+  let sNiiSubX: number | undefined;
+  let bNiiSubX: number | undefined;
+  let niiSubX: number | undefined;
+  let retailSubX: number | undefined;
+  let employeeSubX: number | undefined;
+  let totalSubX: number | undefined;
+  let matchedCategories = 0;
+
+  const readRowSubX = (row: Record<string, unknown>): number | undefined => {
+    const direct = parseSubscriptionX(
+      asStr(row.noOfTime) ||
+        asStr(row.noOfTimes) ||
+        asStr(row.times) ||
+        asStr(row.subscription) ||
+        asStr(row.sub) ||
+        asStr(row.bidTimes)
+    );
+    if (direct !== undefined) return direct;
+
+    const offered = parseInteger(
+      asStr(row.noOfSharesOffered) || asStr(row.sharesOffered) || asStr(row.offeredShares)
+    );
+    const bid = parseInteger(
+      asStr(row.noOfSharesBid) || asStr(row.sharesBid) || asStr(row.cumBidQuantity) || asStr(row.bidQuantity)
+    );
+    if (offered !== undefined && offered > 0 && bid !== undefined && bid >= 0) {
+      return Number((bid / offered).toFixed(2));
+    }
+    return undefined;
+  };
+
+  for (const arr of arraysToScan) {
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const rawCat = (
+        asStr(row.category) ||
+        asStr(row.categoryName) ||
+        asStr(row.catName) ||
+        asStr(row.investorCategory) ||
+        asStr(row.description) ||
+        asStr(row.name)
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!rawCat) continue;
+      const lower = rawCat.toLowerCase();
+      const val = readRowSubX(row);
+      if (val === undefined) continue;
+
+      if (/\bqib\b|qualified\s+institutional/i.test(lower)) {
+        if (qibSubX === undefined) {
+          qibSubX = val;
+          matchedCategories += 1;
+        }
+      } else if (
+        /\bsnii\b|\bshni\b|small\s+nii|below\s*10|<\s*10|2\s*lakh.*10\s*lakh|up\s*to\s*10/i.test(lower)
+      ) {
+        if (sNiiSubX === undefined) {
+          sNiiSubX = val;
+          matchedCategories += 1;
+        }
+      } else if (
+        /\bbnii\b|\bbhni\b|big\s+nii|above\s*10|>\s*10|more\s+than\s*10/i.test(lower)
+      ) {
+        if (bNiiSubX === undefined) {
+          bNiiSubX = val;
+          matchedCategories += 1;
+        }
+      } else if (/\bnii\b|non[\s-]+institutional|\bhni\b/i.test(lower)) {
+        if (niiSubX === undefined) {
+          niiSubX = val;
+          matchedCategories += 1;
+        }
+      } else if (/\bretail\b|\brii\b/i.test(lower)) {
+        if (retailSubX === undefined) {
+          retailSubX = val;
+          matchedCategories += 1;
+        }
+      } else if (/\bemployee\b|\bemp\b/i.test(lower)) {
+        if (employeeSubX === undefined) {
+          employeeSubX = val;
+        }
+      } else if (/^\s*(?:grand\s+)?total\b|\boverall\b/i.test(lower)) {
+        if (totalSubX === undefined) {
+          totalSubX = val;
+        }
+      }
+    }
+  }
+
+  // Require at least 2 recognized category rows (or 1 category row + total) to qualify as category JSON
+  const hasValidCategoryPayload =
+    matchedCategories >= 2 || (matchedCategories >= 1 && totalSubX !== undefined);
+  if (!hasValidCategoryPayload) return null;
+
+  const parsedUpdateMs = updateTimeRaw ? parseOrdinalIstTimestampMs(updateTimeRaw, nowMs) : null;
+  const companyName = cleanCompanyName(target.companyName || target.symbol);
+  if (isPlaceholderCompanyName(companyName)) return null;
+
+  return {
+    companyName,
+    boardType: target.boardType ?? "MAINBOARD",
+    source: sourceName,
+    isAuthoritative: true,
+    nseSymbol: sanitizeNseSymbol(target.symbol),
+    qibSubX,
+    sNiiSubX,
+    bNiiSubX,
+    niiSubX,
+    retailSubX,
+    employeeSubX,
+    totalSubX,
+    subUpdatedAtMs: parsedUpdateMs ?? nowMs,
+    hasExplicitTimestamp: parsedUpdateMs !== null
+  };
 }

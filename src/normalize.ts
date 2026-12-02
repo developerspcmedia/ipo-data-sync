@@ -113,88 +113,141 @@ export function isPlaceholderCompanyName(raw: string | null | undefined): boolea
 }
 
 /**
- * Strips InvestorGain trailing badges such as:
- * - Subscription page: "...NSE SMEGM", "...BSE SMEGM", "...SMEGM", "...IPOGM",
- *   "... NSE SME GM", "... IPO GM"
- * - GMP page: "... IPOU", "... IPOC", "... IPOO", "... IPOL", "... SMEU",
- *   "... NSE SMEO", "... BSE SME IPOU", "... IPO U"
- * Returns the cleaned companyName and inferred boardType ("SME" if badge contains SME,
- * otherwise "MAINBOARD").
+ * Decodes Cloudflare's `data-cfemail` hex string:
+ * The first byte (2 hex chars) is the XOR key; each subsequent byte is XORed with that key.
+ * Example: "2a666a1b191e" -> "L@134".
+ */
+export function decodeCfEmail(hex: string | null | undefined): string | null {
+  if (!hex) return null;
+  const cleaned = hex.trim();
+  if (cleaned.length < 4 || cleaned.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(cleaned)) {
+    return null;
+  }
+  const key = Number.parseInt(cleaned.slice(0, 2), 16);
+  let out = "";
+  for (let i = 2; i < cleaned.length; i += 2) {
+    const byte = Number.parseInt(cleaned.slice(i, i + 2), 16);
+    out += String.fromCharCode(byte ^ key);
+  }
+  return out;
+}
+
+/**
+ * Returns true if a cleaned InvestorGain company name still contains leftover
+ * badge/Cloudflare/gain artifacts ("ipo", "email", "protected", "%", or "@", case-insensitive).
+ */
+export function hasUncleanNameArtifacts(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower.includes("ipo") ||
+    lower.includes("email") ||
+    lower.includes("protected") ||
+    lower.includes("%") ||
+    lower.includes("@")
+  );
+}
+
+/**
+ * Cleans InvestorGain Name cells (GMP page 331 & Subscription page 333) by repeatedly
+ * stripping from the END of the string:
+ *  - trailing "(±x%)" listing gain
+ *  - "[email protected]" Cloudflare obfuscation token
+ *  - "L@<price>" listing price token (recovering listingPrice)
+ *  - badge words ("NSE SME", "BSE SME", "SME", "IPO") + trailing status code
+ *    (U, O, C, CT, GM, L, LT or any 1–3 uppercase letters / status words)
+ *
+ * `boardType` is "SME" when the badge says SME, otherwise "MAINBOARD".
  */
 export function parseInvestorGainNameBadge(raw: string): {
   companyName: string;
   boardType?: BoardType;
   statusLetter?: string;
+  listingPrice?: number;
 } {
-  const normalized = raw
+  let working = raw
     .replace(/\u00a0/g, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&nbsp;/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
 
-  // 1a. Concatenated or spaced SME + GM badge: e.g. "Airpro TechnologyNSE SMEGM", "Foo BSE SMEGM", "Foo SME GM"
-  const smeGmBadge = normalized.match(
-    /^(.+?)(?:\s+|(?<=[a-z0-9)])|(?=(?:NSE|BSE)\s*SME\s*GM$)|(?=SME\s*GM$))(?:(?:NSE|BSE)\s*)?SME(?:\s*IPO)?\s*GM$/
-  );
-  if (smeGmBadge && smeGmBadge[1].trim().length >= 2) {
-    return {
-      companyName: cleanCompanyName(smeGmBadge[1]),
-      boardType: "SME"
-    };
+  let boardType: BoardType | undefined;
+  let statusLetter: string | undefined;
+  let listingPrice: number | undefined;
+
+  for (let pass = 0; pass < 10; pass++) {
+    const prev = working;
+
+    // 1. Strip trailing "(±x.xx%)" gain
+    const gainStripped = working.replace(/\s*\(\s*[+-]?\d+(?:\.\d+)?\s*%\s*\)\s*$/i, "").trim();
+    if (gainStripped !== working) {
+      working = gainStripped;
+      continue;
+    }
+
+    // 2. Strip trailing "[email protected]" token
+    const cfStripped = working.replace(/\s*\[\s*email\s+protected\s*\]\s*$/i, "").trim();
+    if (cfStripped !== working) {
+      working = cfStripped;
+      continue;
+    }
+
+    // 3. Strip trailing "L@<price>" listing price token (e.g. "L@134", "L@134.50")
+    const listingPriceMatch = working.match(
+      /^(.+?)\s*L\s*@\s*(?:₹|Rs\.?\s*)?(\d+(?:,\d+)*(?:\.\d+)?)\s*$/i
+    );
+    if (listingPriceMatch && listingPriceMatch[1].trim().length >= 2) {
+      const parsedPrice = Number.parseFloat(listingPriceMatch[2].replace(/,/g, ""));
+      if (Number.isFinite(parsedPrice) && parsedPrice > 0) {
+        listingPrice = parsedPrice;
+      }
+      working = listingPriceMatch[1].trim();
+      continue;
+    }
+
+    // 4. Strip trailing SME badge ("NSE SME", "BSE SME", "SME", optional "IPO") + optional 1-3 capital-letter status code
+    // Handles both spaced ("Watrana Rentals NSE SME", "Antala Industries BSE SME") and concatenated ("Airpro TechnologyNSE SMEGM")
+    const smeMatch = working.match(
+      /^(.+?)(?:\s+|(?<=[a-z0-9)])|(?=(?:NSE|BSE)\s*SME))(?:(?:NSE|BSE)\s*)?SME(?:\s*IPO)?(?:\s*([A-Z]{1,3})|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?\s*$/
+    );
+    if (smeMatch && smeMatch[1].trim().length >= 2) {
+      boardType = "SME";
+      if (!statusLetter && smeMatch[2]) statusLetter = smeMatch[2];
+      working = smeMatch[1].trim();
+      continue;
+    }
+
+    // 4b. Case-insensitive spaced SME badge without status code (e.g. "Foo nse sme")
+    const smeCiMatch = working.match(/^(.+?)\s+(?:(?:nse|bse)\s+)?sme(?:\s+ipo)?\s*$/i);
+    if (smeCiMatch && smeCiMatch[1].trim().length >= 2) {
+      boardType = "SME";
+      working = smeCiMatch[1].trim();
+      continue;
+    }
+
+    // 5. Strip trailing Mainboard "IPO" badge + optional 1-3 capital-letter status code (U, O, C, CT, GM, L, LT, etc.)
+    // Handles both spaced ("Foodlink F&B Holdings IPOCT", "Acme Solar IPO U") and concatenated ("Foodlink F&B HoldingsIPOGM")
+    const ipoMatch = working.match(
+      /^(.+?)(?:\s+|(?<=[a-z0-9)])|(?=IPO(?:[A-Z]{1,3})?$))(?:Mainboard\s+)?IPO(?:\s*([A-Z]{1,3})|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?\s*$/
+    );
+    if (ipoMatch && ipoMatch[1].trim().length >= 2) {
+      if (!boardType) boardType = "MAINBOARD";
+      if (!statusLetter && ipoMatch[2]) statusLetter = ipoMatch[2];
+      working = ipoMatch[1].trim();
+      continue;
+    }
+
+    if (working === prev) break;
   }
 
-  // 1b. Concatenated or spaced IPO + GM badge: e.g. "Foodlink F&B HoldingsIPOGM", "Foo IPO GM"
-  const ipoGmBadge = normalized.match(
-    /^(.+?)(?:\s+|(?<=[a-z0-9)])|(?=IPO\s*GM$))(?:Mainboard\s+)?IPO\s*GM$/
-  );
-  if (ipoGmBadge && ipoGmBadge[1].trim().length >= 2) {
-    return {
-      companyName: cleanCompanyName(ipoGmBadge[1]),
-      boardType: "MAINBOARD"
-    };
-  }
-
-  // 2a. SME badge (spaced or concatenated after lowercase/digit/paren):
-  // e.g. "Foo NSE SMEU", "Foo BSE SMEO", "Foo SME IPOU", "Foo SME U", "FooNSE SME"
-  const smeBadge = normalized.match(
-    /^(.+?)(?:\s+|(?<=[a-z0-9)]))(?:(?:NSE|BSE)\s+)?SME(?:\s+IPO)?(?:\s*([A-Z])|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?$/
-  );
-  if (smeBadge && smeBadge[1].trim().length >= 2) {
-    return {
-      companyName: cleanCompanyName(smeBadge[1]),
-      boardType: "SME",
-      statusLetter: smeBadge[2]
-    };
-  }
-
-  // 2b. Case-insensitive spaced SME badge without single-letter suffix (e.g. "Foo nse sme")
-  const smeBadgeCi = normalized.match(
-    /^(.+?)\s+(?:(?:nse|bse)\s+)?sme(?:\s+ipo)?$/i
-  );
-  if (smeBadgeCi && smeBadgeCi[1].trim().length >= 2) {
-    return {
-      companyName: cleanCompanyName(smeBadgeCi[1]),
-      boardType: "SME"
-    };
-  }
-
-  // 3. Mainboard IPO badge (spaced or concatenated after lowercase/digit/paren):
-  // e.g. "Integris Medtech IPOU", "Acme Solar IPO U", "Acme Solar IPO", "Foodlink F&B HoldingsIPO"
-  const ipoBadge = normalized.match(
-    /^(.+?)(?:\s+|(?<=[a-z0-9)]))(?:Mainboard\s+)?IPO(?:\s*([A-Z])|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?$/
-  );
-  if (ipoBadge && ipoBadge[1].trim().length >= 2) {
-    return {
-      companyName: cleanCompanyName(ipoBadge[1]),
-      boardType: "MAINBOARD",
-      statusLetter: ipoBadge[2]
-    };
-  }
+  const cleaned = cleanCompanyName(working);
+  const resolvedBoardType = boardType ?? detectExplicitBoardType(raw);
 
   return {
-    companyName: cleanCompanyName(normalized),
-    boardType: detectExplicitBoardType(normalized)
+    companyName: cleaned,
+    ...(resolvedBoardType !== undefined ? { boardType: resolvedBoardType } : {}),
+    ...(statusLetter !== undefined ? { statusLetter } : {}),
+    ...(listingPrice !== undefined ? { listingPrice } : {})
   };
 }
 
@@ -257,10 +310,13 @@ export function inferBoardTypeFromMinApplication(
 }
 
 /**
- * Tokenizes a company name into lowercase alphanumeric tokens, dropping ONLY legal suffixes.
+ * Tokenizes a company name into lowercase alphanumeric tokens, dropping ONLY legal suffixes
+ * and parenthetical "(India)" qualifiers (e.g., "Foodlink F&B Holdings (India) Limited" ->
+ * ["foodlink", "f", "b", "holdings"] so it merges with "Foodlink F&B Holdings").
  */
 export function tokenizeCompanyName(raw: string): string[] {
   const cleaned = cleanCompanyName(raw)
+    .replace(/\(\s*india\s*\)/gi, " ")
     .toLowerCase()
     .replace(/&/g, " ")
     .replace(/[^a-z0-9\s]/g, " ")
@@ -305,6 +361,18 @@ export function areSameCompanyName(
 
   // Concatenated form match (handles e.g. "Pay tm" vs "Paytm" while keeping "alphaindustries" !== "alphatechnologies")
   if (tokensA.join("") === tokensB.join("")) return true;
+
+  // Optional "india" qualifier match when at least 2 distinguishing tokens remain
+  // (e.g. "Foodlink F&B Holdings" vs "Foodlink F&B Holdings India Limited", without collapsing "Coal India" to "Coal")
+  const noIndiaA = tokensA.filter((t) => t !== "india");
+  const noIndiaB = tokensB.filter((t) => t !== "india");
+  if (
+    noIndiaA.length >= 2 &&
+    noIndiaB.length >= 2 &&
+    (noIndiaA.join(" ") === noIndiaB.join(" ") || noIndiaA.join("") === noIndiaB.join(""))
+  ) {
+    return true;
+  }
 
   return false;
 }

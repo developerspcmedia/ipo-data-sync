@@ -7,7 +7,6 @@ import {
 } from "../normalize.js";
 import type { IpoStatus, RawIpoRecord, RawSubscriptionRecord } from "../types.js";
 import {
-  parseGmpRupees,
   parseInteger,
   parseIssueSizeCr,
   parsePriceBand,
@@ -91,8 +90,7 @@ function mapIgStatus(raw: string): IpoStatus | undefined {
 }
 
 /**
- * Ported from Android LiveGmpRepository.parseInvestorGainJson.
- * Parses InvestorGain JSON endpoints (331 GMP, 377 Listed).
+ * Parses InvestorGain JSON catalog endpoints (ignores any GMP columns).
  */
 export function parseInvestorGainJson(
   jsonText: string,
@@ -136,12 +134,6 @@ export function parseInvestorGainJson(
       getField(row, ["IPO Size", "Issue Size", "~IssueSize", "Size"])
     );
 
-    const gmpRaw = getField(row, ["~gmp", "GMP", "GMP(₹)", "Last GMP"]);
-    const gmpRupees = parseGmpRupees(gmpRaw);
-    const gmpUpdatedRaw = getField(row, ["GMP Updated", "Updated", "Last Updated", "~Updated"]);
-    const gmpUpdatedAtMs =
-      gmpRupees !== undefined ? parseIgTimestampMs(gmpUpdatedRaw, nowMs) : undefined;
-
     const registrarName = stripHtml(getField(row, ["Registrar", "~Registrar"])) || undefined;
     const rawStatus = stripHtml(getField(row, ["Status", "~IPO_Status", "IPO Status"]));
     const statusHint = mapIgStatus(rawStatus);
@@ -163,8 +155,6 @@ export function parseInvestorGainJson(
       priceHigh: priceBand.priceHigh,
       lotSize,
       issueSizeCr,
-      gmpRupees,
-      gmpUpdatedAtMs,
       registrarName
     });
   }

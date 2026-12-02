@@ -4,7 +4,7 @@ export type BoardTypeConfidence = "explicit" | "badge" | "min_app" | "weak_hint"
 
 export type IpoStatus = "LIVE" | "PRE_APPLY" | "UPCOMING" | "CLOSED";
 
-export type RunMode = "all" | "catalog" | "gmp" | "subscription";
+export type RunMode = "all" | "catalog" | "subscription";
 
 export interface IpoBundleItem {
   id: string;
@@ -18,10 +18,9 @@ export interface IpoBundleItem {
   listingDate: string;
   priceLow: number;
   priceHigh: number;
+  listingPrice?: number;
   lotSize: number;
   issueSizeCr: number;
-  gmpRupees: number;
-  gmpUpdatedAtMs: number;
   qibSubX: number;
   bNiiSubX: number;
   sNiiSubX: number;
@@ -34,7 +33,9 @@ export interface IpoBundleItem {
   registrarUrl: string;
   sources: string[];
   nseSymbol?: string;
+  investorgainId?: string;
   lastSeenAtMs?: number;
+  priceBandIncomplete?: boolean;
 }
 
 export interface DroppedByReason {
@@ -44,6 +45,7 @@ export interface DroppedByReason {
   placeholder: number;
   withdrawn: number;
   overCap: number;
+  overUndatedCap: number;
   noCatalogMatch: number;
 }
 
@@ -55,7 +57,6 @@ export interface ItemSourceCounts {
 }
 
 export interface FieldCoverageCounts {
-  gmpRupees: number;
   openDate: number;
   closeDate: number;
   allotmentDate: number;
@@ -134,16 +135,17 @@ export interface RawIpoRecord {
   statusHint?: IpoStatus;
   /** Exchange symbol (e.g. NSE symbol from ipo-current-issue). */
   nseSymbol?: string;
+  /** Numeric InvestorGain report ID extracted from href (e.g. ".../1810/" -> "1810"). */
+  investorgainId?: string;
   openDate?: string;
   closeDate?: string;
   allotmentDate?: string;
   listingDate?: string;
   priceLow?: number;
   priceHigh?: number;
+  listingPrice?: number;
   lotSize?: number;
   issueSizeCr?: number;
-  gmpRupees?: number;
-  gmpUpdatedAtMs?: number;
   registrarName?: string;
   registrarUrl?: string;
 }
@@ -154,6 +156,7 @@ export interface RawSubscriptionRecord {
   source: string;
   isAuthoritative?: boolean;
   nseSymbol?: string;
+  investorgainId?: string;
   qibSubX?: number;
   bNiiSubX?: number;
   sNiiSubX?: number;
@@ -211,13 +214,41 @@ export interface PriceBandIncompleteNotice {
   sources: string[];
 }
 
+export interface SubscriptionDebugRow {
+  companyName: string;
+  normalizedKey: string;
+  boardType: BoardType;
+  investorgainId?: string;
+  rawCells: string[];
+  parsed: {
+    totalSubX?: number;
+    qibSubX?: number;
+    sNiiSubX?: number;
+    bNiiSubX?: number;
+    niiSubX?: number;
+    retailSubX?: number;
+    issueSizeCr?: number;
+    priceHigh?: number;
+    closeDate?: string;
+  };
+}
+
+export interface SubscriptionColumnsDebugInfo {
+  source: string;
+  mappingMode?: "data-label" | "header-text";
+  normalizedHeaders: string[];
+  missingHeaders: string[];
+  rows: SubscriptionDebugRow[];
+}
+
 export interface SourceFetchResult {
   sourceName: string;
-  kind: "catalog" | "gmp" | "subscription";
+  kind: "catalog" | "subscription";
   ok: boolean;
   httpStatus?: number;
   ipoRecords: RawIpoRecord[];
   subscriptionRecords: RawSubscriptionRecord[];
   error?: string;
   usedGeminiFallback?: boolean;
+  subscriptionDebug?: SubscriptionColumnsDebugInfo;
 }

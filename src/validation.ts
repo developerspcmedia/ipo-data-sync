@@ -3,8 +3,6 @@ import { DAY_MS, parseFlexibleDateMs } from "./dates.js";
 import { isPlaceholderCompanyName } from "./normalize.js";
 import type { RawIpoRecord, RawSubscriptionRecord } from "./types.js";
 
-export const MIN_GMP_RUPEES = -5000;
-export const MAX_GMP_RUPEES = 15000;
 export const MIN_SUB_X = 0;
 export const MAX_SUB_X = 100000;
 export const MAX_BIDDING_WINDOW_DAYS = 45;
@@ -22,16 +20,16 @@ export const RawIpoRecordSchema = z.object({
   isWithdrawn: z.boolean().optional(),
   statusHint: IpoStatusSchema.optional(),
   nseSymbol: z.string().optional(),
+  investorgainId: z.string().min(1).optional(),
   openDate: z.string().optional(),
   closeDate: z.string().optional(),
   allotmentDate: z.string().optional(),
   listingDate: z.string().optional(),
   priceLow: z.number().finite().optional(),
   priceHigh: z.number().finite().optional(),
+  listingPrice: z.number().finite().nonnegative().optional(),
   lotSize: z.number().finite().optional(),
   issueSizeCr: z.number().finite().optional(),
-  gmpRupees: z.number().finite().optional(),
-  gmpUpdatedAtMs: z.number().finite().optional(),
   registrarName: z.string().optional(),
   registrarUrl: z.string().optional()
 });
@@ -42,6 +40,7 @@ export const RawSubscriptionRecordSchema = z.object({
   source: z.string().min(1),
   isAuthoritative: z.boolean().optional(),
   nseSymbol: z.string().optional(),
+  investorgainId: z.string().min(1).optional(),
   qibSubX: z.number().finite().optional(),
   bNiiSubX: z.number().finite().optional(),
   sNiiSubX: z.number().finite().optional(),
@@ -59,10 +58,6 @@ export interface ValidationResult<T> {
   valid: boolean;
   value?: T;
   errors: string[];
-}
-
-export function isValidGmp(gmp: number): boolean {
-  return Number.isFinite(gmp) && gmp >= MIN_GMP_RUPEES && gmp <= MAX_GMP_RUPEES;
 }
 
 export function isValidSubscriptionValue(sub: number): boolean {
@@ -134,11 +129,6 @@ export function validateRawIpoRecord(
         errors.push(`Bidding window (${windowDays} days) exceeds ${MAX_BIDDING_WINDOW_DAYS} days`);
       }
     }
-  }
-
-  // GMP range check (-5000..15000)
-  if (r.gmpRupees !== undefined && !isValidGmp(r.gmpRupees)) {
-    errors.push(`gmpRupees (${r.gmpRupees}) outside [${MIN_GMP_RUPEES}, ${MAX_GMP_RUPEES}]`);
   }
 
   if (errors.length > 0) {

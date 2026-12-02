@@ -83,60 +83,6 @@ export function parsePriceBand(
 }
 
 /**
- * Parses GMP values such as "+₹1", "-₹5", "₹0", "₹12 (6.7%) ↑", "₹-15 (-13.6%)", "+45".
- * Returns undefined (unknown/null) for "₹--", "-", "--", "—", empty, "TBA", "NA" — never 0.
- */
-export function parseGmpRupees(raw: string | number | null | undefined): number | undefined {
-  if (raw === null || raw === undefined) return undefined;
-  if (typeof raw === "number") {
-    return Number.isFinite(raw) ? Math.round(raw) : undefined;
-  }
-
-  const stripped = stripHtml(raw)
-    .replace(/,/g, "")
-    .replace(/\u2212/g, "-")
-    .trim();
-
-  if (!stripped || PLACEHOLDER_VALUE_REGEX.test(stripped)) {
-    return undefined;
-  }
-
-  // Explicitly catch "₹--", "₹-", "₹—", "Rs.--" before any percentage/noise can be parsed
-  if (/(?:₹|rs\.?)\s*[\-–—]+(?:\s|$|\()/i.test(stripped)) {
-    return undefined;
-  }
-
-  // If a ₹ / Rs. currency marker is present, extract the first signed ₹ number
-  // Handles "+₹1", "-₹5", "₹0", "₹-15 (-13.6%)", "₹12 (6.7%) ↑ 20"
-  const rupeeMatch = stripped.match(/([+-])?\s*(?:₹|rs\.?)\s*([+-])?\s*(\d+(?:\.\d+)?)/i);
-  if (rupeeMatch) {
-    const sign = rupeeMatch[1] === "-" || rupeeMatch[2] === "-" ? -1 : 1;
-    const magnitude = Number(rupeeMatch[3]);
-    if (Number.isFinite(magnitude)) {
-      const value = Math.round(sign * magnitude);
-      return Object.is(value, -0) ? 0 : value;
-    }
-  }
-
-  const cleaned = stripped
-    .replace(/\([^)]*\)/g, "") // remove percentage in parens e.g. "(15.6%)"
-    .replace(/[₹]/g, "")
-    .replace(/rs\.?/gi, "")
-    .trim();
-
-  if (!cleaned || PLACEHOLDER_VALUE_REGEX.test(cleaned)) {
-    return undefined;
-  }
-
-  const match = cleaned.match(/([+-]?\s*\d+(?:\.\d+)?)/);
-  if (!match) return undefined;
-  const num = Number(match[1].replace(/\s+/g, ""));
-  if (!Number.isFinite(num)) return undefined;
-  const rounded = Math.round(num);
-  return Object.is(rounded, -0) ? 0 : rounded;
-}
-
-/**
  * Parses issue size in Crores from strings like "₹2,900.00 Cr", "45.60 Crore", "1200 Cr".
  */
 export function parseIssueSizeCr(raw: string | number | null | undefined): number | undefined {

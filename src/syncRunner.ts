@@ -2,13 +2,17 @@ import { computeIpoStatus, isSubscriptionWindowIst } from "./dates.js";
 import type { SyncStore } from "./firestore.js";
 import {
   computeIposHash,
+  finalizePriceBandsForWrite,
+  hasLegacyGmpFields,
   MAX_BUNDLE_BYTES,
   mergeIpoCatalogWithStats,
   parseMaxIpos,
   patchCatalogWithIncrementalUpdates,
+  stripLegacyGmpFields,
   trimBundleToByteLimit
 } from "./merge.js";
-import type { SyncPhases } from "./sources.js";
+import { areSameCompany } from "./normalize.js";
+import { DISABLED_SOURCES, type SyncPhases } from "./sources.js";
 import type {
   CatalogTriggerReason,
   IpoLiveBundleDoc,
@@ -39,6 +43,7 @@ export interface SyncRunSummary {
   catalogReason: CatalogTriggerReason;
   sourcesOk: string[];
   sourcesFailed: string[];
+  disabledSources: string[];
   sourceErrors: Record<string, string>;
   wroteBundle: boolean;
   skippedUnchanged: boolean;
@@ -55,7 +60,6 @@ export function parseRunMode(raw: string | undefined): RunMode {
   if (
     normalized === "all" ||
     normalized === "catalog" ||
-    normalized === "gmp" ||
     normalized === "subscription"
   ) {
     return normalized;
@@ -171,7 +175,7 @@ export interface ResolvePhasesOptions {
 /**
  * Resolves which phases run and records the exact `catalogReason`:
  * - RUN_MODE === "catalog" -> runCatalog: true ("run_mode_catalog")
- * - RUN_MODE === "gmp" | "subscription" -> runCatalog: false ("skipped_non_catalog_mode")
+ * - RUN_MODE === "subscription" -> runCatalog: false ("skipped_non_catalog_mode")
  * - RUN_MODE === "all" -> runCatalog: true if ANY of:
  *   1. Manual workflow_dispatch ("manual_workflow_dispatch")
  *   2. lastCatalogRunAt is missing ("last_catalog_missing")
@@ -187,23 +191,13 @@ export function resolvePhasesForRun(
   if (runMode === "catalog") {
     return {
       runCatalog: true,
-      runGmp: false,
       runSubscription: false,
       catalogReason: "run_mode_catalog"
-    };
-  }
-  if (runMode === "gmp") {
-    return {
-      runCatalog: false,
-      runGmp: true,
-      runSubscription: false,
-      catalogReason: "skipped_non_catalog_mode"
     };
   }
   if (runMode === "subscription") {
     return {
       runCatalog: false,
-      runGmp: false,
       runSubscription: true,
       catalogReason: "skipped_non_catalog_mode"
     };
@@ -232,7 +226,6 @@ export function resolvePhasesForRun(
 
   return {
     runCatalog,
-    runGmp: true,
     runSubscription: isSubscriptionWindowIst(nowMs),
     catalogReason
   };
@@ -284,7 +277,9 @@ export async function runSyncPipeline(
     deps.store.readBundle(),
     deps.store.readMeta()
   ]);
-  const baseList = existingBundle?.ipos ?? [];
+  const rawBaseList = existingBundle?.ipos ?? [];
+  const existingHadLegacyGmpFields = hasLegacyGmpFields(rawBaseList);
+  const baseList = rawBaseList.map(stripLegacyGmpFields);
   const lastCatalogRunAtMs =
     parseTimestampMs(existingMeta?.lastCatalogRunAt) ??
     parseTimestampMs(existingMeta?.lastCatalogSyncAtMs);
@@ -295,10 +290,77 @@ export async function runSyncPipeline(
   });
   const phases: SyncPhases = {
     runCatalog: resolvedPhases.runCatalog,
-    runGmp: resolvedPhases.runGmp,
     runSubscription: resolvedPhases.runSubscription
   };
   const catalogReason = resolvedPhases.catalogReason;
+
+  // Outside subscription hours when catalog is fresh: nothing to fetch,
+  // EXCEPT if existing stored items still carry legacy GMP fields, purge them immediately.
+  if (!phases.runCatalog && !phases.runSubscription) {
+    if (existingBundle && existingHadLegacyGmpFields && baseList.length > 0) {
+      const cleanedIpos = finalizePriceBandsForWrite(baseList);
+      const cleanedDoc = trimBundleToByteLimit(
+        {
+          version: existingBundle.version ?? 1,
+          lastSuccessAt: new Date(nowMs).toISOString(),
+          sourcesOk: existingBundle.sourcesOk ?? [],
+          sourcesFailed: existingBundle.sourcesFailed ?? [],
+          ipos: cleanedIpos
+        },
+        nowMs,
+        maxBundleBytes
+      );
+      const bundleBytes = Buffer.byteLength(JSON.stringify(cleanedDoc), "utf8");
+      const nextHash = computeIposHash(cleanedDoc.ipos);
+      await deps.store.writeBundle(cleanedDoc);
+      await deps.store.writeMeta({
+        lastRunMode: runMode,
+        sourcesOk: existingBundle.sourcesOk ?? [],
+        sourcesFailed: existingBundle.sourcesFailed ?? [],
+        sourceErrors: existingMeta?.sourceErrors ?? {},
+        lastError: "",
+        lastEvent: "sync_purged_legacy_gmp",
+        lastCatalogReason: catalogReason,
+        lastCatalogRunAt: existingMeta?.lastCatalogRunAt,
+        lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
+        lastBundleHash: nextHash,
+        geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0
+      });
+      return {
+        runMode,
+        phases,
+        catalogReason,
+        sourcesOk: [],
+        sourcesFailed: [],
+        disabledSources: [...DISABLED_SOURCES],
+        sourceErrors: {},
+        wroteBundle: true,
+        skippedUnchanged: false,
+        abortedByDataLossGuard: false,
+        allSourcesFailed: false,
+        ipoCount: cleanedDoc.ipos.length,
+        bundleBytes,
+        geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0
+      };
+    }
+
+    return {
+      runMode,
+      phases,
+      catalogReason,
+      sourcesOk: [],
+      sourcesFailed: [],
+      disabledSources: [...DISABLED_SOURCES],
+      sourceErrors: {},
+      wroteBundle: false,
+      skippedUnchanged: true,
+      abortedByDataLossGuard: false,
+      allSourcesFailed: false,
+      ipoCount: baseList.length,
+      bundleBytes: 0,
+      geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0
+    };
+  }
 
   const liveNseSymbols: LiveNseSymbolTarget[] = baseList
     .filter(
@@ -381,6 +443,7 @@ export async function runSyncPipeline(
       catalogReason,
       sourcesOk: [],
       sourcesFailed,
+      disabledSources: [...DISABLED_SOURCES],
       sourceErrors,
       wroteBundle: false,
       skippedUnchanged: false,
@@ -403,8 +466,9 @@ export async function runSyncPipeline(
   // 2 & 3. Full selection when runCatalog is true; incremental in-place patch when runCatalog is false
   const mergeResult = phases.runCatalog
     ? mergeIpoCatalogWithStats(baseList, allIpoRecords, allSubRecords, nowMs, maxIpos)
-    : patchCatalogWithIncrementalUpdates(baseList, allIpoRecords, allSubRecords, nowMs, maxIpos);
-  const nextIpos = mergeResult.ipos;
+    : patchCatalogWithIncrementalUpdates(baseList, allSubRecords, nowMs, maxIpos);
+  // Final write step ONLY: strip any legacy GMP fields and normalize incomplete price bands
+  const finalizedIpos = finalizePriceBandsForWrite(mergeResult.ipos);
   const selectionStats = mergeResult.stats;
 
   // Log any field/date/subscription/issueSize/boardType conflicts resolved by priority
@@ -427,12 +491,59 @@ export async function runSyncPipeline(
     );
   }
 
-  // Log priceBandIncomplete whenever no source had a real band and priceLow == priceHigh was accepted
-  for (const incomplete of mergeResult.priceBandIncomplete) {
+  // ONE summary line per run for incomplete price bands (count + first 10 ids)
+  const incompleteIds = Array.from(
+    new Set([
+      ...finalizedIpos.filter((item) => item.priceBandIncomplete).map((item) => item.id),
+      ...mergeResult.priceBandIncomplete
+        .filter((n) => finalizedIpos.some((item) => item.id === n.id))
+        .map((n) => n.id)
+    ])
+  );
+  if (incompleteIds.length > 0) {
     log(
       JSON.stringify({
         event: "priceBandIncomplete",
-        ...incomplete
+        count: incompleteIds.length,
+        ids: incompleteIds.slice(0, 10)
+      })
+    );
+  }
+
+  // ONE subscription_columns_debug line per run when InvestorGain subscription HTML was parsed
+  const subDebug = results.find((r) => r.subscriptionDebug)?.subscriptionDebug;
+  if (subDebug) {
+    const liveItems = finalizedIpos.filter((item) => item.status === "LIVE");
+    const matchedLiveRows = subDebug.rows.filter((row) =>
+      liveItems.some((liveItem) => {
+        if (
+          row.investorgainId &&
+          liveItem.investorgainId &&
+          row.investorgainId.trim() === liveItem.investorgainId.trim()
+        ) {
+          return true;
+        }
+        return areSameCompany(liveItem, {
+          companyName: row.companyName,
+          normalizedKey: row.normalizedKey,
+          boardType: row.boardType
+        });
+      })
+    );
+    log(
+      JSON.stringify({
+        event: "subscription_columns_debug",
+        source: subDebug.source,
+        ...(subDebug.mappingMode ? { mappingMode: subDebug.mappingMode } : {}),
+        normalizedHeaders: subDebug.normalizedHeaders,
+        missingHeaders: subDebug.missingHeaders,
+        matchedLiveIpos: matchedLiveRows.map((row) => ({
+          companyName: row.companyName,
+          boardType: row.boardType,
+          ...(row.investorgainId ? { investorgainId: row.investorgainId } : {}),
+          rawCells: row.rawCells.map((c) => c.slice(0, 60)),
+          parsed: row.parsed
+        }))
       })
     );
   }
@@ -458,12 +569,13 @@ export async function runSyncPipeline(
     );
   }
 
-  // Single-line structured JSON log after selection (no secrets, no raw HTML)
+  // Single-line structured JSON log after selection (lists disabledSources once; no secrets, no raw HTML)
   log(
     JSON.stringify({
       event: "ipo_selection",
       runCatalog: phases.runCatalog,
       catalogReason,
+      disabledSources: [...DISABLED_SOURCES],
       maxIpos: selectionStats.maxIpos,
       beforeCap: selectionStats.beforeCap,
       afterCap: selectionStats.afterCap,
@@ -480,7 +592,7 @@ export async function runSyncPipeline(
     lastSuccessAt: new Date(nowMs).toISOString(),
     sourcesOk,
     sourcesFailed,
-    ipos: nextIpos
+    ipos: finalizedIpos
   };
 
   const trimmedDoc = trimBundleToByteLimit(candidateDoc, nowMs, maxBundleBytes);
@@ -529,6 +641,7 @@ export async function runSyncPipeline(
       catalogReason,
       sourcesOk,
       sourcesFailed,
+      disabledSources: [...DISABLED_SOURCES],
       sourceErrors,
       wroteBundle: false,
       skippedUnchanged: false,
@@ -541,7 +654,30 @@ export async function runSyncPipeline(
     };
   }
 
-  const prevHash = existingBundle ? computeIposHash(existingBundle.ipos) : "";
+  // ONE compact final_selection log before writing
+  log(
+    JSON.stringify({
+      event: "final_selection",
+      count: trimmedDoc.ipos.length,
+      items: trimmedDoc.ipos.map((item) => ({
+        id: item.id,
+        companyName: item.companyName,
+        boardType: item.boardType,
+        status: item.status,
+        openDate: item.openDate,
+        closeDate: item.closeDate,
+        allotmentDate: item.allotmentDate,
+        listingDate: item.listingDate,
+        priceLow: item.priceLow,
+        priceHigh: item.priceHigh,
+        ...(item.listingPrice !== undefined ? { listingPrice: item.listingPrice } : {}),
+        lotSize: item.lotSize,
+        sources: item.sources
+      }))
+    })
+  );
+
+  const prevHash = existingBundle ? computeIposHash(baseList) : "";
   const nextHash = computeIposHash(trimmedDoc.ipos);
 
   // Store lastCatalogRunAt after every catalog phase that completes (even if data is unchanged)
@@ -555,14 +691,20 @@ export async function runSyncPipeline(
   const needsLastSeenRefresh =
     phases.runCatalog &&
     existingBundle !== null &&
-    existingBundle.ipos.some(
+    baseList.some(
       (item) =>
         typeof item.lastSeenAtMs !== "number" ||
         !Number.isFinite(item.lastSeenAtMs) ||
         nowMs - item.lastSeenAtMs >= LAST_SEEN_REFRESH_INTERVAL_MS
     );
 
-  if (existingBundle && prevHash === nextHash && !needsLastSeenRefresh) {
+  // Never skip writing if existing stored bundle still had legacy GMP fields — force overwrite to delete them
+  if (
+    existingBundle &&
+    !existingHadLegacyGmpFields &&
+    prevHash === nextHash &&
+    !needsLastSeenRefresh
+  ) {
     await deps.store.writeMeta({
       lastRunMode: runMode,
       sourcesOk,
@@ -583,6 +725,7 @@ export async function runSyncPipeline(
       catalogReason,
       sourcesOk,
       sourcesFailed,
+      disabledSources: [...DISABLED_SOURCES],
       sourceErrors,
       wroteBundle: false,
       skippedUnchanged: true,
@@ -617,6 +760,7 @@ export async function runSyncPipeline(
     catalogReason,
     sourcesOk,
     sourcesFailed,
+    disabledSources: [...DISABLED_SOURCES],
     sourceErrors,
     wroteBundle: true,
     skippedUnchanged: false,

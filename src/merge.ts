@@ -34,7 +34,6 @@ import type {
   SelectionStats
 } from "./types.js";
 import {
-  isValidGmp,
   isValidSubscriptionValue,
   MAX_BIDDING_WINDOW_DAYS
 } from "./validation.js";
@@ -46,8 +45,37 @@ export const AWAITING_LISTING_CLOSE_WINDOW_DAYS = 14;
 export const RECENTLY_LISTED_WINDOW_DAYS = 14;
 export const LAST_SEEN_MERGE_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const MAX_BUNDLE_BYTES = 900 * 1024; // 900 KB strict cap
-export const GMP_DISAGREEMENT_THRESHOLD = 0.30; // 30%
 export const SUBSCRIPTION_CONFLICT_THRESHOLD = 0.10; // 10%
+
+/**
+ * Matches any legacy GMP or GMP-derived property name so it is detected and
+ * stripped from every item before writing to Firestore.
+ */
+export const LEGACY_GMP_KEY_REGEX =
+  /gmp|greymarket|graymarket|expectedgain|estimatedlist|estlist|sentiment|kostak|subjecttosauda/i;
+
+export function hasLegacyGmpFields(items: readonly unknown[]): boolean {
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    for (const key of Object.keys(item as Record<string, unknown>)) {
+      if (LEGACY_GMP_KEY_REGEX.test(key)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function stripLegacyGmpFields<T extends object>(item: T): T {
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(item as Record<string, unknown>)) {
+    if (LEGACY_GMP_KEY_REGEX.test(key)) continue;
+    if (value !== undefined) {
+      cleaned[key] = value;
+    }
+  }
+  return cleaned as T;
+}
 
 /**
  * Parses MAX_IPOS from an env/config value, falling back to DEFAULT_MAX_IPOS (20).
@@ -153,18 +181,16 @@ function resolvePrioritizedValue<T>(
  * Price band priority order when merging real bands (priceLow < priceHigh):
  * 1 = NSE / BSE
  * 2 = IPOWatch upcoming
- * 3 = IPOWatch GMP table
- * 4 = InvestorGain
- * 5 = Any other source
+ * 3 = InvestorGain
+ * 4 = Any other source
  */
 export function getPriceBandPriority(sourceName: string, explicitAuth?: boolean): number {
   const lower = sourceName.toLowerCase();
   const family = getSourceFamily(sourceName);
   if (explicitAuth || family === "nse" || family === "bse") return 1;
   if (lower === "ipowatch_upcoming" || lower.startsWith("ipowatch_upcoming:")) return 2;
-  if (lower === "ipowatch_gmp" || lower.startsWith("ipowatch_gmp:")) return 3;
-  if (family === "investorgain") return 4;
-  return 5;
+  if (family === "investorgain") return 3;
+  return 4;
 }
 
 /**
@@ -362,9 +388,8 @@ function getBoardTypeTrustRank(rec: RawIpoRecord): number {
   }
 
   // Fallback inference when boardTypeConfidence is omitted:
-  // (a) explicit exchange/type from NSE (10) or IPOWatch GMP TYPE column (15)
+  // (a) explicit exchange/type from NSE (10)
   if (isNseOrBse) return 10;
-  if (lower === "ipowatch_gmp" || lower.startsWith("ipowatch_gmp:")) return 15;
   // (b) InvestorGain name badge (20)
   if (family === "investorgain") return 20;
   // (d) IPOWatch upcoming table position or other fallback = WEAK hint only (40)
@@ -460,74 +485,6 @@ function resolveBoardTypeForGroup(
   };
 }
 
-interface GmpObservation {
-  family: string;
-  gmpRupees: number;
-  updatedAtMs: number;
-}
-
-/**
- * GMP merge rule:
- * - Deduplicate to the latest observation per independent source family.
- * - If sources differ by > 30%, store the median.
- * - Otherwise store the most recently updated value.
- */
-export function resolveGmp(
-  observations: GmpObservation[]
-): { gmpRupees: number; gmpUpdatedAtMs: number } | undefined {
-  const valid = observations.filter((o) => isValidGmp(o.gmpRupees));
-  if (valid.length === 0) return undefined;
-
-  // Keep latest observation per independent source family
-  const latestByFamily = new Map<string, GmpObservation>();
-  for (const obs of valid) {
-    const prev = latestByFamily.get(obs.family);
-    if (!prev || obs.updatedAtMs >= prev.updatedAtMs) {
-      latestByFamily.set(obs.family, obs);
-    }
-  }
-
-  const deduped = Array.from(latestByFamily.values());
-  if (deduped.length === 1) {
-    return {
-      gmpRupees: deduped[0].gmpRupees,
-      gmpUpdatedAtMs: deduped[0].updatedAtMs
-    };
-  }
-
-  const values = deduped.map((o) => o.gmpRupees).sort((a, b) => a - b);
-  const min = values[0];
-  const max = values[values.length - 1];
-  const denom = Math.max(Math.abs(max), Math.abs(min));
-  const spreadRatio = denom === 0 ? 0 : (max - min) / denom;
-
-  const latestTs = Math.max(...deduped.map((o) => o.updatedAtMs));
-
-  if (spreadRatio > GMP_DISAGREEMENT_THRESHOLD) {
-    const mid = Math.floor(values.length / 2);
-    const median =
-      values.length % 2 === 1
-        ? values[mid]
-        : Math.round((values[mid - 1] + values[mid]) / 2);
-    return {
-      gmpRupees: median,
-      gmpUpdatedAtMs: latestTs
-    };
-  }
-
-  // Within 30%: pick most recently updated value
-  let newest = deduped[0];
-  for (const obs of deduped) {
-    if (obs.updatedAtMs > newest.updatedAtMs) {
-      newest = obs;
-    }
-  }
-  return {
-    gmpRupees: newest.gmpRupees,
-    gmpUpdatedAtMs: newest.updatedAtMs
-  };
-}
-
 function chooseBestCompanyName(names: Array<{ name: string; authoritative: boolean }>): string {
   const auth = names.find((n) => n.authoritative);
   if (auth) return auth.name;
@@ -561,8 +518,6 @@ function createEmptyItem(
     priceHigh: 0,
     lotSize: 0,
     issueSizeCr: 0,
-    gmpRupees: 0,
-    gmpUpdatedAtMs: 0,
     qibSubX: 0,
     bNiiSubX: 0,
     sNiiSubX: 0,
@@ -710,6 +665,10 @@ function mergeSubscriptionsIntoItem(
     item.nseSymbol ||
     ordered.find((r) => r.nseSymbol && r.nseSymbol.trim().length > 0)?.nseSymbol;
 
+  const investorgainId =
+    item.investorgainId ||
+    ordered.find((r) => r.investorgainId && r.investorgainId.trim().length > 0)?.investorgainId;
+
   const mergedSources = Array.from(
     new Set([...item.sources, ...ordered.map((r) => r.source)])
   ).sort();
@@ -717,6 +676,7 @@ function mergeSubscriptionsIntoItem(
   return {
     ...item,
     ...(nseSymbol ? { nseSymbol } : {}),
+    ...(investorgainId ? { investorgainId } : {}),
     qibSubX,
     bNiiSubX,
     sNiiSubX,
@@ -727,6 +687,30 @@ function mergeSubscriptionsIntoItem(
     subUpdatedAtMs: latestSubTs,
     sources: mergedSources
   };
+}
+
+/**
+ * Matches a subscription row to a catalog item by `investorgainId` first,
+ * then falls back to canonical company name + `boardType`.
+ */
+function findMatchingCatalogIndex(
+  items: IpoBundleItem[],
+  sub: RawSubscriptionRecord,
+  cleanedName: string,
+  normalizedKey: string
+): number {
+  const subIgId = sub.investorgainId?.trim();
+  if (subIgId) {
+    const byIdIdx = items.findIndex((item) => item.investorgainId?.trim() === subIgId);
+    if (byIdIdx >= 0) return byIdIdx;
+  }
+  return items.findIndex((item) =>
+    areSameCompany(item, {
+      companyName: cleanedName,
+      normalizedKey,
+      boardType: sub.boardType
+    })
+  );
 }
 
 function getRecencyMs(item: IpoBundleItem, nowMs: number): number {
@@ -743,7 +727,7 @@ function computeRichnessScore(item: IpoBundleItem): number {
   if (item.priceLow > 0 && item.priceHigh >= item.priceLow) score += 4;
   if (item.lotSize > 0) score += 2;
   if (item.issueSizeCr > 0) score += 2;
-  if (item.gmpUpdatedAtMs > 0 || item.gmpRupees !== 0) score += 2;
+  if (item.listingPrice !== undefined && item.listingPrice > 0) score += 1;
   if (item.allotmentDate) score += 1;
   if (item.listingDate) score += 1;
   if (item.registrarName) score += 1;
@@ -755,21 +739,42 @@ function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): IpoBundl
   // Keep richer base and backfill missing fields from the duplicate
   const primary = computeRichnessScore(a) >= computeRichnessScore(b) ? a : b;
   const secondary = primary === a ? b : a;
-  return {
+  const primaryHasRealBand = primary.priceLow > 0 && primary.priceHigh > primary.priceLow;
+  const secondaryHasRealBand = secondary.priceLow > 0 && secondary.priceHigh > secondary.priceLow;
+  let priceLow: number;
+  let priceHigh: number;
+  let priceBandIncomplete: boolean | undefined;
+  if (primaryHasRealBand) {
+    priceLow = primary.priceLow;
+    priceHigh = primary.priceHigh;
+  } else if (secondaryHasRealBand) {
+    priceLow = secondary.priceLow;
+    priceHigh = secondary.priceHigh;
+  } else {
+    priceLow = primary.priceLow > 0 ? primary.priceLow : secondary.priceLow;
+    priceHigh = primary.priceHigh > 0 ? primary.priceHigh : secondary.priceHigh;
+    priceBandIncomplete =
+      primary.priceBandIncomplete || secondary.priceBandIncomplete || undefined;
+  }
+
+  const resolvedListingPrice =
+    primary.listingPrice !== undefined && primary.listingPrice > 0
+      ? primary.listingPrice
+      : secondary.listingPrice !== undefined && secondary.listingPrice > 0
+        ? secondary.listingPrice
+        : undefined;
+
+  const merged: IpoBundleItem = stripLegacyGmpFields({
     ...primary,
     openDate: primary.openDate || secondary.openDate,
     closeDate: primary.closeDate || secondary.closeDate,
     allotmentDate: primary.allotmentDate || secondary.allotmentDate,
     listingDate: primary.listingDate || secondary.listingDate,
-    priceLow: primary.priceLow > 0 ? primary.priceLow : secondary.priceLow,
-    priceHigh: primary.priceHigh > 0 ? primary.priceHigh : secondary.priceHigh,
+    priceLow,
+    priceHigh,
+    ...(resolvedListingPrice !== undefined ? { listingPrice: resolvedListingPrice } : {}),
     lotSize: primary.lotSize > 0 ? primary.lotSize : secondary.lotSize,
     issueSizeCr: primary.issueSizeCr > 0 ? primary.issueSizeCr : secondary.issueSizeCr,
-    gmpRupees:
-      primary.gmpUpdatedAtMs >= secondary.gmpUpdatedAtMs
-        ? primary.gmpRupees
-        : secondary.gmpRupees,
-    gmpUpdatedAtMs: Math.max(primary.gmpUpdatedAtMs, secondary.gmpUpdatedAtMs),
     qibSubX: primary.qibSubX > 0 ? primary.qibSubX : secondary.qibSubX,
     bNiiSubX: primary.bNiiSubX > 0 ? primary.bNiiSubX : secondary.bNiiSubX,
     sNiiSubX: primary.sNiiSubX > 0 ? primary.sNiiSubX : secondary.sNiiSubX,
@@ -783,15 +788,33 @@ function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): IpoBundl
     ...(primary.nseSymbol || secondary.nseSymbol
       ? { nseSymbol: primary.nseSymbol || secondary.nseSymbol }
       : {}),
+    ...(primary.investorgainId || secondary.investorgainId
+      ? { investorgainId: primary.investorgainId || secondary.investorgainId }
+      : {}),
     sources: Array.from(new Set([...primary.sources, ...secondary.sources])).sort(),
     lastSeenAtMs: Math.max(primary.lastSeenAtMs ?? 0, secondary.lastSeenAtMs ?? 0) || undefined
-  };
+  });
+  if (priceBandIncomplete) {
+    merged.priceBandIncomplete = true;
+  } else {
+    delete merged.priceBandIncomplete;
+  }
+  return merged;
 }
 
 function deduplicateBundleItems(items: IpoBundleItem[]): IpoBundleItem[] {
   const deduped: IpoBundleItem[] = [];
   for (const item of items) {
-    const idx = deduped.findIndex((existing) => areSameCompany(existing, item));
+    const idx = deduped.findIndex((existing) => {
+      if (
+        existing.investorgainId &&
+        item.investorgainId &&
+        existing.investorgainId.trim() === item.investorgainId.trim()
+      ) {
+        return true;
+      }
+      return areSameCompany(existing, item);
+    });
     if (idx >= 0) {
       deduped[idx] = mergeDuplicateBundleItems(deduped[idx], item);
     } else {
@@ -814,10 +837,10 @@ function canonicalItemPayload(item: IpoBundleItem): string {
     listingDate: item.listingDate,
     priceLow: item.priceLow,
     priceHigh: item.priceHigh,
+    listingPrice: item.listingPrice ?? 0,
+    priceBandIncomplete: Boolean(item.priceBandIncomplete),
     lotSize: item.lotSize,
     issueSizeCr: item.issueSizeCr,
-    gmpRupees: item.gmpRupees,
-    gmpUpdatedAtMs: item.gmpUpdatedAtMs,
     qibSubX: item.qibSubX,
     bNiiSubX: item.bNiiSubX,
     sNiiSubX: item.sNiiSubX,
@@ -829,6 +852,7 @@ function canonicalItemPayload(item: IpoBundleItem): string {
     registrarName: item.registrarName,
     registrarUrl: item.registrarUrl,
     nseSymbol: item.nseSymbol ?? "",
+    investorgainId: item.investorgainId ?? "",
     sources: [...item.sources].sort()
   });
 }
@@ -841,6 +865,7 @@ function totalDroppedCount(droppedByReason: DroppedByReason): number {
     droppedByReason.placeholder +
     droppedByReason.withdrawn +
     droppedByReason.overCap +
+    droppedByReason.overUndatedCap +
     droppedByReason.noCatalogMatch
   );
 }
@@ -863,7 +888,6 @@ export function computeSelectionStats(
     SME: 0
   };
   const fieldCoverage: FieldCoverageCounts = {
-    gmpRupees: 0,
     openDate: 0,
     closeDate: 0,
     allotmentDate: 0,
@@ -879,7 +903,6 @@ export function computeSelectionStats(
   for (const item of selected) {
     byStatus[item.status] += 1;
     byBoardType[item.boardType] += 1;
-    if (item.gmpUpdatedAtMs > 0 || item.gmpRupees !== 0) fieldCoverage.gmpRupees += 1;
     if (item.openDate.trim().length > 0) fieldCoverage.openDate += 1;
     if (item.closeDate.trim().length > 0) fieldCoverage.closeDate += 1;
     if (item.allotmentDate.trim().length > 0) fieldCoverage.allotmentDate += 1;
@@ -945,6 +968,7 @@ export function selectRelevantIpos(
     placeholder: preDropped?.placeholder ?? 0,
     withdrawn: preDropped?.withdrawn ?? 0,
     overCap: preDropped?.overCap ?? 0,
+    overUndatedCap: preDropped?.overUndatedCap ?? 0,
     noCatalogMatch: preDropped?.noCatalogMatch ?? 0
   };
 
@@ -1125,26 +1149,25 @@ export function selectRelevantIpos(
 
   const selected = prioritized.slice(0, effectiveCap);
   const droppedByMaxCap = Math.max(0, prioritized.length - selected.length);
-  droppedByReason.overCap += droppedUndated + droppedByMaxCap;
+  droppedByReason.overUndatedCap += droppedUndated;
+  droppedByReason.overCap += droppedByMaxCap;
 
   const stats = computeSelectionStats(selected, beforeCap, effectiveCap, droppedByReason);
   return { ipos: selected, stats };
 }
 
 /**
- * Incremental patch pipeline for non-catalog runs (runCatalog === false, i.e. GMP-only
- * or subscription-only runs):
- * - Starts from the existing stored ipos base list untouched.
- * - Matches freshly scraped GMP / subscription rows to EXISTING base items by normalized
+ * Incremental patch pipeline for non-catalog runs (runCatalog === false, i.e. subscription-only runs):
+ * - Starts from the existing stored ipos base list untouched (with any legacy GMP fields stripped).
+ * - Matches freshly scraped subscription rows to EXISTING base items by normalized
  *   company name + boardType.
- * - Updates ONLY gmpRupees/gmpUpdatedAtMs (or subscription fields) on matched items,
- *   keeping dates, status, price band, lot size, registrar, etc. completely untouched.
+ * - Updates ONLY subscription fields on matched items, keeping dates, status, price band,
+ *   lot size, registrar, etc. completely untouched.
  * - Drops unmatched rows under droppedByReason.noCatalogMatch (never adds incomplete items).
  * - NEVER re-runs noDates / tooOld / tooFarFuture / overCap selection filters on existing items.
  */
 export function patchCatalogWithIncrementalUpdates(
   baseItems: IpoBundleItem[],
-  newGmpRecords: RawIpoRecord[],
   newSubRecords: RawSubscriptionRecord[],
   nowMs: number = Date.now(),
   maxIpos: number = parseMaxIpos(process.env.MAX_IPOS)
@@ -1164,51 +1187,21 @@ export function patchCatalogWithIncrementalUpdates(
     placeholder: 0,
     withdrawn: 0,
     overCap: 0,
+    overUndatedCap: 0,
     noCatalogMatch: 0
   };
   const conflicts: MergeConflict[] = [];
   let subscriptionRowsMatched = 0;
 
-  const workingList: IpoBundleItem[] = baseItems.map((item) => ({
-    ...item,
-    niiSubX: item.niiSubX ?? 0,
-    sources: [...item.sources]
-  }));
+  const workingList: IpoBundleItem[] = baseItems.map((item) =>
+    stripLegacyGmpFields({
+      ...item,
+      niiSubX: item.niiSubX ?? 0,
+      sources: [...item.sources]
+    })
+  );
 
-  const matchedGmpByIndex = new Map<number, RawIpoRecord[]>();
   const matchedSubByIndex = new Map<number, RawSubscriptionRecord[]>();
-
-  for (const rec of newGmpRecords) {
-    const cleanedName = cleanCompanyName(rec.companyName);
-    const normalizedKey = normalizeCompanyKey(cleanedName);
-    if (
-      isPlaceholderCompanyName(rec.companyName) ||
-      isPlaceholderCompanyName(cleanedName) ||
-      !normalizedKey
-    ) {
-      droppedByReason.placeholder += 1;
-      continue;
-    }
-
-    const idx = workingList.findIndex((item) =>
-      areSameCompany(item, {
-        companyName: cleanedName,
-        normalizedKey,
-        boardType: rec.boardType
-      })
-    );
-    if (idx < 0) {
-      droppedByReason.noCatalogMatch += 1;
-      continue;
-    }
-
-    const bucket = matchedGmpByIndex.get(idx);
-    if (bucket) {
-      bucket.push(rec);
-    } else {
-      matchedGmpByIndex.set(idx, [rec]);
-    }
-  }
 
   for (const sub of newSubRecords) {
     const cleanedName = cleanCompanyName(sub.companyName);
@@ -1222,13 +1215,7 @@ export function patchCatalogWithIncrementalUpdates(
       continue;
     }
 
-    const idx = workingList.findIndex((item) =>
-      areSameCompany(item, {
-        companyName: cleanedName,
-        normalizedKey,
-        boardType: sub.boardType
-      })
-    );
+    const idx = findMatchingCatalogIndex(workingList, sub, cleanedName, normalizedKey);
     if (idx < 0) {
       droppedByReason.noCatalogMatch += 1;
       continue;
@@ -1252,31 +1239,6 @@ export function patchCatalogWithIncrementalUpdates(
       sources: [...original.sources]
     };
 
-    const gmpRecs = matchedGmpByIndex.get(idx);
-    if (gmpRecs && gmpRecs.length > 0) {
-      const observations: GmpObservation[] = [];
-      for (const r of gmpRecs) {
-        if (r.gmpRupees !== undefined && isValidGmp(r.gmpRupees)) {
-          observations.push({
-            family: getSourceFamily(r.source),
-            gmpRupees: r.gmpRupees,
-            updatedAtMs: r.gmpUpdatedAtMs ?? nowMs
-          });
-        }
-      }
-      const resolvedGmp = resolveGmp(observations);
-      if (
-        resolvedGmp &&
-        (resolvedGmp.gmpUpdatedAtMs >= candidate.gmpUpdatedAtMs || candidate.gmpUpdatedAtMs === 0)
-      ) {
-        candidate.gmpRupees = resolvedGmp.gmpRupees;
-        candidate.gmpUpdatedAtMs = resolvedGmp.gmpUpdatedAtMs;
-        candidate.sources = Array.from(
-          new Set([...candidate.sources, ...gmpRecs.map((r) => r.source)])
-        ).sort();
-      }
-    }
-
     const subRecs = matchedSubByIndex.get(idx);
     if (subRecs && subRecs.length > 0) {
       candidate = mergeSubscriptionsIntoItem(candidate, subRecs, nowMs, conflicts);
@@ -1286,11 +1248,11 @@ export function patchCatalogWithIncrementalUpdates(
     if (changed) {
       updatedCount += 1;
       candidate.lastSeenAtMs = nowMs;
-      return candidate;
+      return stripLegacyGmpFields(candidate);
     }
 
     carriedOverUnchangedCount += 1;
-    return original;
+    return stripLegacyGmpFields(original);
   });
 
   const sourceCounts: ItemSourceCounts = {
@@ -1361,6 +1323,28 @@ export function trimBundleToByteLimit(
 }
 
 /**
+ * Final write-step normalization:
+ * 1. Strips any legacy GMP or GMP-derived fields so they are never written to Firestore.
+ * 2. If `priceLow` is still unknown (`<= 0`) while `priceHigh > 0`, sets `priceLow = priceHigh`
+ *    and marks `priceBandIncomplete: true`. Merge logic itself never copies `priceHigh` into `priceLow`.
+ */
+export function finalizePriceBandItemForWrite(item: IpoBundleItem): IpoBundleItem {
+  const clean = stripLegacyGmpFields(item);
+  if (clean.priceHigh > 0 && clean.priceLow <= 0) {
+    return {
+      ...clean,
+      priceLow: clean.priceHigh,
+      priceBandIncomplete: true
+    };
+  }
+  return clean;
+}
+
+export function finalizePriceBandsForWrite(ipos: IpoBundleItem[]): IpoBundleItem[] {
+  return ipos.map(finalizePriceBandItemForWrite);
+}
+
+/**
  * Computes a stable SHA-256 hash of the canonicalized ipos array to skip no-op Firestore writes.
  * Intentionally excludes lastSeenAtMs so unchanged runs do not cause spurious writes every cycle.
  */
@@ -1379,10 +1363,10 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
       listingDate: item.listingDate,
       priceLow: item.priceLow,
       priceHigh: item.priceHigh,
+      listingPrice: item.listingPrice ?? 0,
+      priceBandIncomplete: Boolean(item.priceBandIncomplete),
       lotSize: item.lotSize,
       issueSizeCr: item.issueSizeCr,
-      gmpRupees: item.gmpRupees,
-      gmpUpdatedAtMs: item.gmpUpdatedAtMs,
       qibSubX: item.qibSubX,
       bNiiSubX: item.bNiiSubX,
       sNiiSubX: item.sNiiSubX,
@@ -1394,6 +1378,7 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
       registrarName: item.registrarName,
       registrarUrl: item.registrarUrl,
       nseSymbol: item.nseSymbol ?? "",
+      investorgainId: item.investorgainId ?? "",
       sources: [...item.sources].sort()
     }));
 
@@ -1453,12 +1438,16 @@ export function mergeIpoCatalogWithStats(
 
     const withdrawn = Boolean(rec.isWithdrawn) || isWithdrawnOrCancelled(rec.companyName);
 
-    const existingGroup = groups.find((g) =>
-      areSameCompanyName(
+    const recIgId = rec.investorgainId?.trim();
+    const existingGroup = groups.find((g) => {
+      if (recIgId && g.records.some((r) => r.investorgainId?.trim() === recIgId)) {
+        return true;
+      }
+      return areSameCompanyName(
         { companyName: cleanedName, normalizedKey },
         { companyName: g.normalizedKey, normalizedKey: g.normalizedKey }
-      )
-    );
+      );
+    });
     if (existingGroup) {
       existingGroup.records.push({ ...rec, companyName: cleanedName });
       if (withdrawn) existingGroup.hasWithdrawn = true;
@@ -1519,9 +1508,9 @@ export function mergeIpoCatalogWithStats(
     const allotCandidates: SourcedValue<string>[] = [];
     const listCandidates: SourcedValue<string>[] = [];
     const priceCandidates: PriceBandCandidate[] = [];
+    const listingPriceCandidates: SourcedValue<number>[] = [];
     const lotCandidates: SourcedValue<number>[] = [];
     const issueSizeCandidates: SourcedValue<number>[] = [];
-    const gmpObservations: GmpObservation[] = [];
 
     for (const r of group.records) {
       const family = getSourceFamily(r.source);
@@ -1556,6 +1545,16 @@ export function mergeIpoCatalogWithStats(
         });
       }
 
+      if (r.listingPrice !== undefined && r.listingPrice > 0) {
+        listingPriceCandidates.push({
+          value: r.listingPrice,
+          source: r.source,
+          family,
+          priority,
+          authoritative
+        });
+      }
+
       if (r.lotSize !== undefined && r.lotSize > 0) {
         lotCandidates.push({ value: r.lotSize, source: r.source, family, priority, authoritative });
       }
@@ -1567,14 +1566,6 @@ export function mergeIpoCatalogWithStats(
           family,
           priority: getIssueSizePriority(r.source, r.isAuthoritative),
           authoritative
-        });
-      }
-
-      if (r.gmpRupees !== undefined && isValidGmp(r.gmpRupees)) {
-        gmpObservations.push({
-          family,
-          gmpRupees: r.gmpRupees,
-          updatedAtMs: r.gmpUpdatedAtMs ?? nowMs
         });
       }
     }
@@ -1620,11 +1611,15 @@ export function mergeIpoCatalogWithStats(
     const resolvedLot = resolvePrioritizedValue(lotCandidates, (v) => String(v), (chosen, all) =>
       queueConflict("lotSize", String(chosen.value), chosen.source, all)
     );
+    const resolvedListingPrice = resolvePrioritizedValue(
+      listingPriceCandidates,
+      (v) => String(v)
+    );
     const resolvedIssueSize = resolveIssueSizeValue(issueSizeCandidates, (chosen, all) =>
       queueConflict("issueSizeCr", String(chosen.value), chosen.source, all)
     );
 
-    // 2) Resolve boardType using strict trust order: (a) NSE/IPOWatch GMP TYPE > (b) IG badge > (c) min app > (d) weak hint
+    // 2) Resolve boardType using strict trust order: (a) NSE > (b) IG badge > (c) min app > (d) weak hint
     const boardResolution = resolveBoardTypeForGroup(
       group.records,
       group.fallbackBoardType,
@@ -1633,8 +1628,14 @@ export function mergeIpoCatalogWithStats(
     );
     const resolvedBoardType = boardResolution.boardType;
 
-    // 3) Match existing stored item (prefer exact name+boardType, fallback to name-only so stale wrong boardType is corrected)
+    // 3) Match existing stored item (prefer investorgainId, then exact name+boardType, fallback to name-only)
+    const groupIgId = group.records
+      .find((r) => r.investorgainId && r.investorgainId.trim().length > 0)
+      ?.investorgainId?.trim();
     const matchedExisting =
+      (groupIgId
+        ? existingItems.find((item) => item.investorgainId?.trim() === groupIgId)
+        : undefined) ??
       existingItems.find((item) =>
         areSameCompany(item, {
           companyName: group.normalizedKey,
@@ -1674,7 +1675,7 @@ export function mergeIpoCatalogWithStats(
 
     const targetId = makeIpoId(group.normalizedKey, resolvedBoardType);
     const target: IpoBundleItem = freshExisting
-      ? {
+      ? stripLegacyGmpFields({
           ...freshExisting,
           id: targetId,
           boardType: resolvedBoardType,
@@ -1682,7 +1683,7 @@ export function mergeIpoCatalogWithStats(
           niiSubX: freshExisting.niiSubX ?? 0,
           sources: [...freshExisting.sources],
           lastSeenAtMs: nowMs
-        }
+        })
       : createEmptyItem(baseName, group.normalizedKey, resolvedBoardType, nowMs);
 
     // Upgrade display name if an authoritative source provides a better one
@@ -1755,17 +1756,20 @@ export function mergeIpoCatalogWithStats(
     // Apply resolved price band (Rule 2 & Rule 4):
     // - Real band (priceLow < priceHigh) ALWAYS overwrites stored values (including stale single priceLow).
     // - Single-price NEVER replaces a real band.
-    // - priceLow == priceHigh accepted ONLY when no source has a real band -> logs priceBandIncomplete.
+    // - During merge, keep priceLow = 0 (unknown) and mark priceBandIncomplete = true;
+    //   ONLY the final write step (`finalizePriceBandsForWrite`) sets priceLow = priceHigh.
     if (resolvedPrice) {
       if (resolvedPrice.isRealBand && resolvedPrice.low !== undefined) {
         target.priceLow = resolvedPrice.low;
         target.priceHigh = resolvedPrice.high;
+        delete target.priceBandIncomplete;
       } else {
         const storedHasRealBand =
           target.priceLow > 0 && target.priceHigh > target.priceLow;
         if (!storedHasRealBand) {
-          target.priceLow = resolvedPrice.high;
+          target.priceLow = 0;
           target.priceHigh = resolvedPrice.high;
+          target.priceBandIncomplete = true;
           priceBandIncomplete.push({
             id: target.id,
             companyName: target.companyName,
@@ -1813,13 +1817,17 @@ export function mergeIpoCatalogWithStats(
       target.nseSymbol = nseSymbolRec.nseSymbol.trim();
     }
 
-    // GMP merge (recency vs >30% median; never overwrite existing GMP when no source reported GMP)
-    const resolvedGmp = resolveGmp(gmpObservations);
-    if (resolvedGmp) {
-      if (resolvedGmp.gmpUpdatedAtMs >= target.gmpUpdatedAtMs || target.gmpUpdatedAtMs === 0) {
-        target.gmpRupees = resolvedGmp.gmpRupees;
-        target.gmpUpdatedAtMs = resolvedGmp.gmpUpdatedAtMs;
-      }
+    // Preserve numeric InvestorGain ID when provided by InvestorGain catalog
+    const igIdRec = group.records.find(
+      (r) => r.investorgainId && r.investorgainId.trim().length > 0
+    );
+    if (igIdRec?.investorgainId) {
+      target.investorgainId = igIdRec.investorgainId.trim();
+    }
+
+    // Official actual listing price (when listed)
+    if (resolvedListingPrice !== undefined && resolvedListingPrice > 0) {
+      target.listingPrice = resolvedListingPrice;
     }
 
     // Compute canonical status & merge source attribution
@@ -1830,7 +1838,7 @@ export function mergeIpoCatalogWithStats(
     ).sort();
     target.lastSeenAtMs = nowMs;
 
-    candidateItems.push(target);
+    candidateItems.push(stripLegacyGmpFields(target));
   }
 
   // Match subscription records to catalog items by normalized name + boardType.
@@ -1850,13 +1858,7 @@ export function mergeIpoCatalogWithStats(
       continue;
     }
 
-    const idx = candidateItems.findIndex((item) =>
-      areSameCompany(item, {
-        companyName: cleanedName,
-        normalizedKey,
-        boardType: sub.boardType
-      })
-    );
+    const idx = findMatchingCatalogIndex(candidateItems, sub, cleanedName, normalizedKey);
     if (idx < 0) {
       preDropped.noCatalogMatch = (preDropped.noCatalogMatch ?? 0) + 1;
       continue;
@@ -1889,7 +1891,10 @@ export function mergeIpoCatalogWithStats(
       existingItems.find((e) => areSameCompanyName(e, item));
     if (!prev) {
       newlySelected += 1;
-    } else if (canonicalItemPayload(prev) === canonicalItemPayload(item)) {
+    } else if (
+      canonicalItemPayload(finalizePriceBandItemForWrite(prev)) ===
+      canonicalItemPayload(finalizePriceBandItemForWrite(item))
+    ) {
       carriedOverUnchanged += 1;
     } else {
       updated += 1;

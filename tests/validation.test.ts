@@ -13,14 +13,12 @@ function validIpo(overrides: Partial<RawIpoRecord> = {}): RawIpoRecord {
   return {
     companyName: "Acme Solar Holdings Ltd",
     boardType: "MAINBOARD",
-    source: "investorgain_gmp",
+    source: "investorgain_catalog",
     openDate: "25 Nov 2026",
     closeDate: "27 Nov 2026",
     priceLow: 275,
     priceHigh: 289,
     lotSize: 51,
-    gmpRupees: 42,
-    gmpUpdatedAtMs: REF_MS,
     ...overrides
   };
 }
@@ -29,7 +27,7 @@ function validSub(overrides: Partial<RawSubscriptionRecord> = {}): RawSubscripti
   return {
     companyName: "Acme Solar Holdings Ltd",
     boardType: "MAINBOARD",
-    source: "chittorgarh_sub_mainboard",
+    source: "investorgain_subscription",
     qibSubX: 10.5,
     bNiiSubX: 12.1,
     sNiiSubX: 8.3,
@@ -77,11 +75,9 @@ describe("Validation rules", () => {
     expect(res.errors.some((e) => e.includes("45 days"))).toBe(true);
   });
 
-  it("rejects GMP outside -5000..15000", () => {
-    expect(validateRawIpoRecord(validIpo({ gmpRupees: -5001 }), REF_MS).valid).toBe(false);
-    expect(validateRawIpoRecord(validIpo({ gmpRupees: 15001 }), REF_MS).valid).toBe(false);
-    expect(validateRawIpoRecord(validIpo({ gmpRupees: -5000 }), REF_MS).valid).toBe(true);
-    expect(validateRawIpoRecord(validIpo({ gmpRupees: 15000 }), REF_MS).valid).toBe(true);
+  it("validates official listingPrice when present", () => {
+    expect(validateRawIpoRecord(validIpo({ listingPrice: 312.5 }), REF_MS).valid).toBe(true);
+    expect(validateRawIpoRecord(validIpo({ listingPrice: -10 }), REF_MS).valid).toBe(false);
   });
 
   it("rejects subscription values outside 0..100000", () => {

@@ -1,16 +1,13 @@
-import { computeIpoStatus, getInvestorGainDateParams } from "./dates.js";
+import { computeIpoStatus } from "./dates.js";
 import { GeminiFallbackExtractor } from "./geminiFallback.js";
-import { HttpResponseResult, PoliteHttpClient } from "./http.js";
+import { PoliteHttpClient } from "./http.js";
 import {
   hasHtmlTable,
-  parseInvestorGainGmpHtml,
-  parseInvestorGainSubscriptionHtml,
-  parseIpoWatchGmpPageHtml,
+  parseInvestorGainCatalogHtml,
+  parseInvestorGainSubscriptionHtmlWithDebug,
   parseIpoWatchUpcomingHtml
 } from "./parsers/htmlTables.js";
-import { parseInvestorGainJson } from "./parsers/investorgain.js";
 import {
-  extractNseBidDetailCategories,
   parseNseIpoJson,
   parseNseSubscriptionJson
 } from "./parsers/nse.js";
@@ -20,15 +17,27 @@ import {
   filterValidSubscriptionRecords
 } from "./validation.js";
 
+/**
+ * Always-failing or JS-only sources disabled from fetching and logged once under `disabledSources`.
+ */
+export const DISABLED_SOURCES: readonly string[] = [
+  "chittorgarh_list",
+  "chittorgarh_upcoming",
+  "chittorgarh_listed_mainboard",
+  "chittorgarh_listed_sme",
+  "investorgain_listed",
+  "investorgain_prev_month",
+  "nse_upcoming"
+];
+
 export interface SyncPhases {
   runCatalog: boolean;
-  runGmp: boolean;
   runSubscription: boolean;
 }
 
 export const IPOWATCH_UPCOMING_URL = "https://ipowatch.in/upcoming-ipo-list/";
-export const IPOWATCH_GMP_URL = "https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/";
-export const INVESTORGAIN_GMP_HTML_URL = "https://www.investorgain.com/report/live-ipo-gmp/331/";
+export const INVESTORGAIN_CATALOG_HTML_URL =
+  "https://www.investorgain.com/report/live-ipo-gmp/331/";
 export const INVESTORGAIN_SUBSCRIPTION_HTML_URL =
   "https://www.investorgain.com/report/ipo-subscription-live/333/";
 export const NSE_CURRENT_URL = "https://www.nseindia.com/api/ipo-current-issue";
@@ -38,7 +47,7 @@ export const NSE_BID_DETAILS_URL_PREFIX =
 
 interface SourceTask {
   sourceName: string;
-  kind: "catalog" | "gmp" | "subscription";
+  kind: "catalog" | "subscription";
   run: () => Promise<SourceFetchResult>;
 }
 
@@ -109,24 +118,22 @@ function buildIpoWatchUpcomingTask(
   };
 }
 
-function buildIpoWatchGmpOrListedTask(
-  fetchGmpPage: () => Promise<HttpResponseResult>,
+function buildInvestorGainCatalogHtmlTask(
+  client: PoliteHttpClient,
   gemini: GeminiFallbackExtractor,
-  mode: "gmp" | "listed",
-  nowMs: number
+  nowMs: number,
+  log: (line: string) => void = console.log
 ): SourceTask {
-  const sourceName = mode === "gmp" ? "ipowatch_gmp" : "ipowatch_listed";
-  const kind: "catalog" | "gmp" = mode === "gmp" ? "gmp" : "catalog";
-
+  const sourceName = "investorgain_catalog";
   return {
     sourceName,
-    kind,
+    kind: "catalog",
     run: async (): Promise<SourceFetchResult> => {
-      const res = await fetchGmpPage();
+      const res = await client.fetchText(INVESTORGAIN_CATALOG_HTML_URL);
       if (!res.ok || !res.body.trim()) {
         return {
           sourceName,
-          kind,
+          kind: "catalog",
           ok: false,
           httpStatus: res.status,
           ipoRecords: [],
@@ -135,86 +142,7 @@ function buildIpoWatchGmpOrListedTask(
         };
       }
 
-      const parsed = parseIpoWatchGmpPageHtml(
-        res.body,
-        "ipowatch_gmp",
-        "ipowatch_listed",
-        nowMs
-      );
-      const rawRows = mode === "gmp" ? parsed.gmpRecords : parsed.recentListings;
-      let validIpos = filterValidIpoRecords(rawRows, nowMs).valid;
-      let usedGeminiFallback = false;
-
-      // Only invoke Gemini fallback for the main GMP table if cheerio got 0 rows AND page has <table>
-      if (
-        mode === "gmp" &&
-        validIpos.length === 0 &&
-        hasHtmlTable(res.body) &&
-        gemini.isEnabled()
-      ) {
-        const geminiRows = await gemini.extractIpoRecordsFromHtml(
-          res.body,
-          sourceName,
-          "MAINBOARD",
-          nowMs
-        );
-        if (geminiRows.length > 0) {
-          validIpos = geminiRows;
-          usedGeminiFallback = true;
-        }
-      }
-
-      if (validIpos.length === 0) {
-        return {
-          sourceName,
-          kind,
-          ok: false,
-          httpStatus: res.status,
-          ipoRecords: [],
-          subscriptionRecords: [],
-          error: "Parsed 0 valid IPO rows",
-          usedGeminiFallback
-        };
-      }
-
-      return {
-        sourceName,
-        kind,
-        ok: true,
-        httpStatus: res.status,
-        ipoRecords: validIpos,
-        subscriptionRecords: [],
-        usedGeminiFallback
-      };
-    }
-  };
-}
-
-function buildInvestorGainGmpHtmlTask(
-  fetchIgHtmlPage: () => Promise<HttpResponseResult>,
-  gemini: GeminiFallbackExtractor,
-  kind: "catalog" | "gmp",
-  nowMs: number
-): SourceTask {
-  const sourceName = "investorgain_gmp_html";
-  return {
-    sourceName,
-    kind,
-    run: async (): Promise<SourceFetchResult> => {
-      const res = await fetchIgHtmlPage();
-      if (!res.ok || !res.body.trim()) {
-        return {
-          sourceName,
-          kind,
-          ok: false,
-          httpStatus: res.status,
-          ipoRecords: [],
-          subscriptionRecords: [],
-          error: res.error ?? `Empty response (HTTP ${res.status})`
-        };
-      }
-
-      const parsed = parseInvestorGainGmpHtml(res.body, sourceName, nowMs);
+      const parsed = parseInvestorGainCatalogHtml(res.body, sourceName, nowMs, log);
       let validIpos = filterValidIpoRecords(parsed.ipoRecords, nowMs).valid;
       const validSubs = filterValidSubscriptionRecords(parsed.subscriptionRecords).valid;
       let usedGeminiFallback = false;
@@ -235,7 +163,7 @@ function buildInvestorGainGmpHtmlTask(
       if (validIpos.length === 0) {
         return {
           sourceName,
-          kind,
+          kind: "catalog",
           ok: false,
           httpStatus: res.status,
           ipoRecords: [],
@@ -247,7 +175,7 @@ function buildInvestorGainGmpHtmlTask(
 
       return {
         sourceName,
-        kind,
+        kind: "catalog",
         ok: true,
         httpStatus: res.status,
         ipoRecords: validIpos,
@@ -282,8 +210,13 @@ function buildInvestorGainSubscriptionHtmlTask(
         };
       }
 
-      const raw = parseInvestorGainSubscriptionHtml(res.body, sourceName, nowMs, log);
-      let valid = filterValidSubscriptionRecords(raw).valid;
+      const parsed = parseInvestorGainSubscriptionHtmlWithDebug(
+        res.body,
+        sourceName,
+        nowMs,
+        log
+      );
+      let valid = filterValidSubscriptionRecords(parsed.records).valid;
       let usedGeminiFallback = false;
 
       // Never call Gemini for a page with zero <table> elements
@@ -309,7 +242,8 @@ function buildInvestorGainSubscriptionHtmlTask(
           ipoRecords: [],
           subscriptionRecords: [],
           error: "Parsed 0 valid subscription rows",
-          usedGeminiFallback
+          usedGeminiFallback,
+          subscriptionDebug: parsed.debug
         };
       }
 
@@ -320,113 +254,75 @@ function buildInvestorGainSubscriptionHtmlTask(
         httpStatus: res.status,
         ipoRecords: [],
         subscriptionRecords: valid,
-        usedGeminiFallback
-      };
-    }
-  };
-}
-
-function buildInvestorGainJsonTask(
-  client: PoliteHttpClient,
-  sourceName: string,
-  kind: "catalog" | "gmp",
-  url: string,
-  nowMs: number
-): SourceTask {
-  return {
-    sourceName,
-    kind,
-    run: async (): Promise<SourceFetchResult> => {
-      const res = await client.fetchText(url, {
-        headers: {
-          Accept: "application/json,text/plain,*/*",
-          Referer: "https://www.investorgain.com/"
-        }
-      });
-      if (!res.ok || !res.body.trim()) {
-        return {
-          sourceName,
-          kind,
-          ok: false,
-          httpStatus: res.status,
-          ipoRecords: [],
-          subscriptionRecords: [],
-          error: res.error ?? `Empty response (HTTP ${res.status})`
-        };
-      }
-
-      const raw = parseInvestorGainJson(res.body, sourceName, nowMs);
-      const valid = filterValidIpoRecords(raw, nowMs).valid;
-      if (valid.length === 0) {
-        return {
-          sourceName,
-          kind,
-          ok: false,
-          httpStatus: res.status,
-          ipoRecords: [],
-          subscriptionRecords: [],
-          error: "Parsed 0 valid rows from InvestorGain JSON"
-        };
-      }
-
-      return {
-        sourceName,
-        kind,
-        ok: true,
-        httpStatus: res.status,
-        ipoRecords: valid,
-        subscriptionRecords: []
+        usedGeminiFallback,
+        subscriptionDebug: parsed.debug
       };
     }
   };
 }
 
 /**
- * Diagnostic probe for NSE's category-wise bid details endpoint:
+ * Diagnostic sample for NSE's category-wise bid details endpoint:
  *   GET https://www.nseindia.com/api/ipo-bid-details?symbol=<SYMBOL>
- * Uses the exact same NSE warm-up and headers as `nse_current` and logs HTTP status + category names.
+ * Fetches ONE live symbol per run and logs HTTP status, content-type, JSON top-level keys,
+ * and the first 600 characters of the public response body (never logs cookies).
  */
 export async function probeNseBidDetailsForLiveIpos(
   client: PoliteHttpClient,
   targets: LiveNseSymbolTarget[],
   log: (line: string) => void = console.log
 ): Promise<void> {
-  const uniqueBySymbol = new Map<string, LiveNseSymbolTarget>();
+  let firstTarget: LiveNseSymbolTarget | undefined;
   for (const target of targets) {
     const sym = target.symbol.trim().toUpperCase();
-    if (!sym || uniqueBySymbol.has(sym)) continue;
-    uniqueBySymbol.set(sym, { symbol: sym, companyName: target.companyName });
+    if (!sym) continue;
+    firstTarget = { symbol: sym, companyName: target.companyName };
+    break;
   }
 
-  for (const target of uniqueBySymbol.values()) {
-    const url = `${NSE_BID_DETAILS_URL_PREFIX}${encodeURIComponent(target.symbol)}`;
-    try {
-      const res = await client.fetchNseJson(url);
-      const categories = res.ok ? extractNseBidDetailCategories(res.body) : [];
-      log(
-        JSON.stringify({
-          event: "nse_bid_details_probe",
-          symbol: target.symbol,
-          companyName: target.companyName,
-          httpStatus: res.status,
-          ok: res.ok,
-          categories
-        })
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      log(
-        JSON.stringify({
-          event: "nse_bid_details_probe",
-          symbol: target.symbol,
-          companyName: target.companyName,
-          httpStatus: 0,
-          ok: false,
-          categories: [],
-          error: message.slice(0, 80)
-        })
-      );
+  if (!firstTarget) return;
+
+  const url = `${NSE_BID_DETAILS_URL_PREFIX}${encodeURIComponent(firstTarget.symbol)}`;
+  try {
+    const res = await client.fetchNseJson(url);
+    let topLevelKeys: string[] = [];
+    if (res.body.trim()) {
+      try {
+        const parsed: unknown = JSON.parse(res.body);
+        if (Array.isArray(parsed)) {
+          topLevelKeys = ["[array]"];
+        } else if (parsed && typeof parsed === "object") {
+          topLevelKeys = Object.keys(parsed as Record<string, unknown>);
+        }
+      } catch {
+        topLevelKeys = [];
+      }
     }
+    log(
+      JSON.stringify({
+        event: "nse_bid_details_sample",
+        symbol: firstTarget.symbol,
+        companyName: firstTarget.companyName,
+        httpStatus: res.status,
+        contentType: res.contentType,
+        topLevelKeys,
+        bodySample: res.body.slice(0, 600)
+      })
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log(
+      JSON.stringify({
+        event: "nse_bid_details_sample",
+        symbol: firstTarget.symbol,
+        companyName: firstTarget.companyName,
+        httpStatus: 0,
+        contentType: "",
+        topLevelKeys: [],
+        bodySample: "",
+        error: message.slice(0, 80)
+      })
+    );
   }
 }
 
@@ -525,84 +421,24 @@ export async function fetchAllEnabledSources(
   log: (line: string) => void = console.log,
   liveNseSymbols: LiveNseSymbolTarget[] = []
 ): Promise<SourceFetchResult[]> {
-  const ig = getInvestorGainDateParams(nowMs);
-  const ts = Math.floor(nowMs / 1000);
   const tasks: SourceTask[] = [];
 
-  // Deduplicate single HTTP fetch when a page serves both catalog and GMP phases in one run
-  let ipoWatchGmpPagePromise: Promise<HttpResponseResult> | null = null;
-  const fetchIpoWatchGmpPage = (): Promise<HttpResponseResult> => {
-    if (!ipoWatchGmpPagePromise) {
-      ipoWatchGmpPagePromise = client.fetchText(IPOWATCH_GMP_URL);
-    }
-    return ipoWatchGmpPagePromise;
-  };
-
-  let igGmpHtmlPagePromise: Promise<HttpResponseResult> | null = null;
-  const fetchIgGmpHtmlPage = (): Promise<HttpResponseResult> => {
-    if (!igGmpHtmlPagePromise) {
-      igGmpHtmlPagePromise = client.fetchText(INVESTORGAIN_GMP_HTML_URL);
-    }
-    return igGmpHtmlPagePromise;
-  };
-
   if (phases.runCatalog) {
-    // Note: Chittorgarh catalog pages (chittorgarh_list, chittorgarh_upcoming,
-    // chittorgarh_listed_mainboard, chittorgarh_listed_sme) are disabled because they
-    // render via Next.js with zero static <table> elements.
+    // Always-failing sources are disabled and listed once under DISABLED_SOURCES.
+    // IPOWatch GMP source is removed completely.
     tasks.push(
-      // C) InvestorGain GMP HTML table used as a CATALOG source too (has open, close, BoA Dt, listing)
-      buildInvestorGainGmpHtmlTask(fetchIgGmpHtmlPage, gemini, "catalog", nowMs),
-      // InvestorGain listed & previous month JSON archive
-      buildInvestorGainJsonTask(
-        client,
-        "investorgain_listed",
-        "catalog",
-        `https://webnodejs.investorgain.com/cloud/report/data-read/377/1/${ig.mm}/${ig.yyyy}/${ig.fy}/0/all?search=&v=1&_ts=${ts}`,
-        nowMs
-      ),
-      buildInvestorGainJsonTask(
-        client,
-        "investorgain_prev_month",
-        "catalog",
-        `https://webnodejs.investorgain.com/cloud/report/data-read/331/1/${ig.prevMm}/${ig.prevYyyy}/${ig.prevFy}/0/all?search=&v=1&_ts=${ts}`,
-        nowMs
-      ),
-      // A) IPOWatch upcoming (Table 0 Mainboard + Table 1 SME)
+      // InvestorGain page 331 read strictly for dates, lot, price, issue size, and official listing price (GMP column ignored)
+      buildInvestorGainCatalogHtmlTask(client, gemini, nowMs, log),
+      // IPOWatch upcoming (Table 0 Mainboard + Table 1 SME)
       buildIpoWatchUpcomingTask(client, gemini, nowMs),
-      // B) IPOWatch recent listings (Table 1 of GMP page, last 14 days — replaces old ipo-performance-tracker)
-      buildIpoWatchGmpOrListedTask(fetchIpoWatchGmpPage, gemini, "listed", nowMs),
-      // E) NSE current & upcoming (after existing warmup with Referer .../all-upcoming-issues-ipo)
-      buildNseTask(client, "nse_current", "catalog", NSE_CURRENT_URL, nowMs, log),
-      buildNseTask(client, "nse_upcoming", "catalog", NSE_UPCOMING_URL, nowMs, log)
+      // NSE current (after warmup with Referer .../all-upcoming-issues-ipo)
+      buildNseTask(client, "nse_current", "catalog", NSE_CURRENT_URL, nowMs, log)
     );
-  }
-
-  if (phases.runGmp) {
-    tasks.push(
-      buildInvestorGainJsonTask(
-        client,
-        "investorgain_gmp",
-        "gmp",
-        `https://webnodejs.investorgain.com/cloud/report/data-read/331/1/${ig.mm}/${ig.yyyy}/${ig.fy}/0/all?search=&v=1&_ts=${ts}`,
-        nowMs
-      ),
-      // B) IPOWatch GMP (Table 0 of GMP page)
-      buildIpoWatchGmpOrListedTask(fetchIpoWatchGmpPage, gemini, "gmp", nowMs)
-    );
-
-    // Avoid duplicating investorgain_gmp_html when it already ran in the catalog phase above
-    if (!phases.runCatalog) {
-      tasks.push(
-        buildInvestorGainGmpHtmlTask(fetchIgGmpHtmlPage, gemini, "gmp", nowMs)
-      );
-    }
   }
 
   if (phases.runSubscription) {
     // Primary: InvestorGain live subscription HTML table (report 333).
     // Secondary: NSE current issue subscription.
-    // Note: ipowatch_subscription is removed because its page has zero tables.
     tasks.push(
       buildInvestorGainSubscriptionHtmlTask(client, gemini, nowMs, log),
       buildNseTask(client, "nse_subscription", "subscription", NSE_CURRENT_URL, nowMs, log)

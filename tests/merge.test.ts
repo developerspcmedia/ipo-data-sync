@@ -38,7 +38,9 @@ import type { PoliteHttpClient } from "../src/http.js";
 import {
   DISABLED_SOURCES,
   fetchAllEnabledSources,
-  probeNseBidDetailsForLiveIpos
+  fetchNseBidDetailsForLiveIpos,
+  getRememberedNseSmeSeries,
+  resetRememberedNseSmeSeries
 } from "../src/sources.js";
 import {
   CATALOG_STALE_WINDOW_MS,
@@ -925,8 +927,7 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
             {
               companyName: "Alpha Solar Ltd",
               boardType: "MAINBOARD",
-              source: "nse_subscription",
-              isAuthoritative: true,
+              source: "investorgain_subscription",
               qibSubX: 4.5,
               bNiiSubX: 8.2,
               sNiiSubX: 5.1,
@@ -1016,6 +1017,12 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
         closeDate: istDateOffset(1),
         priceLow: 200,
         priceHigh: 210,
+        qibSubX: 1.2,
+        bNiiSubX: 0,
+        sNiiSubX: 0,
+        niiSubX: 0,
+        retailSubX: 1.8,
+        employeeSubX: 0,
         totalSubX: 1.5,
         subUpdatedAtMs: NOW_MS - 3_600_000,
         sources: ["investorgain_catalog"]
@@ -1402,8 +1409,7 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
         {
           companyName: "Live Sub Limited",
           boardType: "MAINBOARD",
-          source: "nse_subscription",
-          isAuthoritative: true,
+          source: "investorgain_subscription",
           qibSubX: 12.4,
           retailSubX: 6.2,
           totalSubX: 9.1,
@@ -1483,6 +1489,7 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
     const store = new InMemorySyncStore();
     const existingItem = makeExistingItem({
       sources: ["investorgain_subscription"],
+      subscriptionScope: "COMBINED",
       lastSeenAtMs: NOW_MS - 3_600_000 // 1h old (< 12h refresh threshold)
     });
     store.bundle = {
@@ -2063,8 +2070,8 @@ describe("Catalog trigger rules, lastCatalogRunAt persistence, RUN_MODE env, and
   });
 });
 
-describe("InvestorGain primary subscription merge, NSE >10% conflict, and summary logging", () => {
-  it("prefers NSE over InvestorGain, logs merge_conflict only when differing by >10%, never overwrites non-zero with 0/null, and stores InvestorGain subUpdatedAtMs", async () => {
+describe("InvestorGain primary Mainboard subscription merge, nseSubscription isolation, and NSE bid-details fetching", () => {
+  it("keeps InvestorGain headline on Mainboard, stores NSE in nseSubscription (NSE_ONLY), logs informational merge_conflict >10%, never overwrites non-zero with 0, and preserves IG subUpdatedAtMs", async () => {
     const parsedIgTs = istDateToUtcMs(2026, 11, 27)! + (17 * 60 + 55) * 60 * 1000;
     const baseFoodlink = makeExistingItem({
       id: "foodlink-f-b-holdings-mainboard",
@@ -2082,6 +2089,7 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
       retailSubX: 0,
       totalSubX: 0,
       subUpdatedAtMs: 0,
+      subTotalSource: "investorgain_subscription",
       nseSymbol: "FOODLINK"
     });
     const baseAirpro = makeExistingItem({
@@ -2089,6 +2097,7 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
       companyName: "Airpro Technology Ltd",
       normalizedKey: "airpro technology",
       boardType: "SME",
+      smeExchange: "NSE_SME",
       status: "LIVE",
       openDate: istDateOffset(0),
       closeDate: istDateOffset(4), // 01 Dec 2026 -> LIVE on 29 Nov 2026
@@ -2107,13 +2116,13 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
       version: 1,
       updatedAt: "SERVER_TIMESTAMP",
       lastSuccessAt: new Date(NOW_MS - 1_800_000).toISOString(),
-      sourcesOk: ["investorgain_gmp_html"],
+      sourcesOk: ["investorgain_catalog"],
       sourcesFailed: [],
       ipos: [baseFoodlink, baseAirpro]
     };
 
     const logs: string[] = [];
-    let capturedLiveSymbols: Array<{ symbol: string; companyName: string }> = [];
+    let capturedLiveSymbols: Array<{ symbol: string; companyName: string; boardType?: string }> = [];
 
     // Run in "subscription" mode on Sunday night (must still run regardless of day/time)
     const sundayNightIst = istDateToUtcMs(2026, 11, 29)! + 22 * 60 * 60 * 1000;
@@ -2140,7 +2149,7 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
                 boardType: "MAINBOARD",
                 source: "investorgain_subscription",
                 totalSubX: 1.49,
-                qibSubX: 0, // must NOT overwrite existing 2.5
+                qibSubX: 0, // must NOT overwrite existing same-source 2.5
                 sNiiSubX: 1.0,
                 bNiiSubX: 0.61,
                 niiSubX: 0.74,
@@ -2150,6 +2159,7 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
               {
                 companyName: "Airpro Technology",
                 boardType: "SME",
+                smeExchange: "NSE_SME",
                 source: "investorgain_subscription",
                 totalSubX: 0.8,
                 subUpdatedAtMs: parsedIgTs
@@ -2164,7 +2174,7 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
             ]
           },
           {
-            sourceName: "nse_subscription",
+            sourceName: "nse_bid_details",
             kind: "subscription",
             ok: true,
             ipoRecords: [],
@@ -2172,15 +2182,13 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
               {
                 companyName: "Foodlink F&B Holdings Limited",
                 boardType: "MAINBOARD",
-                source: "nse_subscription",
+                source: "nse_bid_details",
                 isAuthoritative: true,
                 nseSymbol: "FOODLINK",
-                // Differs from IG 1.49 by +20.8% (>10%) -> prefer NSE 1.80 & log conflict
+                // Mainboard NSE goes ONLY into nseSubscription (scope: NSE_ONLY), NEVER headline
                 totalSubX: 1.8,
-                // Differs from IG 4.09 by +2.7% (<=10%) -> prefer NSE 4.20, NO conflict
                 retailSubX: 4.2,
-                // NSE reports 0 while IG has 0.74 -> must NOT overwrite IG 0.74 with 0
-                niiSubX: 0,
+                niiSubX: 0.7,
                 subUpdatedAtMs: parsedIgTs
               }
             ]
@@ -2191,34 +2199,48 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
 
     expect(summary.wroteBundle).toBe(true);
     expect(capturedLiveSymbols).toEqual([
-      { symbol: "FOODLINK", companyName: "Foodlink F&B Holdings Ltd" }
+      { symbol: "FOODLINK", companyName: "Foodlink F&B Holdings Ltd", boardType: "MAINBOARD" }
     ]);
 
     const foodlink = store.bundle!.ipos.find((i) => i.id === "foodlink-f-b-holdings-mainboard")!;
-    expect(foodlink.totalSubX).toBe(1.8); // NSE preferred
-    expect(foodlink.retailSubX).toBe(4.2); // NSE preferred (<=10% diff, no conflict)
-    expect(foodlink.qibSubX).toBe(2.5); // Existing 2.5 never overwritten with 0
-    expect(foodlink.sNiiSubX).toBe(1.0); // From InvestorGain
-    expect(foodlink.bNiiSubX).toBe(0.61); // From InvestorGain
-    expect(foodlink.niiSubX).toBe(0.74); // From InvestorGain (not overwritten by NSE 0)
-    expect(foodlink.subUpdatedAtMs).toBe(parsedIgTs); // Parsed timestamp, not sundayNightIst
+    // Headline stays 100% InvestorGain (combined)
+    expect(foodlink.totalSubX).toBe(1.49);
+    expect(foodlink.retailSubX).toBe(4.09);
+    expect(foodlink.qibSubX).toBe(2.5); // Existing same-source 2.5 never overwritten with 0
+    expect(foodlink.sNiiSubX).toBe(1.0);
+    expect(foodlink.bNiiSubX).toBe(0.61);
+    expect(foodlink.niiSubX).toBe(0.74);
+    expect(foodlink.subUpdatedAtMs).toBe(parsedIgTs);
+    expect(foodlink.subscriptionScope).toBe("COMBINED");
+    // NSE values live ONLY in nseSubscription with scope NSE_ONLY
+    expect(foodlink.nseSubscription).toEqual({
+      totalSubX: 1.8,
+      qibSubX: 0,
+      bNiiSubX: 0,
+      sNiiSubX: 0,
+      niiSubX: 0.7,
+      retailSubX: 4.2,
+      updatedAtMs: parsedIgTs,
+      scope: "NSE_ONLY"
+    });
 
     const airpro = store.bundle!.ipos.find((i) => i.id === "airpro-technology-sme")!;
     expect(airpro.totalSubX).toBe(0.8);
+    expect(airpro.subscriptionScope).toBe("COMPLETE");
     expect(airpro.subUpdatedAtMs).toBe(parsedIgTs);
 
     // Unmatched row recorded under droppedByReason.noCatalogMatch
     expect(summary.selectionStats?.droppedByReason.noCatalogMatch).toBe(1);
 
-    // Exactly ONE merge_conflict logged (totalSubX >10% diff; retailSubX <=10% diff does NOT log)
+    // Informational merge_conflict logged (>10% diff on totalSubX), with IG chosen
     const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
     const conflictLogs = parsedLogs.filter((l) => l.event === "merge_conflict");
     expect(conflictLogs).toHaveLength(1);
     expect(conflictLogs[0]).toMatchObject({
       event: "merge_conflict",
       field: "totalSubX",
-      chosen: "1.8",
-      chosenSource: "nse_subscription"
+      chosen: "1.49",
+      chosenSource: "investorgain_subscription"
     });
 
     // Per-run subscription_summary log has rowsParsed, rowsMatched, and all 6 coverage counts
@@ -2260,98 +2282,176 @@ describe("InvestorGain primary subscription merge, NSE >10% conflict, and summar
     expect(resolvePhasesForRun("subscription", sun1400 - 10 * 60_000, sun1400, { storedIpoCount: 15 }).runSubscription).toBe(true);
   });
 
-  it("probes 3 GET /api/ipo-bid-details variants for ONE live NSE symbol, logs 300-char bodySample (no cookies), and parses JSON category rows when available", async () => {
-    const requestedUrls: string[] = [];
+  it("fetches NSE ipo-bid-details with series=EQ for Mainboard, tries SM -> SME -> EQ for SME (remembering working series + logging 200-char attempt once per run), logs nse_bid_details_parsed on success and nse_bid_details_sample ONLY on failure", async () => {
+    resetRememberedNseSmeSeries();
+    const calls: Array<{ url: string; referer?: string }> = [];
     const logs: string[] = [];
-    const longPayload = JSON.stringify({
-      dataList: [
-        { category: "Qualified Institutional Buyers (QIBs)", noOfTime: "1.00" },
-        { category: "Non Institutional Investors", noOfTime: "0.74" },
-        { category: "Retail Individual Investors (RIIs)", noOfTime: "4.09" },
-        { category: "Total", noOfTime: "1.49" }
+
+    const matangiBody = JSON.stringify({
+      data: [
+        { category: "Category", noOfSharesOffered: "Offered", noOfTime: "Times", noOfsharesBid: "Bid", srNo: "Sr. No." },
+        { category: "Qualified Institutional Buyers(QIBs)", noOfSharesOffered: "1455397.0", noOfTime: "3.5090040848017203", noOfsharesBid: "5107000.0", srNo: "1" },
+        { category: "Non Institutional Investors", noOfSharesOffered: "1091548.0", noOfTime: "9.758697265356602", noOfsharesBid: "10652087.0", srNo: "2" },
+        { category: "Bid amount of more than Rs. 10 Lakhs", noOfSharesOffered: "727699.0", noOfTime: "8.09206403737804", noOfsharesBid: "5888587.0", srNo: "2.1" },
+        { category: "Bid amount of Rs. 2 Lakhs to Rs. 10 Lakhs", noOfSharesOffered: "363849.0", noOfTime: "13.091963721313729", noOfsharesBid: "4763500.0", srNo: "2.2" },
+        { category: "Retail Individual Investors(RIIs)", noOfSharesOffered: "2546946.0", noOfTime: "7.123493784320516", noOfsharesBid: "18143160.0", srNo: "3" },
+        { category: "Total", noOfSharesOffered: "5093891.0", noOfTime: "6.65547162277324", noOfsharesBid: "3.3902247E7", srNo: null }
       ],
-      updateTime: "27-Nov-2026 17:55",
-      padding: "x".repeat(500)
+      updateTime: "Updated as on 02-Dec-2026 10:20:11 hrs"
+    });
+
+    const smeBody = JSON.stringify({
+      data: [
+        { category: "Category", noOfSharesOffered: "Offered", noOfTime: "Times", noOfsharesBid: "Bid", srNo: "Sr. No." },
+        { category: "Non Institutional Investors", noOfSharesOffered: "500000.0", noOfTime: "4.20", noOfsharesBid: "2100000.0", srNo: "2" },
+        { category: "Retail Individual Investors(RIIs)", noOfSharesOffered: "500000.0", noOfTime: "6.80", noOfsharesBid: "3400000.0", srNo: "3" },
+        { category: "Total", noOfSharesOffered: "1000000.0", noOfTime: "5.50", noOfsharesBid: "5500000.0", srNo: null }
+      ],
+      updateTime: "Updated as on 02-Dec-2026 10:35:00 hrs",
+      padding: "p".repeat(300)
     });
 
     const stubClient = {
-      fetchNseJson: async (url: string) => {
-        requestedUrls.push(url);
-        if (url.includes("series=EQ&type=Active")) {
-          return {
-            ok: true,
-            status: 200,
-            contentType: "application/json; charset=utf-8",
-            body: longPayload
-          };
+      fetchNseJson: async (url: string, referer?: string) => {
+        calls.push({ url, referer });
+        if (url.includes("symbol=MATANGI&series=EQ")) {
+          return { ok: true, status: 200, contentType: "application/json", body: matangiBody };
         }
-        return {
-          ok: true,
-          status: 200,
-          contentType: "text/html; charset=utf-8",
-          body: "<html><body>missing params</body></html>"
-        };
+        if (url.endsWith("symbol=AJPACK&series=SM")) {
+          return { ok: true, status: 200, contentType: "application/json", body: JSON.stringify({ data: [], msg: "no sm" }) + "x".repeat(250) };
+        }
+        if (url.endsWith("symbol=AJPACK&series=SME")) {
+          return { ok: true, status: 200, contentType: "application/json", body: smeBody };
+        }
+        if (url.endsWith("symbol=NEXTSME&series=SME")) {
+          return { ok: true, status: 200, contentType: "application/json", body: smeBody };
+        }
+        return { ok: true, status: 200, contentType: "text/html", body: "<html>missing params</html>" };
       }
     } as unknown as PoliteHttpClient;
 
-    const parsedRecords = await probeNseBidDetailsForLiveIpos(
+    const records = await fetchNseBidDetailsForLiveIpos(
       stubClient,
       [
-        { symbol: "FOODLINK", companyName: "Foodlink F&B Holdings (India) Limited", boardType: "MAINBOARD" },
-        { symbol: "SECONDIPO", companyName: "Second Live IPO Ltd", boardType: "MAINBOARD" } // must NOT be fetched (ONE live symbol only)
+        { symbol: "MATANGI", companyName: "Matangi Rubber Limited", boardType: "MAINBOARD" },
+        { symbol: "AJPACK", companyName: "Ajpack Packaging Limited", boardType: "SME", smeExchange: "NSE_SME" },
+        { symbol: "NEXTSME", companyName: "Next SME Limited", boardType: "SME", smeExchange: "NSE_SME" },
+        { symbol: "BSESMECO", companyName: "BSE Only SME", boardType: "SME", smeExchange: "BSE_SME" } // skipped
       ],
       (line) => logs.push(line),
       NOW_MS
     );
 
-    expect(requestedUrls).toEqual([
-      "https://www.nseindia.com/api/ipo-bid-details?symbol=FOODLINK&series=EQ",
-      "https://www.nseindia.com/api/ipo-bid-details?symbol=FOODLINK&series=SME",
-      "https://www.nseindia.com/api/ipo-bid-details?symbol=FOODLINK&series=EQ&type=Active"
+    // 1. Exact URLs & Referer headers; BSE_SME skipped; NEXTSME reused remembered "SME" first!
+    expect(calls).toEqual([
+      {
+        url: "https://www.nseindia.com/api/ipo-bid-details?symbol=MATANGI&series=EQ",
+        referer: "https://www.nseindia.com/market-data/issue-information?symbol=MATANGI&series=EQ&type=Active"
+      },
+      {
+        url: "https://www.nseindia.com/api/ipo-bid-details?symbol=AJPACK&series=SM",
+        referer: "https://www.nseindia.com/market-data/issue-information?symbol=AJPACK&series=SM&type=Active"
+      },
+      {
+        url: "https://www.nseindia.com/api/ipo-bid-details?symbol=AJPACK&series=SME",
+        referer: "https://www.nseindia.com/market-data/issue-information?symbol=AJPACK&series=SME&type=Active"
+      },
+      {
+        url: "https://www.nseindia.com/api/ipo-bid-details?symbol=NEXTSME&series=SME",
+        referer: "https://www.nseindia.com/market-data/issue-information?symbol=NEXTSME&series=SME&type=Active"
+      }
     ]);
-    expect(logs).toHaveLength(3);
-    const activeProbe = JSON.parse(logs[2]);
-    expect(activeProbe).toEqual({
-      event: "nse_bid_details_probe",
-      symbol: "FOODLINK",
-      companyName: "Foodlink F&B Holdings (India) Limited",
-      variant: "series=EQ&type=Active",
-      httpStatus: 200,
-      contentType: "application/json; charset=utf-8",
-      topLevelKeys: ["dataList", "updateTime", "padding"],
-      bodySample: longPayload.slice(0, 300),
-      parsedCategories: true
+    expect(getRememberedNseSmeSeries()).toBe("SME");
+
+    expect(records).toHaveLength(3);
+    expect(records[0]).toMatchObject({
+      nseSymbol: "MATANGI",
+      boardType: "MAINBOARD",
+      qibSubX: 3.51,
+      niiSubX: 9.76,
+      bNiiSubX: 8.09,
+      sNiiSubX: 13.09,
+      retailSubX: 7.12,
+      totalSubX: 6.66
     });
-    expect(activeProbe.bodySample.length).toBe(300);
-    expect(JSON.stringify(activeProbe).toLowerCase()).not.toContain("cookie");
-    expect(parsedRecords).toHaveLength(1);
-    expect(parsedRecords[0]).toMatchObject({
-      source: "nse_bid_details",
-      nseSymbol: "FOODLINK",
-      qibSubX: 1.0,
-      niiSubX: 0.74,
-      retailSubX: 4.09,
-      totalSubX: 1.49
+    expect(records[1]).toMatchObject({
+      nseSymbol: "AJPACK",
+      boardType: "SME",
+      smeExchange: "NSE_SME",
+      niiSubX: 4.2,
+      retailSubX: 6.8,
+      totalSubX: 5.5
     });
 
-    // When all 3 variants return HTML "missing params", probe returns [] (keeps source disabled)
-    const htmlLogs: string[] = [];
-    const htmlOnlyClient = {
-      fetchNseJson: async () => ({
-        ok: true,
-        status: 200,
-        contentType: "text/html",
-        body: "<html><body>missing params</body></html>"
-      })
+    const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    // SME attempt logs happened ONLY for AJPACK (once per run), each bodySample <= 200 chars, no cookies
+    const smeAttempts = parsedLogs.filter((l) => l.event === "nse_bid_details_sme_attempt");
+    expect(smeAttempts).toHaveLength(2);
+    expect(smeAttempts[0]).toMatchObject({ symbol: "AJPACK", series: "SM", httpStatus: 200 });
+    expect(String(smeAttempts[0].bodySample).length).toBeLessThanOrEqual(200);
+    expect(smeAttempts[1]).toMatchObject({ symbol: "AJPACK", series: "SME", httpStatus: 200 });
+    expect(String(smeAttempts[1].bodySample).length).toBeLessThanOrEqual(200);
+
+    // nse_bid_details_parsed logged for each succeeded IPO
+    const parsedEvents = parsedLogs.filter((l) => l.event === "nse_bid_details_parsed");
+    expect(parsedEvents).toHaveLength(3);
+    expect(parsedEvents[0]).toMatchObject({
+      event: "nse_bid_details_parsed",
+      symbol: "MATANGI",
+      series: "EQ",
+      totalSubX: 6.66,
+      qibSubX: 3.51,
+      niiSubX: 9.76,
+      bNiiSubX: 8.09,
+      sNiiSubX: 13.09,
+      retailSubX: 7.12
+    });
+
+    // On success, nse_bid_details_sample must NEVER be logged
+    expect(parsedLogs.filter((l) => l.event === "nse_bid_details_sample")).toHaveLength(0);
+    expect(logs.join("\n").toLowerCase()).not.toContain("cookie");
+
+    // Verify full SM -> SME -> EQ fallback order AND nse_bid_details_sample logged ONLY on failure
+    resetRememberedNseSmeSeries();
+    const fallbackSeries: string[] = [];
+    const fallbackLogs: string[] = [];
+    const eqFallbackClient = {
+      fetchNseJson: async (url: string) => {
+        const m = url.match(/series=([A-Z]+)/);
+        if (m) fallbackSeries.push(m[1]);
+        if (url.includes("symbol=FALLBACKSME&series=EQ")) {
+          return { ok: true, status: 200, contentType: "application/json", body: smeBody };
+        }
+        return { ok: true, status: 200, contentType: "text/html", body: "<html><body>bad series</body></html>" };
+      }
     } as unknown as PoliteHttpClient;
-    const htmlOnlyRecords = await probeNseBidDetailsForLiveIpos(
-      htmlOnlyClient,
-      [{ symbol: "FOODLINK", companyName: "Foodlink F&B Holdings (India) Limited" }],
-      (line) => htmlLogs.push(line),
+
+    const eqRes = await fetchNseBidDetailsForLiveIpos(
+      eqFallbackClient,
+      [
+        { symbol: "FALLBACKSME", companyName: "Fallback SME Ltd", boardType: "SME", smeExchange: "NSE_SME" },
+        { symbol: "FAILINGMAIN", companyName: "Failing Mainboard Ltd", boardType: "MAINBOARD" }
+      ],
+      (line) => fallbackLogs.push(line),
       NOW_MS
     );
-    expect(htmlLogs).toHaveLength(3);
-    expect(htmlOnlyRecords).toEqual([]);
+
+    expect(fallbackSeries).toEqual(["SM", "SME", "EQ", "EQ"]);
+    expect(getRememberedNseSmeSeries()).toBe("EQ");
+    expect(eqRes).toHaveLength(1);
+    expect(eqRes[0].nseSymbol).toBe("FALLBACKSME");
+
+    const fbParsed = fallbackLogs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    const sampleEvents = fbParsed.filter((l) => l.event === "nse_bid_details_sample");
+    expect(sampleEvents).toHaveLength(1);
+    expect(sampleEvents[0]).toMatchObject({
+      event: "nse_bid_details_sample",
+      symbol: "FAILINGMAIN",
+      series: "EQ",
+      httpStatus: 200
+    });
+    expect(fallbackLogs.join("\n").toLowerCase()).not.toContain("cookie");
+    resetRememberedNseSmeSeries();
   });
 });
 
@@ -3790,9 +3890,10 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
     expect(merged.ipos[0].lotSize).toBe(225);
   });
 
-  it("Matangi Rubber subscription consistency: rejects NSE 5.23 outside category bounds [8.47, 11.42], chooses IG 9.68 with IG timestamp, and logs subscriptionInconsistent with both candidates", async () => {
-    const dec1RunMs = istDateToUtcMs(2026, 12, 1)! + 17 * 60 * 60 * 1000;
-    const igTs = parseOrdinalIstTimestampMs("1st Dec 17:55", dec1RunMs)!;
+  it("Mainboard keeps InvestorGain total (9.68 stays), stores NSE 6.66 ONLY in nseSubscription (scope: NSE_ONLY), leaves headline unknown if IG missing, and enforces single-source sanity & cumulative non-drop", async () => {
+    const dec2RunMs = istDateToUtcMs(2026, 12, 2)! + 10 * 60 * 60 * 1000 + 30 * 60 * 1000;
+    const igTs = parseOrdinalIstTimestampMs("2nd Dec 10:15", dec2RunMs)!;
+    const nseTs = Date.UTC(2026, 11, 2, 4, 50, 11); // 02-Dec-2026 10:20:11 IST
 
     const baseMatangi = makeExistingItem({
       id: "matangi-rubber-mainboard",
@@ -3815,24 +3916,47 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
       employeeSubX: 0,
       totalSubX: 0,
       subUpdatedAtMs: 0,
+      nseSymbol: "MATANGI",
       sources: ["investorgain_catalog", "ipowatch_upcoming"]
+    });
+
+    const baseNoIgMainboard = makeExistingItem({
+      id: "nse-only-mainboard",
+      companyName: "NSE Only Mainboard Limited",
+      normalizedKey: "nse only mainboard",
+      boardType: "MAINBOARD",
+      status: "LIVE",
+      openDate: "01 Dec 2026",
+      closeDate: "03 Dec 2026",
+      allotmentDate: "04 Dec 2026",
+      listingDate: "08 Dec 2026",
+      qibSubX: 0,
+      sNiiSubX: 0,
+      bNiiSubX: 0,
+      niiSubX: 0,
+      retailSubX: 0,
+      employeeSubX: 0,
+      totalSubX: 0,
+      subUpdatedAtMs: 0,
+      nseSymbol: "NSEONLY",
+      sources: ["nse_current"]
     });
 
     const store = new InMemorySyncStore();
     store.bundle = {
       version: 1,
       updatedAt: "INIT",
-      lastSuccessAt: new Date(dec1RunMs - 600_000).toISOString(),
+      lastSuccessAt: new Date(dec2RunMs - 600_000).toISOString(),
       sourcesOk: ["investorgain_catalog"],
       sourcesFailed: [],
-      ipos: [baseMatangi]
+      ipos: [baseMatangi, baseNoIgMainboard]
     };
 
     const logs: string[] = [];
     const summary = await runSyncPipeline({
       store,
       runMode: "subscription",
-      nowMs: dec1RunMs,
+      nowMs: dec2RunMs,
       log: (line) => logs.push(line),
       fetchSources: async () => [
         {
@@ -3857,7 +3981,7 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
           ]
         },
         {
-          sourceName: "nse_subscription",
+          sourceName: "nse_bid_details",
           kind: "subscription",
           ok: true,
           ipoRecords: [],
@@ -3865,12 +3989,30 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
             {
               companyName: "Matangi Rubber Limited",
               boardType: "MAINBOARD",
-              source: "nse_subscription",
+              source: "nse_bid_details",
               isAuthoritative: true,
               nseSymbol: "MATANGI",
-              totalSubX: 5.23,
-              subUpdatedAtMs: dec1RunMs,
-              hasExplicitTimestamp: false
+              qibSubX: 3.51,
+              niiSubX: 9.76,
+              bNiiSubX: 8.09,
+              sNiiSubX: 13.09,
+              retailSubX: 7.12,
+              totalSubX: 6.66,
+              subUpdatedAtMs: nseTs,
+              hasExplicitTimestamp: true
+            },
+            {
+              companyName: "NSE Only Mainboard Limited",
+              boardType: "MAINBOARD",
+              source: "nse_bid_details",
+              isAuthoritative: true,
+              nseSymbol: "NSEONLY",
+              qibSubX: 2.1,
+              niiSubX: 4.5,
+              retailSubX: 3.2,
+              totalSubX: 3.1,
+              subUpdatedAtMs: nseTs,
+              hasExplicitTimestamp: true
             }
           ]
         }
@@ -3879,6 +4021,7 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
 
     expect(summary.wroteBundle).toBe(true);
     const matangi = store.bundle!.ipos.find((i) => i.id === "matangi-rubber-mainboard")!;
+    // Headline stays 9.68 from InvestorGain (never replaced by NSE 6.66)
     expect(matangi.totalSubX).toBe(9.68);
     expect(matangi.qibSubX).toBe(10.52);
     expect(matangi.sNiiSubX).toBe(14.11);
@@ -3886,81 +4029,290 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
     expect(matangi.niiSubX).toBe(11.42);
     expect(matangi.retailSubX).toBe(8.47);
     expect(matangi.subUpdatedAtMs).toBe(igTs);
-
-    const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
-    const inconsistentLog = parsedLogs.find((e) => e.event === "subscriptionInconsistent");
-    expect(inconsistentLog).toMatchObject({
-      event: "subscriptionInconsistent",
-      id: "matangi-rubber-mainboard",
-      rejectedSource: "nse_subscription",
-      rejectedTotalSubX: 5.23
+    expect(matangi.subscriptionScope).toBe("COMBINED");
+    // NSE goes ONLY into nseSubscription with scope "NSE_ONLY"
+    expect(matangi.nseSubscription).toEqual({
+      totalSubX: 6.66,
+      qibSubX: 3.51,
+      bNiiSubX: 8.09,
+      sNiiSubX: 13.09,
+      niiSubX: 9.76,
+      retailSubX: 7.12,
+      updatedAtMs: nseTs,
+      scope: "NSE_ONLY"
     });
-    expect(inconsistentLog?.candidates).toEqual(
-      expect.arrayContaining([
-        { source: "investorgain_subscription", totalSubX: 9.68 },
-        { source: "nse_subscription", totalSubX: 5.23 }
-      ])
-    );
 
-    // Follow-up run: NSE sends unchanged/lower value without explicit timestamp -> must NOT overwrite 9.68 or bump subUpdatedAtMs
-    const laterMs = dec1RunMs + 30 * 60_000;
+    // Mainboard with NO InvestorGain row: headline stays unknown (0), NSE stored ONLY in nseSubscription
+    const nseOnlyMain = store.bundle!.ipos.find((i) => i.id === "nse-only-mainboard")!;
+    expect(nseOnlyMain.totalSubX).toBe(0);
+    expect(nseOnlyMain.qibSubX).toBe(0);
+    expect(nseOnlyMain.subUpdatedAtMs).toBe(0);
+    expect(nseOnlyMain.nseSubscription).toEqual({
+      totalSubX: 3.1,
+      qibSubX: 2.1,
+      bNiiSubX: 0,
+      sNiiSubX: 0,
+      niiSubX: 4.5,
+      retailSubX: 3.2,
+      updatedAtMs: nseTs,
+      scope: "NSE_ONLY"
+    });
+
+    // Informational merge_conflict logged, choosing IG 9.68 over NSE_ONLY 6.66
+    const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    const conflictLog = parsedLogs.find(
+      (e) => e.event === "merge_conflict" && e.id === "matangi-rubber-mainboard"
+    );
+    expect(conflictLog).toMatchObject({
+      event: "merge_conflict",
+      field: "totalSubX",
+      chosen: "9.68",
+      chosenSource: "investorgain_subscription"
+    });
+
+    // Follow-up run: (a) IG sends internally inconsistent total 25.00 outside [8.47, 11.42] -> rejected & logged
+    // (b) IG sends lower cumulative value 8.50 -> must NOT drop stored 9.68
+    const sanityLogs: string[] = [];
+    const laterMs = dec2RunMs + 30 * 60_000;
     await runSyncPipeline({
       store,
       runMode: "subscription",
       nowMs: laterMs,
-      log: () => {},
+      log: (line) => sanityLogs.push(line),
       fetchSources: async () => [
         {
-          sourceName: "nse_subscription",
+          sourceName: "investorgain_subscription",
           kind: "subscription",
           ok: true,
           ipoRecords: [],
           subscriptionRecords: [
             {
-              companyName: "Matangi Rubber Limited",
+              companyName: "Matangi Rubber",
               boardType: "MAINBOARD",
-              source: "nse_subscription",
-              isAuthoritative: true,
-              totalSubX: 9.68,
+              source: "investorgain_subscription",
+              totalSubX: 25.0,
+              qibSubX: 10.52,
+              niiSubX: 11.42,
+              retailSubX: 8.47,
               subUpdatedAtMs: laterMs,
-              hasExplicitTimestamp: false
+              hasExplicitTimestamp: true
             }
           ]
         }
       ]
     });
-    expect(store.bundle!.ipos[0].totalSubX).toBe(9.68);
-    expect(store.bundle!.ipos[0].subUpdatedAtMs).toBe(igTs);
+    expect(store.bundle!.ipos.find((i) => i.id === "matangi-rubber-mainboard")!.totalSubX).toBe(9.68);
+    expect(
+      sanityLogs
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .some((e) => e.event === "subscriptionInconsistent" && e.rejectedTotalSubX === 25)
+    ).toBe(true);
 
-    // Follow-up run: NSE sends strictly higher & sane total (11.10 within [8.47, 11.42]) -> overrides & updates subUpdatedAtMs to run time
-    const higherMs = dec1RunMs + 60 * 60_000;
+    // Cumulative non-drop check for same source (IG sends lower 8.50 -> stays 9.68)
     await runSyncPipeline({
       store,
       runMode: "subscription",
-      nowMs: higherMs,
+      nowMs: laterMs + 60_000,
       log: () => {},
       fetchSources: async () => [
         {
-          sourceName: "nse_subscription",
+          sourceName: "investorgain_subscription",
           kind: "subscription",
           ok: true,
           ipoRecords: [],
           subscriptionRecords: [
             {
-              companyName: "Matangi Rubber Limited",
+              companyName: "Matangi Rubber",
               boardType: "MAINBOARD",
-              source: "nse_subscription",
-              isAuthoritative: true,
-              totalSubX: 11.1,
-              subUpdatedAtMs: higherMs,
-              hasExplicitTimestamp: false
+              source: "investorgain_subscription",
+              totalSubX: 8.5,
+              qibSubX: 9.0,
+              niiSubX: 10.0,
+              retailSubX: 7.5,
+              subUpdatedAtMs: laterMs + 60_000,
+              hasExplicitTimestamp: true
             }
           ]
         }
       ]
     });
-    expect(store.bundle!.ipos[0].totalSubX).toBe(11.1);
-    expect(store.bundle!.ipos[0].subUpdatedAtMs).toBe(higherMs);
+    const afterDropAttempt = store.bundle!.ipos.find((i) => i.id === "matangi-rubber-mainboard")!;
+    expect(afterDropAttempt.totalSubX).toBe(9.68);
+    expect(afterDropAttempt.qibSubX).toBe(10.52);
+    expect(afterDropAttempt.retailSubX).toBe(8.47);
+  });
+
+  it("NSE SME uses complete NSE set when newer than InvestorGain (subscriptionScope: COMPLETE), falls back to IG when IG is newer, and BSE SME uses InvestorGain only", () => {
+    const dec2RunMs = istDateToUtcMs(2026, 12, 2)! + 11 * 60 * 60 * 1000;
+    const igTs = Date.UTC(2026, 11, 2, 4, 30, 0); // 10:00 IST
+    const newerNseTs = Date.UTC(2026, 11, 2, 4, 50, 11); // 10:20:11 IST (newer)
+    const olderNseTs = Date.UTC(2026, 11, 2, 4, 10, 0); // 09:40 IST (older)
+
+    const nseSmeItem = makeExistingItem({
+      id: "ajpack-packaging-sme",
+      companyName: "Ajpack Packaging Limited",
+      normalizedKey: "ajpack packaging",
+      boardType: "SME",
+      smeExchange: "NSE_SME",
+      status: "LIVE",
+      openDate: "01 Dec 2026",
+      closeDate: "03 Dec 2026",
+      listingDate: "08 Dec 2026",
+      nseSymbol: "AJPACK",
+      qibSubX: 0,
+      bNiiSubX: 0,
+      sNiiSubX: 0,
+      niiSubX: 0,
+      retailSubX: 0,
+      employeeSubX: 0,
+      totalSubX: 0,
+      subUpdatedAtMs: 0
+    });
+
+    const bseSmeItem = makeExistingItem({
+      id: "antala-industries-sme",
+      companyName: "Antala Industries Limited",
+      normalizedKey: "antala industries",
+      boardType: "SME",
+      smeExchange: "BSE_SME",
+      status: "LIVE",
+      openDate: "01 Dec 2026",
+      closeDate: "03 Dec 2026",
+      listingDate: "08 Dec 2026",
+      qibSubX: 0,
+      bNiiSubX: 0,
+      sNiiSubX: 0,
+      niiSubX: 0,
+      retailSubX: 0,
+      employeeSubX: 0,
+      totalSubX: 0,
+      subUpdatedAtMs: 0
+    });
+
+    // Case 1: NSE SME with NSE newer than IG -> uses COMPLETE NSE set, never mixes IG employeeSubX/categories
+    const resNseNewer = patchCatalogWithIncrementalUpdates(
+      [nseSmeItem, bseSmeItem],
+      [
+        {
+          companyName: "Ajpack Packaging",
+          boardType: "SME",
+          smeExchange: "NSE_SME",
+          source: "investorgain_subscription",
+          qibSubX: 1.5,
+          niiSubX: 3.0,
+          retailSubX: 4.5,
+          employeeSubX: 0.9,
+          totalSubX: 3.1,
+          subUpdatedAtMs: igTs,
+          hasExplicitTimestamp: true
+        },
+        {
+          companyName: "Ajpack Packaging Limited",
+          boardType: "SME",
+          smeExchange: "NSE_SME",
+          source: "nse_bid_details",
+          isAuthoritative: true,
+          nseSymbol: "AJPACK",
+          qibSubX: 2.2,
+          niiSubX: 4.8,
+          retailSubX: 6.4,
+          totalSubX: 5.1,
+          subUpdatedAtMs: newerNseTs,
+          hasExplicitTimestamp: true
+        },
+        // BSE SME: IG + newer NSE -> BSE SME must ignore NSE and keep IG only!
+        {
+          companyName: "Antala Industries",
+          boardType: "SME",
+          smeExchange: "BSE_SME",
+          source: "investorgain_subscription",
+          niiSubX: 2.1,
+          retailSubX: 3.9,
+          totalSubX: 3.0,
+          subUpdatedAtMs: igTs,
+          hasExplicitTimestamp: true
+        },
+        {
+          companyName: "Antala Industries Limited",
+          boardType: "SME",
+          source: "nse_bid_details",
+          isAuthoritative: true,
+          niiSubX: 9.0,
+          retailSubX: 9.5,
+          totalSubX: 9.2,
+          subUpdatedAtMs: newerNseTs,
+          hasExplicitTimestamp: true
+        }
+      ],
+      dec2RunMs
+    );
+
+    const ajpack = resNseNewer.ipos.find((i) => i.id === "ajpack-packaging-sme")!;
+    expect(ajpack).toMatchObject({
+      totalSubX: 5.1,
+      qibSubX: 2.2,
+      niiSubX: 4.8,
+      retailSubX: 6.4,
+      employeeSubX: 0, // Never mixed from IG
+      subUpdatedAtMs: newerNseTs,
+      subTotalSource: "nse_bid_details",
+      subscriptionScope: "COMPLETE"
+    });
+    expect(ajpack.nseSubscription).toBeUndefined();
+
+    const antala = resNseNewer.ipos.find((i) => i.id === "antala-industries-sme")!;
+    expect(antala).toMatchObject({
+      totalSubX: 3.0,
+      niiSubX: 2.1,
+      retailSubX: 3.9,
+      subUpdatedAtMs: igTs,
+      subTotalSource: "investorgain_subscription"
+    });
+    expect(antala.nseSubscription).toBeUndefined();
+
+    // Case 2: NSE SME when IG is newer than NSE -> uses COMPLETE IG set
+    const resIgNewer = patchCatalogWithIncrementalUpdates(
+      [nseSmeItem],
+      [
+        {
+          companyName: "Ajpack Packaging",
+          boardType: "SME",
+          smeExchange: "NSE_SME",
+          source: "investorgain_subscription",
+          qibSubX: 3.0,
+          niiSubX: 5.0,
+          retailSubX: 7.0,
+          totalSubX: 5.8,
+          subUpdatedAtMs: igTs,
+          hasExplicitTimestamp: true
+        },
+        {
+          companyName: "Ajpack Packaging Limited",
+          boardType: "SME",
+          smeExchange: "NSE_SME",
+          source: "nse_bid_details",
+          isAuthoritative: true,
+          nseSymbol: "AJPACK",
+          qibSubX: 1.0,
+          niiSubX: 2.0,
+          retailSubX: 3.0,
+          totalSubX: 2.2,
+          subUpdatedAtMs: olderNseTs,
+          hasExplicitTimestamp: true
+        }
+      ],
+      dec2RunMs
+    );
+
+    expect(resIgNewer.ipos[0]).toMatchObject({
+      totalSubX: 5.8,
+      qibSubX: 3.0,
+      niiSubX: 5.0,
+      retailSubX: 7.0,
+      subUpdatedAtMs: igTs,
+      subTotalSource: "investorgain_subscription",
+      subscriptionScope: "COMPLETE"
+    });
   });
 
   it("refreshes a closed IPO once after 17:30 IST on closing day, once on next morning, then freezes subscription values against lower, blank, or missing rows", async () => {

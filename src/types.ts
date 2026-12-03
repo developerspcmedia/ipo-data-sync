@@ -1,5 +1,20 @@
 export type BoardType = "MAINBOARD" | "SME";
 
+export type SmeExchange = "NSE_SME" | "BSE_SME";
+
+export type SubscriptionScope = "COMBINED" | "NSE_ONLY" | "COMPLETE";
+
+export interface NseSubscriptionSnapshot {
+  totalSubX: number;
+  qibSubX: number;
+  bNiiSubX: number;
+  sNiiSubX: number;
+  niiSubX: number;
+  retailSubX: number;
+  updatedAtMs: number;
+  scope: "NSE_ONLY";
+}
+
 export type BoardTypeConfidence = "explicit" | "badge" | "min_app" | "weak_hint";
 
 export type IpoStatus = "LIVE" | "PRE_APPLY" | "UPCOMING" | "CLOSED";
@@ -11,6 +26,7 @@ export interface IpoBundleItem {
   companyName: string;
   normalizedKey: string;
   boardType: BoardType;
+  smeExchange?: SmeExchange;
   status: IpoStatus;
   openDate: string;
   closeDate: string;
@@ -30,6 +46,8 @@ export interface IpoBundleItem {
   totalSubX: number;
   subUpdatedAtMs: number;
   subTotalSource?: string;
+  subscriptionScope?: SubscriptionScope;
+  nseSubscription?: NseSubscriptionSnapshot;
   subPostCloseEveningRefreshed?: boolean;
   subNextMorningRefreshed?: boolean;
   subFrozen?: boolean;
@@ -123,11 +141,14 @@ export interface IpoLiveMetaDoc {
   lastCatalogSyncAtMs?: number;
   lastBundleHash?: string;
   geminiCallsUsed?: number;
+  nseSmeSeries?: string;
 }
 
 export interface RawIpoRecord {
   companyName: string;
   boardType: BoardType;
+  /** Exchange badge for SME IPOs ("NSE_SME" or "BSE_SME"). */
+  smeExchange?: SmeExchange;
   /** Trust level of the boardType signal: explicit (a) > badge (b) > min_app (c) > weak_hint (d). */
   boardTypeConfidence?: BoardTypeConfidence;
   source: string;
@@ -157,6 +178,7 @@ export interface RawIpoRecord {
 export interface RawSubscriptionRecord {
   companyName: string;
   boardType: BoardType;
+  smeExchange?: SmeExchange;
   source: string;
   isAuthoritative?: boolean;
   nseSymbol?: string;
@@ -180,6 +202,7 @@ export interface LiveNseSymbolTarget {
   symbol: string;
   companyName: string;
   boardType?: BoardType;
+  smeExchange?: SmeExchange;
 }
 
 export interface SubscriptionInconsistencyNotice {

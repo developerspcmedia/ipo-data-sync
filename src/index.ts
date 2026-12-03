@@ -40,7 +40,8 @@ async function main(): Promise<void> {
         phases,
         nowMs,
         console.log,
-        context?.liveNseSymbols ?? []
+        context?.liveNseSymbols ?? [],
+        context?.rememberedSmeSeries ?? null
       ),
     getGeminiCallsUsed: () => gemini.getCallsUsed()
   });

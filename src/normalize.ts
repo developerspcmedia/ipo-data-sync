@@ -1,4 +1,4 @@
-import type { BoardType } from "./types.js";
+import type { BoardType, SmeExchange } from "./types.js";
 
 /**
  * STRICT legal suffixes ONLY as stop words.
@@ -202,9 +202,18 @@ export function isJunkCompanyName(name: string | null | undefined): boolean {
  *
  * `boardType` is "SME" when the badge says SME, otherwise "MAINBOARD".
  */
+export function detectSmeExchange(text: string | null | undefined): SmeExchange | undefined {
+  if (!text) return undefined;
+  const lower = text.toLowerCase();
+  if (/\bnse\s*sme\b|\bnse\s*emerge\b|\bnsesme\b/.test(lower)) return "NSE_SME";
+  if (/\bbse\s*sme\b|\bbsesme\b/.test(lower)) return "BSE_SME";
+  return undefined;
+}
+
 export function parseInvestorGainNameBadge(raw: string): {
   companyName: string;
   boardType?: BoardType;
+  smeExchange?: SmeExchange;
   statusLetter?: string;
   listingPrice?: number;
 } {
@@ -216,6 +225,7 @@ export function parseInvestorGainNameBadge(raw: string): {
     .trim();
 
   let boardType: BoardType | undefined;
+  let smeExchange: SmeExchange | undefined = detectSmeExchange(working);
   let statusLetter: string | undefined;
   let listingPrice: number | undefined;
 
@@ -252,19 +262,25 @@ export function parseInvestorGainNameBadge(raw: string): {
     // 4. Strip trailing SME badge ("NSE SME", "BSE SME", "SME", optional "IPO") + optional 1-3 capital-letter status code
     // Handles both spaced ("Watrana Rentals NSE SME", "Antala Industries BSE SME") and concatenated ("Airpro TechnologyNSE SMEGM")
     const smeMatch = working.match(
-      /^(.+?)(?:\s+|(?<=[a-z0-9)])|(?=(?:NSE|BSE)\s*SME))(?:(?:NSE|BSE)\s*)?SME(?:\s*IPO)?(?:\s*([A-Z]{1,3})|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?\s*$/
+      /^(.+?)(?:\s+|(?<=[a-z0-9)])|(?=(?:NSE|BSE)\s*SME))(?:(NSE|BSE)\s*)?SME(?:\s*IPO)?(?:\s*([A-Z]{1,3})|\s+(?:Upcoming|Open|Close|Closed|Listed|Allotment))?\s*$/
     );
     if (smeMatch && smeMatch[1].trim().length >= 2) {
       boardType = "SME";
-      if (!statusLetter && smeMatch[2]) statusLetter = smeMatch[2];
+      if (!smeExchange && smeMatch[2]) {
+        smeExchange = smeMatch[2] === "NSE" ? "NSE_SME" : "BSE_SME";
+      }
+      if (!statusLetter && smeMatch[3]) statusLetter = smeMatch[3];
       working = smeMatch[1].trim();
       continue;
     }
 
     // 4b. Case-insensitive spaced SME badge without status code (e.g. "Foo nse sme")
-    const smeCiMatch = working.match(/^(.+?)\s+(?:(?:nse|bse)\s+)?sme(?:\s+ipo)?\s*$/i);
+    const smeCiMatch = working.match(/^(.+?)\s+(?:(nse|bse)\s+)?sme(?:\s+ipo)?\s*$/i);
     if (smeCiMatch && smeCiMatch[1].trim().length >= 2) {
       boardType = "SME";
+      if (!smeExchange && smeCiMatch[2]) {
+        smeExchange = smeCiMatch[2].toUpperCase() === "NSE" ? "NSE_SME" : "BSE_SME";
+      }
       working = smeCiMatch[1].trim();
       continue;
     }
@@ -290,6 +306,7 @@ export function parseInvestorGainNameBadge(raw: string): {
   return {
     companyName: cleaned,
     ...(resolvedBoardType !== undefined ? { boardType: resolvedBoardType } : {}),
+    ...(smeExchange !== undefined ? { smeExchange } : {}),
     ...(statusLetter !== undefined ? { statusLetter } : {}),
     ...(listingPrice !== undefined ? { listingPrice } : {})
   };

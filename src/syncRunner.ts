@@ -19,7 +19,11 @@ import {
   trimBundleToByteLimit
 } from "./merge.js";
 import { areSameCompany } from "./normalize.js";
-import { DISABLED_SOURCES, type SyncPhases } from "./sources.js";
+import {
+  DISABLED_SOURCES,
+  getRememberedNseSmeSeries,
+  type SyncPhases
+} from "./sources.js";
 import type {
   CatalogTriggerReason,
   IpoLiveBundleDoc,
@@ -242,6 +246,7 @@ export function resolvePhasesForRun(
 
 export interface FetchSourcesContext {
   liveNseSymbols: LiveNseSymbolTarget[];
+  rememberedSmeSeries?: string | null;
 }
 
 export interface RunSyncDependencies {
@@ -433,10 +438,16 @@ export async function runSyncPipeline(
     )
     .map((item) => ({
       symbol: item.nseSymbol!.trim(),
-      companyName: item.companyName
+      companyName: item.companyName,
+      boardType: item.boardType,
+      ...(item.smeExchange ? { smeExchange: item.smeExchange } : {})
     }));
 
-  const results = await deps.fetchSources(phases, { liveNseSymbols });
+  const results = await deps.fetchSources(phases, {
+    liveNseSymbols,
+    rememberedSmeSeries: existingMeta?.nseSmeSeries ?? null
+  });
+  const nextNseSmeSeries = getRememberedNseSmeSeries() ?? existingMeta?.nseSmeSeries;
   const sourcesOk = results.filter((r) => r.ok).map((r) => r.sourceName).sort();
   const sourcesFailed = results
     .filter((r) => !r.ok)
@@ -497,6 +508,7 @@ export async function runSyncPipeline(
       lastCatalogRunAt: existingMeta?.lastCatalogRunAt,
       lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
       lastBundleHash: existingMeta?.lastBundleHash,
+      ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
       geminiCallsUsed
     });
 
@@ -729,6 +741,7 @@ export async function runSyncPipeline(
       lastCatalogRunAt: existingMeta?.lastCatalogRunAt,
       lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
       lastBundleHash: existingMeta?.lastBundleHash,
+      ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
       geminiCallsUsed
     });
 
@@ -828,6 +841,7 @@ export async function runSyncPipeline(
       lastCatalogRunAt: nextCatalogRunAt,
       lastCatalogSyncAtMs: nextCatalogSyncAtMs,
       lastBundleHash: nextHash,
+      ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
       geminiCallsUsed
     });
 
@@ -865,6 +879,7 @@ export async function runSyncPipeline(
     lastCatalogRunAt: nextCatalogRunAt,
     lastCatalogSyncAtMs: nextCatalogSyncAtMs,
     lastBundleHash: nextHash,
+    ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
     geminiCallsUsed
   });
 

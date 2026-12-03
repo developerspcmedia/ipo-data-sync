@@ -8,7 +8,7 @@ import {
   parseIpoWatchUpcomingHtml
 } from "./parsers/htmlTables.js";
 import {
-  parseNseBidDetailsJson,
+  parseNseBidDetailsPayload,
   parseNseIpoJson,
   parseNseSubscriptionJson
 } from "./parsers/nse.js";
@@ -45,6 +45,32 @@ export const NSE_CURRENT_URL = "https://www.nseindia.com/api/ipo-current-issue";
 export const NSE_UPCOMING_URL = "https://www.nseindia.com/api/ipo-upcoming";
 export const NSE_BID_DETAILS_URL_PREFIX =
   "https://www.nseindia.com/api/ipo-bid-details?symbol=";
+export const NSE_ISSUE_INFO_REFERER_PREFIX =
+  "https://www.nseindia.com/market-data/issue-information";
+export const NSE_SME_SERIES_FALLBACK = ["SM", "SME", "EQ"] as const;
+
+let rememberedNseSmeSeries: string | null = null;
+
+export function getRememberedNseSmeSeries(): string | null {
+  return rememberedNseSmeSeries;
+}
+
+export function setRememberedNseSmeSeries(series: string | null): void {
+  const cleaned = series?.trim().toUpperCase() || null;
+  rememberedNseSmeSeries = cleaned;
+}
+
+export function resetRememberedNseSmeSeries(): void {
+  rememberedNseSmeSeries = null;
+}
+
+export function buildNseBidDetailsUrl(symbol: string, series: string): string {
+  return `${NSE_BID_DETAILS_URL_PREFIX}${encodeURIComponent(symbol)}&series=${encodeURIComponent(series)}`;
+}
+
+export function buildNseBidDetailsReferer(symbol: string, series: string): string {
+  return `${NSE_ISSUE_INFO_REFERER_PREFIX}?symbol=${encodeURIComponent(symbol)}&series=${encodeURIComponent(series)}&type=Active`;
+}
 
 interface SourceTask {
   sourceName: string;
@@ -263,116 +289,185 @@ function buildInvestorGainSubscriptionHtmlTask(
 }
 
 /**
- * Probes NSE's category-wise bid details endpoint for ONE live symbol across three query variants:
- *   - `?symbol=S&series=EQ`
- *   - `?symbol=S&series=SME`
- *   - `?symbol=S&series=EQ&type=Active`
- * Logs HTTP status, content-type, top-level keys, and first 300 characters of each response
- * (never logs cookies). If any variant returns JSON with category rows (QIB, NII, Retail, Total),
- * returns the parsed secondary subscription record; otherwise returns [] (remains disabled).
+ * Fetches NSE category-wise bid details (`GET /api/ipo-bid-details?symbol=<SYMBOL>&series=<SERIES>`)
+ * for live NSE symbols using the same warm-up, cookies, and headers as `nse_current`, with
+ * Referer `https://www.nseindia.com/market-data/issue-information?symbol=<SYMBOL>&series=<SERIES>&type=Active`.
+ *
+ * - MAINBOARD: uses `series=EQ`.
+ * - SME: tries `SM`, then `SME`, then `EQ` (trying any remembered working SME series first),
+ *   logs HTTP status, content-type, and first 200 chars of each attempt once per run (no cookies),
+ *   and remembers the series that works.
+ * - Logs `nse_bid_details_parsed` per IPO on success; logs `nse_bid_details_sample` ONLY on failure.
  */
-export async function probeNseBidDetailsForLiveIpos(
+export async function fetchNseBidDetailsForLiveIpos(
   client: PoliteHttpClient,
   targets: LiveNseSymbolTarget[],
   log: (line: string) => void = console.log,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  initialRememberedSmeSeries?: string | null
 ): Promise<RawSubscriptionRecord[]> {
-  let firstTarget: LiveNseSymbolTarget | undefined;
+  if (initialRememberedSmeSeries !== undefined && initialRememberedSmeSeries !== null) {
+    setRememberedNseSmeSeries(initialRememberedSmeSeries);
+  }
+
+  // Deduplicate targets by uppercase symbol, skipping BSE_SME-only IPOs
+  const dedupedTargets = new Map<string, LiveNseSymbolTarget>();
   for (const target of targets) {
     const sym = target.symbol.trim().toUpperCase();
     if (!sym) continue;
-    firstTarget = {
-      symbol: sym,
-      companyName: target.companyName,
-      boardType: target.boardType
-    };
-    break;
+    const prev = dedupedTargets.get(sym);
+    if (!prev) {
+      dedupedTargets.set(sym, {
+        symbol: sym,
+        companyName: target.companyName,
+        boardType: target.boardType,
+        smeExchange: target.smeExchange
+      });
+    } else {
+      dedupedTargets.set(sym, {
+        symbol: sym,
+        companyName:
+          target.companyName.length > prev.companyName.length
+            ? target.companyName
+            : prev.companyName,
+        boardType: prev.boardType ?? target.boardType,
+        smeExchange: prev.smeExchange ?? target.smeExchange
+      });
+    }
   }
 
-  if (!firstTarget) return [];
+  const results: RawSubscriptionRecord[] = [];
+  let loggedSmeAttemptsThisRun = false;
 
-  const encodedSym = encodeURIComponent(firstTarget.symbol);
-  const variants = [
-    {
-      variant: "series=EQ",
-      url: `${NSE_BID_DETAILS_URL_PREFIX}${encodedSym}&series=EQ`
-    },
-    {
-      variant: "series=SME",
-      url: `${NSE_BID_DETAILS_URL_PREFIX}${encodedSym}&series=SME`
-    },
-    {
-      variant: "series=EQ&type=Active",
-      url: `${NSE_BID_DETAILS_URL_PREFIX}${encodedSym}&series=EQ&type=Active`
+  for (const target of dedupedTargets.values()) {
+    if (target.boardType === "SME" && target.smeExchange === "BSE_SME") {
+      continue;
     }
-  ];
 
-  let parsedSubscription: RawSubscriptionRecord | null = null;
+    const isSme = target.boardType === "SME";
+    const seriesOrder: string[] = isSme
+      ? rememberedNseSmeSeries
+        ? [
+            rememberedNseSmeSeries,
+            ...NSE_SME_SERIES_FALLBACK.filter((s) => s !== rememberedNseSmeSeries)
+          ]
+        : [...NSE_SME_SERIES_FALLBACK]
+      : ["EQ"];
 
-  for (const v of variants) {
-    try {
-      const res = await client.fetchNseJson(v.url);
-      let topLevelKeys: string[] = [];
-      if (res.body.trim()) {
-        try {
-          const parsed: unknown = JSON.parse(res.body);
-          if (Array.isArray(parsed)) {
-            topLevelKeys = ["[array]"];
-          } else if (parsed && typeof parsed === "object") {
-            topLevelKeys = Object.keys(parsed as Record<string, unknown>);
+    const shouldLogSmeAttempts = isSme && !loggedSmeAttemptsThisRun;
+    if (shouldLogSmeAttempts) {
+      loggedSmeAttemptsThisRun = true;
+    }
+
+    let succeeded = false;
+    let lastAttempt:
+      | { series: string; httpStatus: number; contentType: string; body: string; error?: string }
+      | undefined;
+
+    for (const series of seriesOrder) {
+      const url = buildNseBidDetailsUrl(target.symbol, series);
+      const referer = buildNseBidDetailsReferer(target.symbol, series);
+
+      let httpStatus = 0;
+      let contentType = "";
+      let body = "";
+      let errorMsg: string | undefined;
+
+      try {
+        const res = await client.fetchNseJson(url, referer);
+        httpStatus = res.status;
+        contentType = res.contentType;
+        body = res.body;
+        errorMsg = res.error;
+
+        const parsedPayload = res.ok
+          ? parseNseBidDetailsPayload(res.body, target, "nse_bid_details", nowMs)
+          : null;
+        const validRecord = parsedPayload
+          ? filterValidSubscriptionRecords([parsedPayload.record]).valid[0]
+          : undefined;
+
+        if (shouldLogSmeAttempts) {
+          log(
+            JSON.stringify({
+              event: "nse_bid_details_sme_attempt",
+              symbol: target.symbol,
+              companyName: target.companyName,
+              series,
+              httpStatus,
+              contentType,
+              bodySample: body.slice(0, 200),
+              parsed: Boolean(validRecord)
+            })
+          );
+        }
+
+        lastAttempt = { series, httpStatus, contentType, body, error: errorMsg };
+
+        if (validRecord) {
+          if (isSme) {
+            setRememberedNseSmeSeries(series);
           }
-        } catch {
-          topLevelKeys = [];
+          results.push(validRecord);
+          succeeded = true;
+
+          log(
+            JSON.stringify({
+              event: "nse_bid_details_parsed",
+              symbol: target.symbol,
+              series,
+              totalSubX: validRecord.totalSubX ?? null,
+              qibSubX: validRecord.qibSubX ?? null,
+              niiSubX: validRecord.niiSubX ?? null,
+              bNiiSubX: validRecord.bNiiSubX ?? null,
+              sNiiSubX: validRecord.sNiiSubX ?? null,
+              retailSubX: validRecord.retailSubX ?? null,
+              updatedAt: new Date(validRecord.subUpdatedAtMs).toISOString(),
+              updatedAtMs: validRecord.subUpdatedAtMs
+            })
+          );
+          break;
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        errorMsg = message.slice(0, 80);
+        lastAttempt = { series, httpStatus: 0, contentType: "", body: "", error: errorMsg };
+        if (shouldLogSmeAttempts) {
+          log(
+            JSON.stringify({
+              event: "nse_bid_details_sme_attempt",
+              symbol: target.symbol,
+              companyName: target.companyName,
+              series,
+              httpStatus: 0,
+              contentType: "",
+              bodySample: "",
+              parsed: false,
+              error: errorMsg
+            })
+          );
         }
       }
+    }
 
-      const candidateRecord =
-        res.ok && /json/i.test(res.contentType || "application/json")
-          ? parseNseBidDetailsJson(res.body, firstTarget, "nse_bid_details", nowMs)
-          : res.ok
-            ? parseNseBidDetailsJson(res.body, firstTarget, "nse_bid_details", nowMs)
-            : null;
-
-      if (candidateRecord && !parsedSubscription) {
-        const valid = filterValidSubscriptionRecords([candidateRecord]).valid;
-        if (valid.length > 0) {
-          parsedSubscription = valid[0];
-        }
-      }
-
+    // Log nse_bid_details_sample ONLY on failure (never cookies)
+    if (!succeeded && lastAttempt) {
       log(
         JSON.stringify({
-          event: "nse_bid_details_probe",
-          symbol: firstTarget.symbol,
-          companyName: firstTarget.companyName,
-          variant: v.variant,
-          httpStatus: res.status,
-          contentType: res.contentType,
-          topLevelKeys,
-          bodySample: res.body.slice(0, 300),
-          parsedCategories: Boolean(candidateRecord)
-        })
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      log(
-        JSON.stringify({
-          event: "nse_bid_details_probe",
-          symbol: firstTarget.symbol,
-          companyName: firstTarget.companyName,
-          variant: v.variant,
-          httpStatus: 0,
-          contentType: "",
-          topLevelKeys: [],
-          bodySample: "",
-          parsedCategories: false,
-          error: message.slice(0, 80)
+          event: "nse_bid_details_sample",
+          symbol: target.symbol,
+          companyName: target.companyName,
+          series: lastAttempt.series,
+          httpStatus: lastAttempt.httpStatus,
+          contentType: lastAttempt.contentType,
+          bodySample: lastAttempt.body.slice(0, 200),
+          ...(lastAttempt.error ? { error: lastAttempt.error.slice(0, 80) } : {})
         })
       );
     }
   }
 
-  return parsedSubscription ? [parsedSubscription] : [];
+  return results;
 }
 
 function buildNseTask(
@@ -468,7 +563,8 @@ export async function fetchAllEnabledSources(
   phases: SyncPhases,
   nowMs: number = Date.now(),
   log: (line: string) => void = console.log,
-  liveNseSymbols: LiveNseSymbolTarget[] = []
+  liveNseSymbols: LiveNseSymbolTarget[] = [],
+  rememberedSmeSeries?: string | null
 ): Promise<SourceFetchResult[]> {
   const tasks: SourceTask[] = [];
 
@@ -512,10 +608,9 @@ export async function fetchAllEnabledSources(
     };
   });
 
-  // Probe NSE bid details across 3 query variants for ONE live symbol.
-  // If any variant returns JSON with category rows, include as secondary subscription source.
+  // Fetch NSE bid details for live NSE symbols (EQ for Mainboard; SM -> SME -> EQ for SME)
   if (phases.runSubscription) {
-    const probeTargets: LiveNseSymbolTarget[] = [...liveNseSymbols];
+    const bidTargets: LiveNseSymbolTarget[] = [...liveNseSymbols];
     for (const r of results) {
       if (!r.ok) continue;
       if (r.sourceName === "nse_current") {
@@ -531,10 +626,11 @@ export async function fetchAllEnabledSources(
             ipo.statusHint
           );
           if (status === "LIVE") {
-            probeTargets.push({
+            bidTargets.push({
               symbol: ipo.nseSymbol,
               companyName: ipo.companyName,
-              boardType: ipo.boardType
+              boardType: ipo.boardType,
+              smeExchange: ipo.smeExchange
             });
           }
         }
@@ -542,26 +638,33 @@ export async function fetchAllEnabledSources(
       if (r.sourceName === "nse_subscription") {
         for (const sub of r.subscriptionRecords) {
           if (sub.nseSymbol) {
-            probeTargets.push({
+            bidTargets.push({
               symbol: sub.nseSymbol,
               companyName: sub.companyName,
-              boardType: sub.boardType
+              boardType: sub.boardType,
+              smeExchange: sub.smeExchange
             });
           }
         }
       }
     }
 
-    if (probeTargets.length > 0) {
-      const probeRecords = await probeNseBidDetailsForLiveIpos(client, probeTargets, log, nowMs);
-      if (probeRecords.length > 0) {
+    if (bidTargets.length > 0) {
+      const bidDetailRecords = await fetchNseBidDetailsForLiveIpos(
+        client,
+        bidTargets,
+        log,
+        nowMs,
+        rememberedSmeSeries
+      );
+      if (bidDetailRecords.length > 0) {
         results.push({
           sourceName: "nse_bid_details",
           kind: "subscription",
           ok: true,
           httpStatus: 200,
           ipoRecords: [],
-          subscriptionRecords: probeRecords
+          subscriptionRecords: bidDetailRecords
         });
       }
     }

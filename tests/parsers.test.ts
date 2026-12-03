@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   istDateToUtcMs,
   parseDateRange,
+  parseNseUpdateTimeIstMs,
   parseOrdinalIstTimestampMs,
   splitConcatenatedSubTotalAndTimestamp
 } from "../src/dates.js";
@@ -29,7 +30,10 @@ import {
 } from "../src/parsers/investorgain.js";
 import {
   extractNseBidDetailCategories,
+  parseNseBidDetailsJson,
+  parseNseBidDetailsPayload,
   parseNseIpoJson,
+  parseNseNumericString,
   parseNseSubscriptionJson
 } from "../src/parsers/nse.js";
 
@@ -247,6 +251,7 @@ describe("Date range splitting, year inference, GMP null parsing, and badge stri
     expect(parseInvestorGainNameBadge("Apex Precision NSE SMEO")).toEqual({
       companyName: "Apex Precision",
       boardType: "SME",
+      smeExchange: "NSE_SME",
       statusLetter: "O"
     });
     expect(parseInvestorGainNameBadge("Shree Tech SMEU")).toEqual({
@@ -1606,6 +1611,190 @@ describe("InvestorGain data-label parsers (Page A subscription 333 & Page B cata
       closeDate: "30 Nov 2026"
     });
     expect(records[0].subUpdatedAtMs).toBe(Date.UTC(2026, 10, 30, 7, 0, 0));
+  });
+});
+
+describe("NSE /api/ipo-bid-details JSON parser (Matangi fixture, header skip, scientific notation)", () => {
+  const MATANGI_FIXTURE = {
+    data: [
+      {
+        category: "Category",
+        noOfSharesOffered: "No. of Shares Offered",
+        noOfTime: "No. of Times",
+        noOfsharesBid: "No. of Shares Bid",
+        srNo: "Sr. No."
+      },
+      {
+        category: "Qualified Institutional Buyers(QIBs)",
+        noOfSharesOffered: "1455397.0",
+        noOfTime: "3.5090040848017203",
+        noOfsharesBid: "5107000.0",
+        srNo: "1"
+      },
+      {
+        category: "Foreign Institutional Investors(FIIs)",
+        noOfSharesOffered: "",
+        noOfTime: "",
+        noOfsharesBid: "1200000.0",
+        srNo: "1(a)"
+      },
+      {
+        category: "Non Institutional Investors",
+        noOfSharesOffered: "1091548.0",
+        noOfTime: "9.758697265356602",
+        noOfsharesBid: "10652087.0",
+        srNo: "2"
+      },
+      {
+        category: "Bid amount of more than Rs. 10 Lakhs",
+        noOfSharesOffered: "727699.0",
+        noOfTime: "8.09206403737804",
+        noOfsharesBid: "5888587.0",
+        srNo: "2.1"
+      },
+      {
+        category: "Corporates",
+        noOfSharesOffered: "",
+        noOfTime: "",
+        noOfsharesBid: "3000000.0",
+        srNo: "2.1(a)"
+      },
+      {
+        category: "Bid amount of Rs. 2 Lakhs to Rs. 10 Lakhs",
+        noOfSharesOffered: "363849.0",
+        noOfTime: "13.091963721313729",
+        noOfsharesBid: "4763500.0",
+        srNo: "2.2"
+      },
+      {
+        category: "Retail Individual Investors(RIIs)",
+        noOfSharesOffered: "2546946.0",
+        noOfTime: "7.123493784320516",
+        noOfsharesBid: "18143160.0",
+        srNo: "3"
+      },
+      {
+        category: "Cut Off",
+        noOfSharesOffered: "",
+        noOfTime: "",
+        noOfsharesBid: "15000000.0",
+        srNo: "3(a)"
+      },
+      {
+        category: "Total",
+        noOfSharesOffered: "5093891.0",
+        noOfTime: "6.65547162277324",
+        noOfsharesBid: "3.3902247E7",
+        srNo: null
+      }
+    ],
+    updateTime: "Updated as on 02-Dec-2026 10:20:11 hrs"
+  };
+
+  it("parses Matangi fixture accurately, skips header row data[0], parses 3.3902247E7 via Number(), ignores empty sub-rows, and parses IST updateTime", () => {
+    const expectedIstMs = Date.UTC(2026, 11, 2, 4, 50, 11); // 02-Dec-2026 10:20:11 IST
+    expect(parseNseUpdateTimeIstMs("Updated as on 02-Dec-2026 10:20:11 hrs", REF_MS)).toBe(
+      expectedIstMs
+    );
+    expect(parseNseNumericString("3.3902247E7")).toBe(33902247);
+    expect(parseNseNumericString("")).toBeUndefined();
+
+    const matangiTarget = {
+      symbol: "MATANGI",
+      companyName: "Matangi Rubber Limited",
+      boardType: "MAINBOARD" as const
+    };
+    const parsed = parseNseBidDetailsPayload(
+      JSON.stringify(MATANGI_FIXTURE),
+      matangiTarget,
+      "nse_bid_details",
+      REF_MS
+    );
+    expect(parsed).not.toBeNull();
+    expect(parsed).toMatchObject({
+      totalSharesOffered: 5093891,
+      totalSharesBid: 33902247,
+      updateTimeRaw: "Updated as on 02-Dec-2026 10:20:11 hrs"
+    });
+    expect(parsed!.record).toMatchObject({
+      companyName: "Matangi Rubber Limited",
+      boardType: "MAINBOARD",
+      nseSymbol: "MATANGI",
+      source: "nse_bid_details",
+      isAuthoritative: true,
+      qibSubX: 3.51,
+      niiSubX: 9.76,
+      bNiiSubX: 8.09,
+      sNiiSubX: 13.09,
+      retailSubX: 7.12,
+      totalSubX: 6.66,
+      subUpdatedAtMs: expectedIstMs,
+      hasExplicitTimestamp: true
+    });
+
+    const record = parseNseBidDetailsJson(
+      JSON.stringify(MATANGI_FIXTURE),
+      matangiTarget,
+      "nse_bid_details",
+      REF_MS
+    );
+    expect(record).toEqual(parsed!.record);
+  });
+
+  it("unconditionally skips data[0] header row even if it looks parseable, and computes totalSubX from scientific-notation bid/offered when noOfTime is blank", () => {
+    const payload = {
+      data: [
+        // data[0] MUST be skipped even though srNo="1" and noOfTime="99.99"
+        {
+          category: "Qualified Institutional Buyers(QIBs)",
+          noOfSharesOffered: "1000",
+          noOfTime: "99.99",
+          noOfsharesBid: "99990",
+          srNo: "1"
+        },
+        {
+          category: "Qualified Institutional Buyers(QIBs)",
+          noOfSharesOffered: "1455397.0",
+          noOfTime: "3.509",
+          noOfsharesBid: "5107000.0",
+          srNo: "1"
+        },
+        {
+          category: "Total",
+          noOfSharesOffered: "5093891.0",
+          noOfTime: "",
+          noOfsharesBid: "3.3902247E7",
+          srNo: null
+        }
+      ],
+      updateTime: "Updated as on 02-Dec-2026 10:20:11 hrs"
+    };
+
+    const parsed = parseNseBidDetailsPayload(
+      JSON.stringify(payload),
+      { symbol: "MATANGI", companyName: "Matangi Rubber Limited", boardType: "MAINBOARD" },
+      "nse_bid_details",
+      REF_MS
+    );
+    expect(parsed).not.toBeNull();
+    expect(parsed!.record.qibSubX).toBe(3.51);
+    expect(parsed!.totalSharesBid).toBe(33902247);
+    expect(parsed!.totalSharesOffered).toBe(5093891);
+    expect(parsed!.record.totalSubX).toBe(6.66);
+  });
+
+  it("extracts smeExchange NSE_SME vs BSE_SME from InvestorGain badges", () => {
+    expect(parseInvestorGainNameBadge("Airpro Technology NSE SME GM")).toMatchObject({
+      companyName: "Airpro Technology",
+      boardType: "SME",
+      smeExchange: "NSE_SME"
+    });
+    expect(parseInvestorGainNameBadge("Antala Industries BSE SME")).toMatchObject({
+      companyName: "Antala Industries",
+      boardType: "SME",
+      smeExchange: "BSE_SME"
+    });
+    expect(parseInvestorGainNameBadge("Foodlink F&B Holdings IPO CT").smeExchange).toBeUndefined();
   });
 });
 

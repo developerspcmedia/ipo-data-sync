@@ -269,6 +269,76 @@ export function parseOrdinalIstTimestampMs(
 }
 
 /**
+ * Parses NSE `updateTime` timestamps as IST, e.g.:
+ * - "Updated as on 02-Dec-2026 10:20:11 hrs"
+ * - "02-Dec-2026 10:20:11"
+ * - "02 Dec 2026 10:20"
+ * - "27-Nov-2026 17:55"
+ */
+export function parseNseUpdateTimeIstMs(
+  raw: string | null | undefined,
+  referenceMs: number = Date.now()
+): number | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^(?:updated\s+)?as\s+on\s+/i, "")
+    .replace(/\s*(?:hrs\.?|hours?|ist)\s*$/i, "")
+    .trim();
+  if (!cleaned) return null;
+
+  const m = cleaned.match(
+    /^(\d{1,2})(st|nd|rd|th)?[\s\-\/]+([A-Za-z]{3,9})(?:[\s\-\/,]+(\d{2,4}))?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM))?$/i
+  );
+  if (m) {
+    const day = Number(m[1]);
+    const ordinal = m[2]?.toLowerCase();
+    const month = MONTH_MAP[m[3].toLowerCase()];
+    const rawYear = m[4] ? Number(m[4]) : undefined;
+    let hours = Number(m[5]);
+    const minutes = Number(m[6]);
+    const seconds = m[7] ? Number(m[7]) : 0;
+    const ampm = m[8]?.toUpperCase();
+
+    if (
+      !month ||
+      day < 1 ||
+      day > 31 ||
+      minutes < 0 ||
+      minutes > 59 ||
+      seconds < 0 ||
+      seconds > 59
+    ) {
+      return null;
+    }
+    if (ordinal && expectedOrdinalSuffix(day) !== ordinal) return null;
+
+    if (ampm) {
+      if (hours < 1 || hours > 12) return null;
+      if (ampm === "PM" && hours < 12) hours += 12;
+      if (ampm === "AM" && hours === 12) hours = 0;
+    } else if (hours < 0 || hours > 23) {
+      return null;
+    }
+
+    let dateStartMs: number | null;
+    if (rawYear !== undefined) {
+      const year = rawYear < 100 ? 2000 + rawYear : rawYear;
+      dateStartMs = istDateToUtcMs(year, month, day);
+    } else {
+      dateStartMs = resolveYearlessDate(month, day, referenceMs);
+    }
+
+    if (dateStartMs === null) return null;
+    return dateStartMs + ((hours * 60 + minutes) * 60 + seconds) * 1000;
+  }
+
+  return parseOrdinalIstTimestampMs(cleaned, referenceMs);
+}
+
+/**
  * Splits a concatenated InvestorGain Total cell such as:
  * - "1.4927th Nov 17:55" -> { valueText: "1.49", timestampText: "27th Nov 17:55", subUpdatedAtMs }
  * - "0.827th Nov 17:55"  -> { valueText: "0.8",  timestampText: "27th Nov 17:55", subUpdatedAtMs }

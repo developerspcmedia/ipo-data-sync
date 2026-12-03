@@ -206,14 +206,14 @@ export class PoliteHttpClient {
     return this.nseWarmupPromise;
   }
 
-  async fetchNseJson(url: string): Promise<HttpResponseResult> {
+  async fetchNseJson(url: string, referer?: string): Promise<HttpResponseResult> {
     const cookie = await this.warmUpNseSession();
     return this.fetchText(url, {
       maxRetries: 0,
       skipRetryOnAuthError: true,
       headers: {
         Accept: "application/json,text/plain,*/*",
-        Referer: "https://www.nseindia.com/market-data/all-upcoming-issues-ipo",
+        Referer: referer ?? "https://www.nseindia.com/market-data/all-upcoming-issues-ipo",
         "X-Requested-With": "XMLHttpRequest",
         ...(cookie ? { Cookie: cookie } : {})
       }

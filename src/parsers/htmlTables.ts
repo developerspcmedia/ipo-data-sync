@@ -14,6 +14,7 @@ import {
   decodeCfEmail,
   detectBoardType,
   detectExplicitBoardType,
+  detectSmeExchange,
   hasUncleanNameArtifacts,
   inferBoardTypeFromMinApplication,
   isPlaceholderCompanyName,
@@ -27,6 +28,7 @@ import type {
   IpoStatus,
   RawIpoRecord,
   RawSubscriptionRecord,
+  SmeExchange,
   SubscriptionColumnsDebugInfo,
   SubscriptionDebugRow
 } from "../types.js";
@@ -216,6 +218,7 @@ function extractListingPriceFromCell($: cheerio.CheerioAPI, cellEl: any): number
 interface ParsedInvestorGainNameCell {
   companyName: string;
   boardType?: BoardType;
+  smeExchange?: SmeExchange;
   statusHint?: IpoStatus;
   investorgainId?: string;
   listingPrice?: number;
@@ -228,6 +231,7 @@ interface ParsedInvestorGainNameCell {
  *   (which also contains GMP text).
  * - `investorgainId` = numeric ID from the first `<a>` href (e.g. ".../1810/" -> "1810").
  * - `boardType` = from first badge span: "IPO" -> MAINBOARD; any badge containing "SME" -> SME.
+ * - `smeExchange` = "NSE_SME" or "BSE_SME" when the badge specifies NSE SME / BSE SME.
  * - Other badge (O, U, CT, L, ...) = `statusHint` only.
  * - Optional `listingPrice` decoded from Cloudflare `data-cfemail` (`L@<price>`) on catalog page.
  * - Falls back to cleaned cell text (with GMP stripped) when no `<a>` exists.
@@ -260,12 +264,16 @@ function parseInvestorGainNameCell(
           .toArray();
 
   let badgeBoardType: BoardType | undefined;
+  let badgeSmeExchange: SmeExchange | undefined;
   let statusHint: IpoStatus | undefined;
 
   for (const spanEl of fallbackSpans) {
     const text = $(spanEl).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
     if (!text || /\bgmp\b/i.test(text)) continue;
     const upper = text.toUpperCase();
+    if (badgeSmeExchange === undefined) {
+      badgeSmeExchange = detectSmeExchange(text);
+    }
     if (badgeBoardType === undefined) {
       if (upper.includes("SME")) {
         badgeBoardType = "SME";
@@ -289,10 +297,12 @@ function parseInvestorGainNameCell(
     const textAttr = $firstLink.text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
     const rawAnchorName = titleAttr || textAttr;
     const parsedAnchor = parseInvestorGainNameBadge(rawAnchorName);
+    const smeExchange = badgeSmeExchange ?? parsedAnchor.smeExchange;
 
     return {
       companyName: parsedAnchor.companyName,
       boardType: badgeBoardType ?? parsedAnchor.boardType,
+      ...(smeExchange !== undefined ? { smeExchange } : {}),
       statusHint: statusHint ?? mapInvestorGainStatusCode(parsedAnchor.statusLetter ?? ""),
       investorgainId,
       listingPrice: listingPrice ?? (options.extractListingPrice ? parsedAnchor.listingPrice : undefined),
@@ -303,9 +313,11 @@ function parseInvestorGainNameCell(
   // Fallback when cell has no <a> link (plain text / legacy table rows)
   const rawCellText = extractCellTextWithoutGmp($, cellEl);
   const parsed = parseInvestorGainNameBadge(rawCellText);
+  const smeExchange = badgeSmeExchange ?? parsed.smeExchange;
   return {
     companyName: parsed.companyName,
     boardType: badgeBoardType ?? parsed.boardType,
+    ...(smeExchange !== undefined ? { smeExchange } : {}),
     statusHint: statusHint ?? mapInvestorGainStatusCode(parsed.statusLetter ?? ""),
     investorgainId,
     listingPrice: listingPrice ?? (options.extractListingPrice ? parsed.listingPrice : undefined),
@@ -530,7 +542,7 @@ export function parseInvestorGainCatalogHtml(
     const parsedName = parseInvestorGainNameCell($, cellsByField.nameEl, {
       extractListingPrice: true
     });
-    const { companyName, boardType: badgeBoard, statusHint, investorgainId, listingPrice } =
+    const { companyName, boardType: badgeBoard, smeExchange, statusHint, investorgainId, listingPrice } =
       parsedName;
 
     if (hasUncleanNameArtifacts(companyName)) {
@@ -593,6 +605,7 @@ export function parseInvestorGainCatalogHtml(
     ipoRecords.push({
       companyName,
       boardType,
+      ...(smeExchange !== undefined ? { smeExchange } : {}),
       boardTypeConfidence,
       source: sourceName,
       isAuthoritative: false,
@@ -1149,7 +1162,7 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
         const parsedName = parseInvestorGainNameCell($, row.nameEl, {
           extractListingPrice: false
         });
-        const { companyName, boardType: badgeBoard, investorgainId } = parsedName;
+        const { companyName, boardType: badgeBoard, smeExchange, investorgainId } = parsedName;
 
         if (hasUncleanNameArtifacts(companyName)) {
           log(
@@ -1231,6 +1244,7 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
         results.push({
           companyName,
           boardType,
+          ...(smeExchange !== undefined ? { smeExchange } : {}),
           source: sourceName,
           isAuthoritative: false,
           ...(investorgainId !== undefined ? { investorgainId } : {}),
@@ -1325,12 +1339,13 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
             return {
               companyName: p.companyName,
               boardType: p.boardType,
+              ...(p.smeExchange !== undefined ? { smeExchange: p.smeExchange } : {}),
               investorgainId: undefined,
               rawNameForLog: cleanedRaw
             };
           })();
 
-      const { companyName, boardType: badgeBoard, investorgainId } = parsedName;
+      const { companyName, boardType: badgeBoard, smeExchange, investorgainId } = parsedName;
       if (hasUncleanNameArtifacts(companyName)) {
         log(
           JSON.stringify({
@@ -1384,6 +1399,7 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
             results.push({
               companyName,
               boardType,
+              ...(smeExchange !== undefined ? { smeExchange } : {}),
               source: sourceName,
               isAuthoritative: false,
               ...(investorgainId !== undefined ? { investorgainId } : {}),
@@ -1400,7 +1416,6 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
         rowCells[colTotal],
         nowMs
       );
-
       const readSubCol = (idx: number): number | undefined =>
         idx !== -1 && idx < rowCells.length ? parseSubscriptionX(rowCells[idx].text) : undefined;
 
@@ -1456,6 +1471,7 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
       results.push({
         companyName,
         boardType,
+        ...(smeExchange !== undefined ? { smeExchange } : {}),
         source: sourceName,
         isAuthoritative: false,
         ...(investorgainId !== undefined ? { investorgainId } : {}),

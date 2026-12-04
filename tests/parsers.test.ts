@@ -30,12 +30,15 @@ import {
 } from "../src/parsers/investorgain.js";
 import {
   extractNseBidDetailCategories,
+  extractNseBidDetailsLayout,
   parseNseBidDetailsJson,
   parseNseBidDetailsPayload,
   parseNseIpoJson,
   parseNseNumericString,
   parseNseSubscriptionJson
 } from "../src/parsers/nse.js";
+import type { PoliteHttpClient } from "../src/http.js";
+import { fetchNseBidDetailsForLiveIpos, resetRememberedNseSmeSeries } from "../src/sources.js";
 
 const REF_MS = istDateToUtcMs(2026, 11, 27)! + 12 * 60 * 60 * 1000;
 
@@ -1104,7 +1107,7 @@ describe("InvestorGain live subscription HTML parser (report 333)", () => {
           }
         ]
       }),
-      "investorgain_gmp",
+      "investorgain_catalog",
       REF_MS
     );
     expect(igRows).toHaveLength(1);
@@ -1796,7 +1799,433 @@ describe("NSE /api/ipo-bid-details JSON parser (Matangi fixture, header skip, sc
     });
     expect(parseInvestorGainNameBadge("Foodlink F&B Holdings IPO CT").smeExchange).toBeUndefined();
   });
+
+  it("matches NSE bid details by category text first (SM and EQ layouts) and srNo second, leaving unparsed categories undefined", () => {
+    const smPayload = {
+      data: [
+        {
+          category: "Category",
+          noOfSharesOffered: "Shares Offered",
+          noOfTime: "No. of times",
+          noOfsharesBid: "Shares Bid",
+          srNo: "Sr. No."
+        },
+        // SM layout puts Market Maker at srNo="1" and shifts QIB/NII/Retail down
+        {
+          category: "Market Maker",
+          noOfSharesOffered: "100000",
+          noOfTime: "1.00",
+          noOfsharesBid: "100000",
+          srNo: "1"
+        },
+        {
+          category: "Qualified Institutional Buyers(QIBs)",
+          noOfSharesOffered: "500000",
+          noOfTime: "11.65",
+          noOfsharesBid: "5825000",
+          srNo: "2"
+        },
+        {
+          category: "Non Institutional Investors",
+          noOfSharesOffered: "400000",
+          noOfTime: "7.64",
+          noOfsharesBid: "3056000",
+          srNo: "3"
+        },
+        {
+          category: "b) Non Institutional Investors (Bid amount of more than Ten Lakh Rupees)",
+          noOfSharesOffered: "260000",
+          noOfTime: "8.31",
+          noOfsharesBid: "2160600",
+          srNo: "3.1"
+        },
+        {
+          category: "a) Non Institutional Investors (Bid amount of more than Two Lakh Rupees and upto Ten Lakh Rupees)",
+          noOfSharesOffered: "140000",
+          noOfTime: "6.31",
+          noOfsharesBid: "883400",
+          srNo: "3.2"
+        },
+        {
+          category: "Retail Individual Investors (RIIs)",
+          noOfSharesOffered: "900000",
+          noOfTime: "8.75",
+          noOfsharesBid: "7875000",
+          srNo: "4"
+        },
+        {
+          category: "Employees",
+          noOfSharesOffered: "50000",
+          noOfTime: "",
+          noOfsharesBid: "",
+          srNo: "5"
+        },
+        {
+          category: "Total",
+          noOfSharesOffered: "1950000",
+          noOfTime: "9.33",
+          noOfsharesBid: "18193500",
+          srNo: null
+        }
+      ],
+      updateTime: "Updated as on 02-Dec-2026 10:20:11 hrs"
+    };
+
+    const layout = extractNseBidDetailsLayout(JSON.stringify(smPayload));
+    expect(layout).toHaveLength(9);
+    expect(layout[1]).toEqual({ srNo: "1", category: "Market Maker" });
+    expect(layout[2]).toEqual({ srNo: "2", category: "Qualified Institutional Buyers(QIBs)" });
+    // Ensure layout objects contain ONLY srNo and category (no numeric values)
+    for (const row of layout) {
+      expect(Object.keys(row).sort()).toEqual(["category", "srNo"]);
+    }
+
+    const parsed = parseNseBidDetailsPayload(
+      JSON.stringify(smPayload),
+      { symbol: "AJPACK", companyName: "Ajpack Packaging Limited", boardType: "SME" },
+      "nse_bid_details",
+      REF_MS
+    );
+    expect(parsed).not.toBeNull();
+    expect(parsed!.record).toMatchObject({
+      qibSubX: 11.65,
+      niiSubX: 7.64,
+      bNiiSubX: 8.31,
+      sNiiSubX: 6.31,
+      retailSubX: 8.75,
+      totalSubX: 9.33
+    });
+    // Blank Employees noOfTime stays undefined (never 0)
+    expect(parsed!.record.employeeSubX).toBeUndefined();
+
+    // Fallback to srNo when category text is generic/unrecognized (with noOfSharesOffered > 0)
+    const srNoFallbackPayload = {
+      data: [
+        { category: "Header", noOfSharesOffered: "Offered", noOfTime: "Times", srNo: "Sr" },
+        { category: "Bucket A", noOfSharesOffered: "100000", noOfTime: "2.50", srNo: "1" },
+        { category: "Bucket B", noOfSharesOffered: "100000", noOfTime: "3.50", srNo: "2" },
+        { category: "Bucket B1", noOfSharesOffered: "60000", noOfTime: "4.00", srNo: "2.1" },
+        { category: "Bucket B2", noOfSharesOffered: "40000", noOfTime: "2.75", srNo: "2.2" },
+        { category: "Bucket C", noOfSharesOffered: "200000", noOfTime: "5.25", srNo: "3" },
+        { category: "Total", noOfSharesOffered: "400000", noOfTime: "4.10", srNo: null }
+      ],
+      updateTime: "Updated as on 02-Dec-2026 10:20:11 hrs"
+    };
+    const fallbackParsed = parseNseBidDetailsPayload(
+      JSON.stringify(srNoFallbackPayload),
+      { symbol: "FALLBACK", companyName: "Fallback Corp", boardType: "MAINBOARD" },
+      "nse_bid_details",
+      REF_MS
+    );
+    expect(fallbackParsed!.record).toMatchObject({
+      qibSubX: 2.5,
+      niiSubX: 3.5,
+      bNiiSubX: 4.0,
+      sNiiSubX: 2.75,
+      retailSubX: 5.25,
+      totalSubX: 4.1
+    });
+  });
+
+  it("logs nse_bid_details_sm_layout once per run for one SM symbol with only srNo and category (no values)", async () => {
+    resetRememberedNseSmeSeries();
+    const smBody = JSON.stringify({
+      data: [
+        { category: "Category", noOfSharesOffered: "Offered", noOfTime: "Times", noOfsharesBid: "Bid", srNo: "Sr. No." },
+        { category: "Market Maker", noOfSharesOffered: "100000", noOfTime: "1.00", noOfsharesBid: "100000", srNo: "1" },
+        { category: "Qualified Institutional Buyers(QIBs)", noOfSharesOffered: "500000", noOfTime: "9.50", noOfsharesBid: "4750000", srNo: "2" },
+        { category: "Retail Individual Investors (RIIs)", noOfSharesOffered: "500000", noOfTime: "6.25", noOfsharesBid: "3125000", srNo: "3" },
+        { category: "Total", noOfSharesOffered: "1100000", noOfTime: "7.25", noOfsharesBid: "7975000", srNo: null }
+      ],
+      updateTime: "Updated as on 02-Dec-2026 10:20:11 hrs"
+    });
+
+    const stubClient = {
+      fetchNseJson: async (url: string) => {
+        if (url.includes("series=SM")) {
+          return { ok: true, status: 200, body: smBody, contentType: "application/json" };
+        }
+        return { ok: false, status: 404, body: "", contentType: "text/html", error: "HTTP 404" };
+      }
+    } as unknown as PoliteHttpClient;
+
+    const logs: string[] = [];
+    await fetchNseBidDetailsForLiveIpos(
+      stubClient,
+      [
+        { symbol: "AJPACK", companyName: "Ajpack Packaging Limited", boardType: "SME" },
+        { symbol: "SECOND", companyName: "Second SME Limited", boardType: "SME" }
+      ],
+      (line) => logs.push(line),
+      REF_MS
+    );
+
+    const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    const layoutLogs = parsedLogs.filter((e) => e.event === "nse_bid_details_sm_layout");
+    expect(layoutLogs).toHaveLength(1);
+    expect(layoutLogs[0]).toMatchObject({
+      event: "nse_bid_details_sm_layout",
+      symbol: "AJPACK",
+      series: "SM"
+    });
+    const rows = layoutLogs[0].rows as Array<Record<string, unknown>>;
+    expect(rows).toHaveLength(5);
+    for (const row of rows) {
+      expect(Object.keys(row).sort()).toEqual(["category", "srNo"]);
+    }
+    expect(JSON.stringify(layoutLogs[0])).not.toContain("9.50");
+    expect(JSON.stringify(layoutLogs[0])).not.toContain("4750000");
+  });
+
+  it("parses exact A J Packaging NSE SME (series SM) payload: all multiples null, retail null, '2.95176E7' parsed as 29517600, while Matangi EQ still parses", () => {
+    const AJ_PACKAGING_SM_FIXTURE = {
+      data: [
+        {
+          category: "Category",
+          noOfSharesOffered: "No. of Shares Offered",
+          noOfTime: "No. of times",
+          noOfsharesBid: "No. of Shares Bid",
+          srNo: "Sr. No."
+        },
+        {
+          category: "Qualified Institutional Buyers(QIBs)",
+          noOfSharesOffered: "0",
+          noOfTime: "0.00",
+          noOfsharesBid: "11980800",
+          srNo: "1"
+        },
+        {
+          category: "Domestic Financial Institutions(Banks/ Financial Institutions(FIs)/ Insurance Companies)",
+          noOfSharesOffered: "",
+          noOfTime: "",
+          noOfsharesBid: "400000",
+          srNo: "1(a)"
+        },
+        {
+          category: "Mutual Funds",
+          noOfSharesOffered: "",
+          noOfTime: "",
+          noOfsharesBid: "5000000",
+          srNo: "1(b)"
+        },
+        {
+          category: "Foreign Institutional Investors(FIIs)",
+          noOfSharesOffered: "",
+          noOfTime: "",
+          noOfsharesBid: "6000000",
+          srNo: "1(c)"
+        },
+        {
+          category: "Others",
+          noOfSharesOffered: "",
+          noOfTime: "",
+          noOfsharesBid: "580800",
+          srNo: "1(d)"
+        },
+        {
+          category: "Non Institutional Investors",
+          noOfSharesOffered: "0",
+          noOfTime: "0.00",
+          noOfsharesBid: "17536800",
+          srNo: "2"
+        },
+        {
+          category: "b) Non Institutional Investors (Bid amount of more than Ten Lakh Rupees)",
+          noOfSharesOffered: "0",
+          noOfTime: "0.00",
+          noOfsharesBid: "13536800",
+          srNo: "2.1"
+        },
+        {
+          category: "Corporates",
+          noOfSharesOffered: "",
+          noOfTime: "",
+          noOfsharesBid: "8000000",
+          srNo: "2.1(a)"
+        },
+        {
+          category: "Individuals(Other than RIIs)",
+          noOfSharesOffered: "",
+          noOfTime: "",
+          noOfsharesBid: "5000000",
+          srNo: "2.1(b)"
+        },
+        {
+          category: "Others",
+          noOfSharesOffered: "",
+          noOfTime: "",
+          noOfsharesBid: "536800",
+          srNo: "2.1(c)"
+        },
+        {
+          category: "a) Non Institutional Investors (Bid amount of more than Two Lakh Rupees and upto Ten Lakh Rupees)",
+          noOfSharesOffered: "0",
+          noOfTime: "0.00",
+          noOfsharesBid: "4000000",
+          srNo: "2.2"
+        },
+        {
+          category: "Corporates",
+          noOfSharesOffered: "",
+          noOfTime: "",
+          noOfsharesBid: "1500000",
+          srNo: "2.2(a)"
+        },
+        {
+          category: "Individuals(Other than RIIs)",
+          noOfSharesOffered: "",
+          noOfTime: "",
+          noOfsharesBid: "2000000",
+          srNo: "2.2(b)"
+        },
+        {
+          category: "Others",
+          noOfSharesOffered: "",
+          noOfTime: "",
+          noOfsharesBid: "500000",
+          srNo: "2.2(c)"
+        },
+        {
+          category: "Total",
+          noOfSharesOffered: "0.0",
+          noOfTime: "0.00",
+          noOfsharesBid: "2.95176E7",
+          srNo: null
+        }
+      ],
+      updateTime: "Updated as on 03-Dec-2026 19:00:48 hrs"
+    };
+
+    const parsedSm = parseNseBidDetailsPayload(
+      JSON.stringify(AJ_PACKAGING_SM_FIXTURE),
+      {
+        symbol: "AJPACK",
+        companyName: "A J Packaging Limited",
+        boardType: "SME",
+        smeExchange: "NSE_SME",
+        series: "SM"
+      },
+      "nse_bid_details",
+      REF_MS
+    );
+
+    expect(parsedSm).not.toBeNull();
+    // Rule 1 & Rule 2: noOfSharesOffered is 0/0.0 and Retail row is absent -> ALL multiples are null (never 0)
+    expect(parsedSm!.multiples).toEqual({
+      qibSubX: null,
+      niiSubX: null,
+      bNiiSubX: null,
+      sNiiSubX: null,
+      retailSubX: null,
+      employeeSubX: null,
+      totalSubX: null
+    });
+    expect(parsedSm!.record.qibSubX).toBeUndefined();
+    expect(parsedSm!.record.niiSubX).toBeUndefined();
+    expect(parsedSm!.record.bNiiSubX).toBeUndefined();
+    expect(parsedSm!.record.sNiiSubX).toBeUndefined();
+    expect(parsedSm!.record.retailSubX).toBeUndefined();
+    expect(parsedSm!.record.employeeSubX).toBeUndefined();
+    expect(parsedSm!.record.totalSubX).toBeUndefined();
+
+    // Scientific notation "2.95176E7" parsed as 29517600 + all raw bid counts captured
+    expect(parsedSm!.totalSharesBid).toBe(29517600);
+    expect(parsedSm!.totalSharesOffered).toBe(0);
+    expect(parsedSm!.bids).toEqual({
+      qibBid: 11980800,
+      niiBid: 17536800,
+      bNiiBid: 13536800,
+      sNiiBid: 4000000,
+      totalBid: 29517600
+    });
+    expect(parsedSm!.record).toMatchObject({
+      nseSeries: "SM",
+      qibBid: 11980800,
+      niiBid: 17536800,
+      bNiiBid: 13536800,
+      sNiiBid: 4000000,
+      totalBid: 29517600,
+      hasExplicitTimestamp: true
+    });
+    expect(parsedSm!.record.subUpdatedAtMs).toBe(Date.UTC(2026, 11, 3, 13, 30, 48));
+
+    // Rule 6: Mainboard (series EQ) fixture (Matangi) with noOfSharesOffered > 0 still parses as before
+    const MATANGI_EQ_FIXTURE = {
+      data: [
+        {
+          category: "Category",
+          noOfSharesOffered: "No. of Shares Offered",
+          noOfTime: "No. of times",
+          noOfsharesBid: "No. of Shares Bid",
+          srNo: "Sr. No."
+        },
+        {
+          category: "Qualified Institutional Buyers(QIBs)",
+          noOfSharesOffered: "1455397.0",
+          noOfTime: "3.51",
+          noOfsharesBid: "5107000.0",
+          srNo: "1"
+        },
+        {
+          category: "Non Institutional Investors",
+          noOfSharesOffered: "1091548.0",
+          noOfTime: "9.76",
+          noOfsharesBid: "10653500.0",
+          srNo: "2"
+        },
+        {
+          category: "b) Non Institutional Investors (Bid amount of more than Ten Lakh Rupees)",
+          noOfSharesOffered: "727699.0",
+          noOfTime: "8.09",
+          noOfsharesBid: "5887000.0",
+          srNo: "2.1"
+        },
+        {
+          category: "a) Non Institutional Investors (Bid amount of more than Two Lakh Rupees and upto Ten Lakh Rupees)",
+          noOfSharesOffered: "363849.0",
+          noOfTime: "13.09",
+          noOfsharesBid: "4762500.0",
+          srNo: "2.2"
+        },
+        {
+          category: "Retail Individual Investors(RIIs)",
+          noOfSharesOffered: "2546946.0",
+          noOfTime: "7.12",
+          noOfsharesBid: "18141747.0",
+          srNo: "3"
+        },
+        {
+          category: "Total",
+          noOfSharesOffered: "5093891.0",
+          noOfTime: "6.66",
+          noOfsharesBid: "3.3902247E7",
+          srNo: null
+        }
+      ],
+      updateTime: "Updated as on 02-Dec-2026 10:20:11 hrs"
+    };
+
+    const parsedEq = parseNseBidDetailsPayload(
+      JSON.stringify(MATANGI_EQ_FIXTURE),
+      { symbol: "MATANGI", companyName: "Matangi Rubber Limited", boardType: "MAINBOARD", series: "EQ" },
+      "nse_bid_details",
+      REF_MS
+    );
+    expect(parsedEq).not.toBeNull();
+    expect(parsedEq!.multiples).toEqual({
+      totalSubX: 6.66,
+      qibSubX: 3.51,
+      niiSubX: 9.76,
+      bNiiSubX: 8.09,
+      sNiiSubX: 13.09,
+      retailSubX: 7.12,
+      employeeSubX: null
+    });
+    expect(parsedEq!.totalSharesBid).toBe(33902247);
+  });
 });
+
+
 
 
 

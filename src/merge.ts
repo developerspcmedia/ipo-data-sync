@@ -30,6 +30,7 @@ import type {
   IpoStatus,
   ItemSourceCounts,
   MergeConflict,
+  NseSetRejectedNotice,
   NseSubscriptionSnapshot,
   PriceBandIncompleteNotice,
   RawIpoRecord,
@@ -37,7 +38,8 @@ import type {
   SelectionStats,
   SmeExchange,
   SubscriptionInconsistencyNotice,
-  SubscriptionScope
+  SubscriptionScope,
+  SubscriptionSource
 } from "./types.js";
 import {
   isValidSubscriptionValue,
@@ -60,6 +62,66 @@ export const SUBSCRIPTION_CONFLICT_THRESHOLD = 0.10; // 10%
 export const LEGACY_GMP_KEY_REGEX =
   /gmp|greymarket|graymarket|expectedgain|estimatedlist|estlist|sentiment|kostak|subjecttosauda/i;
 
+/**
+ * Renames any legacy source ID containing "gmp" so no source ID in code, logs,
+ * or Firestore `sources` arrays ever contains "gmp".
+ */
+export function sanitizeSourceName(sourceName: string): string {
+  const trimmed = sourceName.trim();
+  if (!trimmed) return trimmed;
+  const lower = trimmed.toLowerCase();
+  if (lower === "investorgain_gmp_html") return "investorgain_catalog_html";
+  if (lower === "investorgain_gmp") return "investorgain_catalog";
+  if (lower === "ipowatch_gmp") return "ipowatch_dates";
+  if (/gmp/i.test(trimmed)) {
+    return trimmed
+      .replace(/_gmp_/gi, "_catalog_")
+      .replace(/_gmp$/gi, "_catalog")
+      .replace(/^gmp_/gi, "catalog_")
+      .replace(/gmp/gi, "catalog");
+  }
+  return trimmed;
+}
+
+export function normalizeSubscriptionScope(
+  scope: string | undefined | null
+): SubscriptionScope | undefined {
+  if (!scope) return undefined;
+  if (scope === "COMBINED" || scope === "COMBINED_NSE_BSE") return "COMBINED_NSE_BSE";
+  if (scope === "NSE_ONLY") return "NSE_ONLY";
+  if (scope === "COMPLETE") return "COMPLETE";
+  return undefined;
+}
+
+export function toSubscriptionSource(
+  sourceName: string | undefined | null
+): SubscriptionSource | undefined {
+  if (!sourceName) return undefined;
+  const family = getSourceFamily(sourceName);
+  if (family === "investorgain") return "investorgain";
+  if (family === "nse") return "nse";
+  return undefined;
+}
+
+export function hasLegacyGmpSourceNames(
+  items: readonly unknown[],
+  bundleMeta?: { sourcesOk?: readonly string[]; sourcesFailed?: readonly string[] }
+): boolean {
+  if (bundleMeta?.sourcesOk?.some((s) => /gmp/i.test(s))) return true;
+  if (bundleMeta?.sourcesFailed?.some((s) => /gmp/i.test(s))) return true;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (Array.isArray(rec.sources) && rec.sources.some((s) => typeof s === "string" && /gmp/i.test(s))) {
+      return true;
+    }
+    if (typeof rec.subTotalSource === "string" && /gmp/i.test(rec.subTotalSource)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function hasLegacyGmpFields(items: readonly unknown[]): boolean {
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
@@ -77,10 +139,120 @@ export function stripLegacyGmpFields<T extends object>(item: T): T {
   for (const [key, value] of Object.entries(item as Record<string, unknown>)) {
     if (LEGACY_GMP_KEY_REGEX.test(key)) continue;
     if (value !== undefined) {
-      cleaned[key] = value;
+      if (key === "sources" && Array.isArray(value)) {
+        cleaned[key] = Array.from(
+          new Set(
+            value
+              .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+              .map(sanitizeSourceName)
+          )
+        ).sort();
+      } else if (key === "subTotalSource" && typeof value === "string") {
+        cleaned[key] = sanitizeSourceName(value);
+      } else if (key === "subscriptionScope" && typeof value === "string") {
+        const normalized = normalizeSubscriptionScope(value);
+        if (normalized) cleaned[key] = normalized;
+      } else {
+        cleaned[key] = value;
+      }
     }
   }
   return cleaned as T;
+}
+
+function toNullableFiniteNumber(val: unknown): number | null {
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function toNullableTimestampMs(val: unknown): number | null {
+  return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : null;
+}
+
+/**
+ * Normalizes subscription fields on a stored item so unknown/never-fetched values
+ * are represented as `null` (not `0`), while real fetched `"0.00"` values stay `0`.
+ */
+export function normalizeStoredSubscriptionFields(item: IpoBundleItem): IpoBundleItem {
+  const stripped = stripLegacyGmpFields(item);
+  const subUpdatedAtMs = toNullableTimestampMs(stripped.subUpdatedAtMs);
+  const hasSubSource = Boolean(stripped.subTotalSource || stripped.subscriptionSource);
+
+  const qib = toNullableFiniteNumber(stripped.qibSubX);
+  const bNii = toNullableFiniteNumber(stripped.bNiiSubX);
+  const sNii = toNullableFiniteNumber(stripped.sNiiSubX);
+  const nii = toNullableFiniteNumber(stripped.niiSubX);
+  const retail = toNullableFiniteNumber(stripped.retailSubX);
+  const emp = toNullableFiniteNumber(stripped.employeeSubX);
+  const total = toNullableFiniteNumber(stripped.totalSubX);
+
+  const hasAnyPositive = [qib, bNii, sNii, nii, retail, emp, total].some(
+    (v) => v !== null && v > 0
+  );
+
+  const nseSubscription: NseSubscriptionSnapshot | undefined = stripped.nseSubscription
+    ? stripped.nseSubscription.scope === "NSE_BIDS_ONLY"
+      ? {
+          totalSubX: null,
+          qibSubX: null,
+          bNiiSubX: null,
+          sNiiSubX: null,
+          niiSubX: null,
+          retailSubX: null,
+          qibBid: toNullableFiniteNumber(stripped.nseSubscription.qibBid),
+          niiBid: toNullableFiniteNumber(stripped.nseSubscription.niiBid),
+          bNiiBid: toNullableFiniteNumber(stripped.nseSubscription.bNiiBid),
+          sNiiBid: toNullableFiniteNumber(stripped.nseSubscription.sNiiBid),
+          totalBid: toNullableFiniteNumber(stripped.nseSubscription.totalBid),
+          updatedAtMs: toNullableTimestampMs(stripped.nseSubscription.updatedAtMs),
+          scope: "NSE_BIDS_ONLY"
+        }
+      : {
+          totalSubX: toNullableFiniteNumber(stripped.nseSubscription.totalSubX),
+          qibSubX: toNullableFiniteNumber(stripped.nseSubscription.qibSubX),
+          bNiiSubX: toNullableFiniteNumber(stripped.nseSubscription.bNiiSubX),
+          sNiiSubX: toNullableFiniteNumber(stripped.nseSubscription.sNiiSubX),
+          niiSubX: toNullableFiniteNumber(stripped.nseSubscription.niiSubX),
+          retailSubX: toNullableFiniteNumber(stripped.nseSubscription.retailSubX),
+          updatedAtMs: toNullableTimestampMs(stripped.nseSubscription.updatedAtMs),
+          scope: "NSE_ONLY"
+        }
+    : undefined;
+
+  const neverFetched = subUpdatedAtMs === null && !hasSubSource && !hasAnyPositive;
+  if (neverFetched) {
+    const normalized: IpoBundleItem = {
+      ...stripped,
+      qibSubX: null,
+      bNiiSubX: null,
+      sNiiSubX: null,
+      niiSubX: null,
+      retailSubX: null,
+      employeeSubX: null,
+      totalSubX: null,
+      subUpdatedAtMs: null,
+      ...(nseSubscription ? { nseSubscription } : {})
+    };
+    return normalized;
+  }
+
+  const derivedSubSource =
+    stripped.subscriptionSource ?? toSubscriptionSource(stripped.subTotalSource);
+  const normalizedScope = normalizeSubscriptionScope(stripped.subscriptionScope);
+
+  return {
+    ...stripped,
+    qibSubX: qib,
+    bNiiSubX: bNii,
+    sNiiSubX: sNii,
+    niiSubX: nii,
+    retailSubX: retail,
+    employeeSubX: emp,
+    totalSubX: total,
+    subUpdatedAtMs,
+    ...(derivedSubSource ? { subscriptionSource: derivedSubSource } : {}),
+    ...(normalizedScope ? { subscriptionScope: normalizedScope } : {}),
+    ...(nseSubscription ? { nseSubscription } : {})
+  };
 }
 
 /**
@@ -524,14 +696,14 @@ function createEmptyItem(
     priceHigh: 0,
     lotSize: 0,
     issueSizeCr: 0,
-    qibSubX: 0,
-    bNiiSubX: 0,
-    sNiiSubX: 0,
-    niiSubX: 0,
-    retailSubX: 0,
-    employeeSubX: 0,
-    totalSubX: 0,
-    subUpdatedAtMs: 0,
+    qibSubX: null,
+    bNiiSubX: null,
+    sNiiSubX: null,
+    niiSubX: null,
+    retailSubX: null,
+    employeeSubX: null,
+    totalSubX: null,
+    subUpdatedAtMs: null,
     registrarName: "",
     registrarUrl: "",
     sources: [],
@@ -584,40 +756,43 @@ function isSameSourceOrFamily(sourceA: string, sourceB: string | undefined): boo
 
 function isSameStoredSource(
   candidateSource: string,
-  item: Pick<IpoBundleItem, "subTotalSource" | "sources">
+  item: Pick<IpoBundleItem, "subscriptionSource" | "subTotalSource" | "sources">
 ): boolean {
+  const candFamily = getSourceFamily(candidateSource);
+  if (item.subscriptionSource) {
+    return item.subscriptionSource === candFamily;
+  }
   if (item.subTotalSource) {
     return isSameSourceOrFamily(candidateSource, item.subTotalSource);
   }
   if (item.sources.length === 0) return false;
-  const candFamily = getSourceFamily(candidateSource);
   const storedFamilies = new Set(item.sources.map((s) => getSourceFamily(s)));
   return storedFamilies.size === 1 && storedFamilies.has(candFamily);
 }
 
 interface SingleSourceSubscriptionSet {
   source: string;
-  qibSubX: number;
-  bNiiSubX: number;
-  sNiiSubX: number;
-  niiSubX: number;
-  retailSubX: number;
-  employeeSubX: number;
-  totalSubX: number;
-  updatedAtMs: number;
+  qibSubX: number | null;
+  bNiiSubX: number | null;
+  sNiiSubX: number | null;
+  niiSubX: number | null;
+  retailSubX: number | null;
+  employeeSubX: number | null;
+  totalSubX: number | null;
+  updatedAtMs: number | null;
   hasExplicitTimestamp: boolean;
   changed: boolean;
 }
 
 interface StoredSubscriptionValues {
-  qibSubX: number;
-  bNiiSubX: number;
-  sNiiSubX: number;
-  niiSubX: number;
-  retailSubX: number;
-  employeeSubX: number;
-  totalSubX: number;
-  updatedAtMs: number;
+  qibSubX: number | null;
+  bNiiSubX: number | null;
+  sNiiSubX: number | null;
+  niiSubX: number | null;
+  retailSubX: number | null;
+  employeeSubX: number | null;
+  totalSubX: number | null;
+  updatedAtMs: number | null;
 }
 
 function getRecordCategoryBounds(
@@ -653,14 +828,14 @@ function getRecordCategoryBounds(
   // Only fall back to stored categories when they came from the SAME source
   if (sameSourceStored) {
     const storedCats: number[] = [];
-    if (sameSourceStored.qibSubX > 0) storedCats.push(sameSourceStored.qibSubX);
-    if (sameSourceStored.niiSubX > 0) {
+    if (sameSourceStored.qibSubX !== null) storedCats.push(sameSourceStored.qibSubX);
+    if (sameSourceStored.niiSubX !== null) {
       storedCats.push(sameSourceStored.niiSubX);
     } else {
-      if (sameSourceStored.sNiiSubX > 0) storedCats.push(sameSourceStored.sNiiSubX);
-      if (sameSourceStored.bNiiSubX > 0) storedCats.push(sameSourceStored.bNiiSubX);
+      if (sameSourceStored.sNiiSubX !== null) storedCats.push(sameSourceStored.sNiiSubX);
+      if (sameSourceStored.bNiiSubX !== null) storedCats.push(sameSourceStored.bNiiSubX);
     }
-    if (sameSourceStored.retailSubX > 0) storedCats.push(sameSourceStored.retailSubX);
+    if (sameSourceStored.retailSubX !== null) storedCats.push(sameSourceStored.retailSubX);
     if (storedCats.length >= 2) {
       return {
         hasBounds: true,
@@ -696,7 +871,7 @@ function passesSingleSourceSanity(
     inconsistencies.push({
       id: item.id,
       companyName: item.companyName,
-      rejectedSource: rec.source,
+      rejectedSource: sanitizeSourceName(rec.source),
       rejectedTotalSubX: rec.totalSubX,
       minCategory,
       maxCategory,
@@ -717,32 +892,68 @@ function hasAnyCategoryValue(rec: RawSubscriptionRecord): boolean {
   );
 }
 
+function nullableNumbersEqual(a: number | null, b: number | null): boolean {
+  if (a === null && b === null) return true;
+  if (a === null || b === null) return false;
+  return Math.abs(a - b) <= 1e-9;
+}
+
 /**
- * Builds a single-source subscription set while enforcing the cumulative non-drop rule
- * versus the stored values from the SAME source during the same bidding period.
- * Never mixes values across different sources.
+ * Builds a single-source subscription set while enforcing:
+ * - Unknown / unparsed values stay `null` (never coerced to `0`).
+ * - Real `"0.00"` values stay `0`.
+ * - Cumulative non-drop rule vs stored values from the SAME source during the same bidding period.
+ * - Older explicit timestamps never overwrite newer known values from the same source.
+ * - Never mixes values across different sources.
  */
 function buildSingleSourceSet(
   rec: RawSubscriptionRecord,
   sameSourceStored: StoredSubscriptionValues | undefined,
   nowMs: number
 ): SingleSourceSubscriptionSet {
-  const pickMonotonic = (incoming: number | undefined, stored: number): number => {
-    const valid = incoming !== undefined && isValidSubscriptionValue(incoming) ? incoming : undefined;
+  const prevQib = sameSourceStored?.qibSubX ?? null;
+  const prevBNii = sameSourceStored?.bNiiSubX ?? null;
+  const prevSNii = sameSourceStored?.sNiiSubX ?? null;
+  const prevNii = sameSourceStored?.niiSubX ?? null;
+  const prevRetail = sameSourceStored?.retailSubX ?? null;
+  const prevEmployee = sameSourceStored?.employeeSubX ?? null;
+  const prevTotal = sameSourceStored?.totalSubX ?? null;
+  const prevUpdatedAtMs = sameSourceStored?.updatedAtMs ?? null;
+
+  const hasExplicitTimestamp = rec.hasExplicitTimestamp !== false;
+
+  // Never write an older snapshot over a known newer value from the same source
+  if (
+    hasExplicitTimestamp &&
+    prevUpdatedAtMs !== null &&
+    rec.subUpdatedAtMs > 0 &&
+    rec.subUpdatedAtMs < prevUpdatedAtMs
+  ) {
+    return {
+      source: sanitizeSourceName(rec.source),
+      qibSubX: prevQib,
+      bNiiSubX: prevBNii,
+      sNiiSubX: prevSNii,
+      niiSubX: prevNii,
+      retailSubX: prevRetail,
+      employeeSubX: prevEmployee,
+      totalSubX: prevTotal,
+      updatedAtMs: prevUpdatedAtMs,
+      hasExplicitTimestamp,
+      changed: false
+    };
+  }
+
+  const pickMonotonic = (
+    incoming: number | undefined,
+    stored: number | null
+  ): number | null => {
+    const valid =
+      incoming !== undefined && isValidSubscriptionValue(incoming) ? incoming : undefined;
     if (valid === undefined) return stored;
-    if (stored > 0 && valid < stored) return stored; // Cumulative rule: never drop vs stored same-source value
-    if (valid === 0 && stored > 0) return stored;
+    if (stored !== null && valid < stored) return stored; // Cumulative rule: never drop vs stored same-source value
     return valid;
   };
-
-  const prevQib = sameSourceStored?.qibSubX ?? 0;
-  const prevBNii = sameSourceStored?.bNiiSubX ?? 0;
-  const prevSNii = sameSourceStored?.sNiiSubX ?? 0;
-  const prevNii = sameSourceStored?.niiSubX ?? 0;
-  const prevRetail = sameSourceStored?.retailSubX ?? 0;
-  const prevEmployee = sameSourceStored?.employeeSubX ?? 0;
-  const prevTotal = sameSourceStored?.totalSubX ?? 0;
-  const prevUpdatedAtMs = sameSourceStored?.updatedAtMs ?? 0;
 
   const qibSubX = pickMonotonic(rec.qibSubX, prevQib);
   const bNiiSubX = pickMonotonic(rec.bNiiSubX, prevBNii);
@@ -753,31 +964,41 @@ function buildSingleSourceSet(
   const totalSubX = pickMonotonic(rec.totalSubX, prevTotal);
 
   const changed =
-    Math.abs(qibSubX - prevQib) > 1e-9 ||
-    Math.abs(bNiiSubX - prevBNii) > 1e-9 ||
-    Math.abs(sNiiSubX - prevSNii) > 1e-9 ||
-    Math.abs(niiSubX - prevNii) > 1e-9 ||
-    Math.abs(retailSubX - prevRetail) > 1e-9 ||
-    Math.abs(employeeSubX - prevEmployee) > 1e-9 ||
-    Math.abs(totalSubX - prevTotal) > 1e-9;
+    !nullableNumbersEqual(qibSubX, prevQib) ||
+    !nullableNumbersEqual(bNiiSubX, prevBNii) ||
+    !nullableNumbersEqual(sNiiSubX, prevSNii) ||
+    !nullableNumbersEqual(niiSubX, prevNii) ||
+    !nullableNumbersEqual(retailSubX, prevRetail) ||
+    !nullableNumbersEqual(employeeSubX, prevEmployee) ||
+    !nullableNumbersEqual(totalSubX, prevTotal);
 
-  const hasExplicitTimestamp = rec.hasExplicitTimestamp !== false;
-  let updatedAtMs = prevUpdatedAtMs;
-  if (hasExplicitTimestamp) {
-    if (rec.subUpdatedAtMs > 0) {
-      updatedAtMs =
-        prevUpdatedAtMs > 0 && !changed
-          ? Math.max(prevUpdatedAtMs, rec.subUpdatedAtMs)
-          : rec.subUpdatedAtMs;
-    } else if (changed) {
-      updatedAtMs = nowMs;
+  const hasAnyMetric =
+    qibSubX !== null ||
+    bNiiSubX !== null ||
+    sNiiSubX !== null ||
+    niiSubX !== null ||
+    retailSubX !== null ||
+    employeeSubX !== null ||
+    totalSubX !== null;
+
+  let updatedAtMs: number | null = prevUpdatedAtMs;
+  if (hasAnyMetric) {
+    if (hasExplicitTimestamp) {
+      if (rec.subUpdatedAtMs > 0) {
+        updatedAtMs =
+          prevUpdatedAtMs !== null
+            ? Math.max(prevUpdatedAtMs, rec.subUpdatedAtMs)
+            : rec.subUpdatedAtMs;
+      } else if (changed || prevUpdatedAtMs === null) {
+        updatedAtMs = nowMs;
+      }
+    } else if (changed || prevUpdatedAtMs === null) {
+      updatedAtMs = rec.subUpdatedAtMs > 0 ? rec.subUpdatedAtMs : nowMs;
     }
-  } else if (changed) {
-    updatedAtMs = rec.subUpdatedAtMs > 0 ? rec.subUpdatedAtMs : nowMs;
   }
 
   return {
-    source: rec.source,
+    source: sanitizeSourceName(rec.source),
     qibSubX,
     bNiiSubX,
     sNiiSubX,
@@ -801,7 +1022,7 @@ function toStoredHeadlineValues(item: IpoBundleItem): StoredSubscriptionValues {
     qibSubX: item.qibSubX,
     bNiiSubX: item.bNiiSubX,
     sNiiSubX: item.sNiiSubX,
-    niiSubX: item.niiSubX ?? 0,
+    niiSubX: item.niiSubX,
     retailSubX: item.retailSubX,
     employeeSubX: item.employeeSubX,
     totalSubX: item.totalSubX,
@@ -812,29 +1033,241 @@ function toStoredHeadlineValues(item: IpoBundleItem): StoredSubscriptionValues {
 function toStoredNseSnapshotValues(
   snap: NseSubscriptionSnapshot | undefined
 ): StoredSubscriptionValues | undefined {
-  if (!snap) return undefined;
+  if (!snap || snap.scope === "NSE_BIDS_ONLY") return undefined;
   return {
     qibSubX: snap.qibSubX,
     bNiiSubX: snap.bNiiSubX,
     sNiiSubX: snap.sNiiSubX,
     niiSubX: snap.niiSubX,
     retailSubX: snap.retailSubX,
-    employeeSubX: 0,
+    employeeSubX: null,
     totalSubX: snap.totalSubX,
     updatedAtMs: snap.updatedAtMs
   };
 }
 
-function hasAnySubscriptionMetric(set: SingleSourceSubscriptionSet): boolean {
+function hasAnyNseBidCount(rec: RawSubscriptionRecord): boolean {
   return (
-    set.totalSubX > 0 ||
-    set.qibSubX > 0 ||
-    set.bNiiSubX > 0 ||
-    set.sNiiSubX > 0 ||
-    set.niiSubX > 0 ||
-    set.retailSubX > 0 ||
-    set.employeeSubX > 0
+    (rec.qibBid !== undefined && Number.isFinite(rec.qibBid)) ||
+    (rec.niiBid !== undefined && Number.isFinite(rec.niiBid)) ||
+    (rec.bNiiBid !== undefined && Number.isFinite(rec.bNiiBid)) ||
+    (rec.sNiiBid !== undefined && Number.isFinite(rec.sNiiBid)) ||
+    (rec.totalBid !== undefined && Number.isFinite(rec.totalBid))
   );
+}
+
+function hasPositiveBidsWithZeroOrUnknownMultiple(
+  nseSet: Pick<
+    SingleSourceSubscriptionSet,
+    "totalSubX" | "qibSubX" | "niiSubX" | "bNiiSubX" | "sNiiSubX"
+  >,
+  nseRec: RawSubscriptionRecord
+): boolean {
+  const isZeroOrUnknown = (v: number | null): boolean => v === null || v <= 0;
+  if (nseRec.totalBid !== undefined && nseRec.totalBid > 0 && isZeroOrUnknown(nseSet.totalSubX)) {
+    return true;
+  }
+  if (nseRec.qibBid !== undefined && nseRec.qibBid > 0 && isZeroOrUnknown(nseSet.qibSubX)) {
+    return true;
+  }
+  if (nseRec.niiBid !== undefined && nseRec.niiBid > 0 && isZeroOrUnknown(nseSet.niiSubX)) {
+    return true;
+  }
+  if (nseRec.bNiiBid !== undefined && nseRec.bNiiBid > 0 && isZeroOrUnknown(nseSet.bNiiSubX)) {
+    return true;
+  }
+  if (nseRec.sNiiBid !== undefined && nseRec.sNiiBid > 0 && isZeroOrUnknown(nseSet.sNiiSubX)) {
+    return true;
+  }
+  return false;
+}
+
+function buildNseBidsOnlySnapshot(
+  rec: RawSubscriptionRecord,
+  existing: NseSubscriptionSnapshot | undefined,
+  nowMs: number
+): NseSubscriptionSnapshot {
+  const prev = existing?.scope === "NSE_BIDS_ONLY" ? existing : undefined;
+  const prevUpdatedAtMs = prev?.updatedAtMs ?? null;
+  const hasExplicitTimestamp = rec.hasExplicitTimestamp !== false;
+
+  if (
+    prev &&
+    hasExplicitTimestamp &&
+    prevUpdatedAtMs !== null &&
+    rec.subUpdatedAtMs > 0 &&
+    rec.subUpdatedAtMs < prevUpdatedAtMs
+  ) {
+    return prev;
+  }
+
+  const pickBid = (incoming: number | undefined, stored: number | null | undefined): number | null => {
+    const valid = incoming !== undefined && Number.isFinite(incoming) && incoming >= 0 ? incoming : undefined;
+    const prevVal = stored !== undefined && stored !== null && Number.isFinite(stored) ? stored : null;
+    if (valid === undefined) return prevVal;
+    if (prevVal !== null && valid < prevVal) return prevVal;
+    return valid;
+  };
+
+  const updatedAtMs =
+    rec.subUpdatedAtMs > 0
+      ? prevUpdatedAtMs !== null
+        ? Math.max(prevUpdatedAtMs, rec.subUpdatedAtMs)
+        : rec.subUpdatedAtMs
+      : prevUpdatedAtMs ?? nowMs;
+
+  return {
+    totalSubX: null,
+    qibSubX: null,
+    bNiiSubX: null,
+    sNiiSubX: null,
+    niiSubX: null,
+    retailSubX: null,
+    qibBid: pickBid(rec.qibBid, prev?.qibBid),
+    niiBid: pickBid(rec.niiBid, prev?.niiBid),
+    bNiiBid: pickBid(rec.bNiiBid, prev?.bNiiBid),
+    sNiiBid: pickBid(rec.sNiiBid, prev?.sNiiBid),
+    totalBid: pickBid(rec.totalBid, prev?.totalBid),
+    updatedAtMs,
+    scope: "NSE_BIDS_ONLY"
+  };
+}
+
+function hasAnySubscriptionMetric(
+  set: Pick<
+    SingleSourceSubscriptionSet,
+    "totalSubX" | "qibSubX" | "bNiiSubX" | "sNiiSubX" | "niiSubX" | "retailSubX" | "employeeSubX"
+  >
+): boolean {
+  return (
+    set.totalSubX !== null ||
+    set.qibSubX !== null ||
+    set.bNiiSubX !== null ||
+    set.sNiiSubX !== null ||
+    set.niiSubX !== null ||
+    set.retailSubX !== null ||
+    set.employeeSubX !== null
+  );
+}
+
+interface NseSetValidationResult {
+  valid: boolean;
+  reason?: string;
+  inconsistency?: {
+    rejectedTotalSubX: number;
+    minCategory: number;
+    maxCategory: number;
+  };
+}
+
+/**
+ * Validates an NSE subscription set before allowing it to be used as headline (or snapshot):
+ * 1. Reject if any bid count is > 0 while its corresponding multiple is 0 or unknown (null).
+ * 2. `totalSubX` must be non-null.
+ * 3. Required categories (`qibSubX`, `niiSubX`, `retailSubX`) must not be `null` when the IPO
+ *    has those categories (checked against InvestorGain reference when available, and requiring
+ *    `niiSubX` + `retailSubX` in general).
+ * 4. Not all category values `0` or `null` while `totalSubX > 0`.
+ * 5. NSE zeros must NEVER overwrite InvestorGain positive values.
+ * 6. `totalSubX` must lie between min and max of its non-null categories (5% tolerance).
+ */
+function validateNseSet(
+  nseSet: SingleSourceSubscriptionSet,
+  nseRec: RawSubscriptionRecord,
+  igRef: StoredSubscriptionValues | undefined
+): NseSetValidationResult {
+  if (hasPositiveBidsWithZeroOrUnknownMultiple(nseSet, nseRec)) {
+    return { valid: false, reason: "bids_positive_but_multiple_zero_or_unknown" };
+  }
+
+  if (nseSet.totalSubX === null) {
+    return { valid: false, reason: "missing_total" };
+  }
+
+  // Check required categories are not null when the IPO has those categories
+  const missingCategories: string[] = [];
+  if (igRef) {
+    if (igRef.qibSubX !== null && nseSet.qibSubX === null) {
+      missingCategories.push("qibSubX");
+    }
+    const igHasNii =
+      igRef.niiSubX !== null || igRef.bNiiSubX !== null || igRef.sNiiSubX !== null;
+    const nseHasNii =
+      nseSet.niiSubX !== null || nseSet.bNiiSubX !== null || nseSet.sNiiSubX !== null;
+    if (igHasNii && !nseHasNii) {
+      missingCategories.push("niiSubX");
+    }
+    if (igRef.retailSubX !== null && nseSet.retailSubX === null) {
+      missingCategories.push("retailSubX");
+    }
+  } else {
+    const nseHasNii =
+      nseSet.niiSubX !== null || nseSet.bNiiSubX !== null || nseSet.sNiiSubX !== null;
+    if (!nseHasNii) missingCategories.push("niiSubX");
+    if (nseSet.retailSubX === null) missingCategories.push("retailSubX");
+  }
+
+  if (missingCategories.length > 0) {
+    return {
+      valid: false,
+      reason: `missing_required_categories:${missingCategories.join(",")}`
+    };
+  }
+
+  // Collect non-null categories for zero-check and min/max bounds check
+  const nonNullCats: number[] = [];
+  if (nseSet.qibSubX !== null) nonNullCats.push(nseSet.qibSubX);
+  if (nseSet.niiSubX !== null) {
+    nonNullCats.push(nseSet.niiSubX);
+  } else {
+    if (nseSet.sNiiSubX !== null) nonNullCats.push(nseSet.sNiiSubX);
+    if (nseSet.bNiiSubX !== null) nonNullCats.push(nseSet.bNiiSubX);
+  }
+  if (nseSet.retailSubX !== null) nonNullCats.push(nseSet.retailSubX);
+  if (nseSet.employeeSubX !== null) nonNullCats.push(nseSet.employeeSubX);
+
+  // Rule: not all category values 0 or null while total > 0
+  if (nseSet.totalSubX > 0 && (nonNullCats.length === 0 || nonNullCats.every((v) => v <= 0))) {
+    return { valid: false, reason: "all_categories_zero_or_null_while_total_positive" };
+  }
+
+  // Rule: NSE zeros must never overwrite InvestorGain positive values
+  if (igRef) {
+    const igTotal = igRef.totalSubX ?? 0;
+    if (nseSet.totalSubX === 0 && igTotal > 0) {
+      return { valid: false, reason: "nse_zeros_cannot_overwrite_investorgain" };
+    }
+    if (nseSet.totalSubX >= igTotal) {
+      if (
+        (nseSet.qibSubX === 0 && (igRef.qibSubX ?? 0) > 0) ||
+        (nseSet.niiSubX === 0 && (igRef.niiSubX ?? 0) > 0) ||
+        (nseSet.retailSubX === 0 && (igRef.retailSubX ?? 0) > 0)
+      ) {
+        return { valid: false, reason: "nse_zeros_cannot_overwrite_investorgain" };
+      }
+    }
+  }
+
+  // Rule: totalSubX between min and max of its non-null categories (5% tolerance)
+  if (nonNullCats.length >= 2) {
+    const minCategory = Math.min(...nonNullCats);
+    const maxCategory = Math.max(...nonNullCats);
+    const lowerBound = minCategory * (1 - SUBSCRIPTION_SANITY_TOLERANCE) - 1e-9;
+    const upperBound = maxCategory * (1 + SUBSCRIPTION_SANITY_TOLERANCE) + 1e-9;
+    if (nseSet.totalSubX < lowerBound || nseSet.totalSubX > upperBound) {
+      return {
+        valid: false,
+        reason: "total_outside_category_bounds",
+        inconsistency: {
+          rejectedTotalSubX: nseSet.totalSubX,
+          minCategory,
+          maxCategory
+        }
+      };
+    }
+  }
+
+  return { valid: true };
 }
 
 /**
@@ -842,29 +1275,32 @@ function hasAnySubscriptionMetric(set: SingleSourceSubscriptionSet): boolean {
  * - Post-close lifecycle: allows one refresh on closing day after 17:30 IST, one on the next
  *   morning's first run, then freezes subscription fields so later runs never overwrite with
  *   blank or lower values.
- * - Single-source sanity check: within each source, totalSubX must lie within [minCat, maxCat]
- *   with 5% tolerance; violating records are rejected and logged in `inconsistencies`.
- * - Cumulative rule: a value must never drop versus the stored value for the same source and
- *   bidding period.
+ * - Unknown values stay `null` (never `0`); literal `"0.00"` stays `0`; `subUpdatedAtMs` is `null`
+ *   when never fetched.
+ * - NSE set validity: an NSE set is rejected (logging `nseSetRejected` with reason) if all
+ *   categories are 0/null while total > 0, if required categories (qib/nii/retail) are null when
+ *   the IPO has them, if NSE zeros would overwrite InvestorGain values, or if totalSubX lies
+ *   outside [minCat, maxCat] (5% tolerance). On rejection, falls back to the complete IG set.
  * - Source policy (never mix fields across sources inside one record):
- *   - MAINBOARD: headline fields come ONLY from InvestorGain (combined NSE+BSE). NSE bid details
- *     are stored ONLY in `nseSubscription` with `scope: "NSE_ONLY"` and NEVER used as headline.
- *     If InvestorGain has no row, headline stays unknown/unchanged.
- *   - SME with "NSE SME" badge (`smeExchange === "NSE_SME"`): NSE data is complete. Use the NSE
- *     set as headline when its `updatedAtMs` is newer than the InvestorGain timestamp, otherwise
- *     use InvestorGain. Set `subscriptionScope: "COMPLETE"`.
- *   - SME with "BSE SME" badge (or non-NSE SME): InvestorGain only; NSE rows are ignored.
- * - Logs `merge_conflict` between sources strictly as information; never lets NSE_ONLY replace
- *   a combined Mainboard value.
+ *   - MAINBOARD: normally headline = InvestorGain (`subscriptionSource: "investorgain"`,
+ *     `subscriptionScope: "COMBINED_NSE_BSE"`), valid NSE stored in `nseSubscription` (`"NSE_ONLY"`).
+ *     STALE COMBINED rule: if valid NSE `totalSubX >=` IG `totalSubX` AND NSE `updatedAtMs >`
+ *     IG `updatedAtMs`, treat IG as stale -> headline = NSE (`subscriptionSource: "nse"`,
+ *     `subscriptionScope: "NSE_ONLY"`). Switch back to IG when IG is newer again.
+ *   - SME with "NSE SME" badge (`smeExchange === "NSE_SME"`): NSE data is complete. Use valid NSE
+ *     set when its `updatedAtMs >` IG timestamp, otherwise use InvestorGain (`subscriptionScope: "COMPLETE"`).
+ *   - SME with "BSE SME" badge (or non-NSE SME): InvestorGain only (`subscriptionScope: "COMPLETE"`).
  */
 function mergeSubscriptionsIntoItem(
-  item: IpoBundleItem,
+  rawItem: IpoBundleItem,
   subRecords: RawSubscriptionRecord[],
   nowMs: number,
   conflicts?: MergeConflict[],
   inconsistencies?: SubscriptionInconsistencyNotice[],
-  didRunSubscriptionRefresh: boolean = subRecords.length > 0
+  didRunSubscriptionRefresh: boolean = subRecords.length > 0,
+  nseSetsRejected?: NseSetRejectedNotice[]
 ): IpoBundleItem {
+  const item = normalizeStoredSubscriptionFields(rawItem);
   const refreshPhase = getSubscriptionRefreshPhase(item, nowMs);
 
   if (refreshPhase === "ineligible" || refreshPhase === "frozen") {
@@ -902,11 +1338,12 @@ function mergeSubscriptionsIntoItem(
 
   const allTotalCandidatesForLog = subRecords
     .filter((r) => r.totalSubX !== undefined && isValidSubscriptionValue(r.totalSubX))
-    .map((r) => ({ source: r.source, totalSubX: r.totalSubX! }));
+    .map((r) => ({ source: sanitizeSourceName(r.source), totalSubX: r.totalSubX! }));
 
   const storedHeadline = toStoredHeadlineValues(item);
-  const storedIsIg = isSameStoredSource("investorgain_subscription", item);
-  const storedIsNse = isSameStoredSource("nse_bid_details", item);
+  const storedHasHeadline = hasAnySubscriptionMetric(storedHeadline);
+  const storedIsIg = storedHasHeadline && isSameStoredSource("investorgain_subscription", item);
+  const storedIsNse = storedHasHeadline && isSameStoredSource("nse_bid_details", item);
 
   // Split incoming records by source family
   const rawIgRecords = subRecords.filter((r) => getSourceFamily(r.source) === "investorgain");
@@ -930,16 +1367,22 @@ function mergeSubscriptionsIntoItem(
       const bHasCats = hasAnyCategoryValue(b) ? 0 : 1;
       if (aHasCats !== bHasCats) return aHasCats - bHasCats;
       if (b.subUpdatedAtMs !== a.subUpdatedAtMs) return b.subUpdatedAtMs - a.subUpdatedAtMs;
-      return (b.totalSubX ?? 0) - (a.totalSubX ?? 0);
+      return (b.totalSubX ?? -1) - (a.totalSubX ?? -1);
     });
   const bestIgRec = saneIgRecords[0];
   const igSet = bestIgRec
     ? buildSingleSourceSet(bestIgRec, storedIsIg ? storedHeadline : undefined, nowMs)
     : undefined;
+  const hasIg = Boolean(igSet && hasAnySubscriptionMetric(igSet));
+  const effectiveIgRef: StoredSubscriptionValues | undefined = hasIg
+    ? igSet
+    : storedIsIg
+      ? storedHeadline
+      : undefined;
 
-  // Evaluate NSE single-source candidate (ignored completely for BSE_SME / non-NSE SME)
-  const allowNse =
-    item.boardType === "MAINBOARD" || (item.boardType === "SME" && smeExchange === "NSE_SME");
+  // Evaluate NSE records (ignored completely for BSE_SME)
+  const isNseSme = item.boardType === "SME" && smeExchange !== "BSE_SME";
+  const allowNse = item.boardType === "MAINBOARD" || isNseSme;
 
   const nseSameSourceStored: StoredSubscriptionValues | undefined =
     item.boardType === "MAINBOARD"
@@ -948,45 +1391,146 @@ function mergeSubscriptionsIntoItem(
         ? storedHeadline
         : undefined;
 
-  const saneNseRecords = allowNse
-    ? rawNseRecords
-        .filter((rec) =>
-          passesSingleSourceSanity(
-            item,
-            rec,
-            nseSameSourceStored,
-            allTotalCandidatesForLog,
-            inconsistencies
-          )
-        )
-        .sort((a, b) => {
-          // Prefer nse_bid_details (rich categories + explicit updateTime) over nse_subscription
-          const aBid = a.source === "nse_bid_details" ? 0 : 1;
-          const bBid = b.source === "nse_bid_details" ? 0 : 1;
-          if (aBid !== bBid) return aBid - bBid;
-          const aHasCats = hasAnyCategoryValue(a) ? 0 : 1;
-          const bHasCats = hasAnyCategoryValue(b) ? 0 : 1;
-          if (aHasCats !== bHasCats) return aHasCats - bHasCats;
-          if (b.subUpdatedAtMs !== a.subUpdatedAtMs) return b.subUpdatedAtMs - a.subUpdatedAtMs;
-          return (b.totalSubX ?? 0) - (a.totalSubX ?? 0);
-        })
+  const sortedNseRecords = allowNse
+    ? [...rawNseRecords].sort((a, b) => {
+        // Prefer nse_bid_details (rich categories + explicit updateTime) over nse_subscription
+        const aBid = a.source === "nse_bid_details" ? 0 : 1;
+        const bBid = b.source === "nse_bid_details" ? 0 : 1;
+        if (aBid !== bBid) return aBid - bBid;
+        const aHasCats = hasAnyCategoryValue(a) ? 0 : 1;
+        const bHasCats = hasAnyCategoryValue(b) ? 0 : 1;
+        if (aHasCats !== bHasCats) return aHasCats - bHasCats;
+        if (b.subUpdatedAtMs !== a.subUpdatedAtMs) return b.subUpdatedAtMs - a.subUpdatedAtMs;
+        return (b.totalSubX ?? -1) - (a.totalSubX ?? -1);
+      })
     : [];
-  const bestNseRec = saneNseRecords[0];
-  const nseSet = bestNseRec
-    ? buildSingleSourceSet(bestNseRec, nseSameSourceStored, nowMs)
-    : undefined;
+
+  let bestNseRec: RawSubscriptionRecord | undefined;
+  let validNseSet: SingleSourceSubscriptionSet | undefined;
+  let smeBidsOnlyRec: RawSubscriptionRecord | undefined;
+  let smeFallbackCurrentIssueRec: RawSubscriptionRecord | undefined;
+  let smeFallbackTotalSet: SingleSourceSubscriptionSet | undefined;
+
+  if (item.boardType === "MAINBOARD") {
+    for (const nseRec of sortedNseRecords) {
+      const candidateNseSet = buildSingleSourceSet(nseRec, nseSameSourceStored, nowMs);
+      if (!hasAnySubscriptionMetric(candidateNseSet) && !hasAnyNseBidCount(nseRec)) continue;
+
+      const validation = validateNseSet(candidateNseSet, nseRec, effectiveIgRef);
+      if (validation.valid) {
+        bestNseRec = nseRec;
+        validNseSet = candidateNseSet;
+        break;
+      }
+
+      if (validation.inconsistency && inconsistencies) {
+        inconsistencies.push({
+          id: item.id,
+          companyName: item.companyName,
+          rejectedSource: candidateNseSet.source,
+          rejectedTotalSubX: validation.inconsistency.rejectedTotalSubX,
+          minCategory: validation.inconsistency.minCategory,
+          maxCategory: validation.inconsistency.maxCategory,
+          candidates: allTotalCandidatesForLog
+        });
+      }
+
+      if (nseSetsRejected) {
+        nseSetsRejected.push({
+          id: item.id,
+          companyName: item.companyName,
+          ...(item.nseSymbol || nseRec.nseSymbol
+            ? { nseSymbol: item.nseSymbol || nseRec.nseSymbol }
+            : {}),
+          source: candidateNseSet.source,
+          reason: validation.reason ?? "invalid_nse_set",
+          nseTotalSubX: candidateNseSet.totalSubX,
+          igTotalSubX: effectiveIgRef?.totalSubX ?? null
+        });
+      }
+    }
+  } else if (isNseSme) {
+    // SME rules:
+    // - NEVER use series SM ipo-bid-details as a headline source.
+    // - Preserve informational raw bid counts inside nseSubscription (scope: "NSE_BIDS_ONLY").
+    // - Still run validateNseSet and log nseSetRejected when bids > 0 with 0/unknown multiples
+    //   or invalid NSE bid-details sets arrive.
+    // - NSE current-issue list total (`nse_subscription`) may ONLY be used as a fallback for
+    //   `totalSubX` when InvestorGain has NO row for that IPO.
+    for (const nseRec of sortedNseRecords) {
+      const isBidDetailsOrSm =
+        nseRec.source === "nse_bid_details" || nseRec.nseSeries?.toUpperCase() === "SM";
+
+      if (isBidDetailsOrSm) {
+        if (!smeBidsOnlyRec && hasAnyNseBidCount(nseRec)) {
+          smeBidsOnlyRec = nseRec;
+        }
+        const candidateNseSet = buildSingleSourceSet(nseRec, undefined, nowMs);
+        if (hasAnySubscriptionMetric(candidateNseSet) || hasAnyNseBidCount(nseRec)) {
+          const validation = validateNseSet(candidateNseSet, nseRec, effectiveIgRef);
+          if (!validation.valid) {
+            if (validation.inconsistency && inconsistencies) {
+              inconsistencies.push({
+                id: item.id,
+                companyName: item.companyName,
+                rejectedSource: candidateNseSet.source,
+                rejectedTotalSubX: validation.inconsistency.rejectedTotalSubX,
+                minCategory: validation.inconsistency.minCategory,
+                maxCategory: validation.inconsistency.maxCategory,
+                candidates: allTotalCandidatesForLog
+              });
+            }
+            if (nseSetsRejected) {
+              nseSetsRejected.push({
+                id: item.id,
+                companyName: item.companyName,
+                ...(item.nseSymbol || nseRec.nseSymbol
+                  ? { nseSymbol: item.nseSymbol || nseRec.nseSymbol }
+                  : {}),
+                source: candidateNseSet.source,
+                reason: validation.reason ?? "invalid_nse_set",
+                nseTotalSubX: candidateNseSet.totalSubX,
+                igTotalSubX: effectiveIgRef?.totalSubX ?? null
+              });
+            }
+          }
+        }
+        continue;
+      }
+
+      // NSE current-issue list total fallback candidate (only totalSubX, only when IG has no row)
+      if (!smeFallbackTotalSet) {
+        const candidateFallback = buildSingleSourceSet(nseRec, nseSameSourceStored, nowMs);
+        if (
+          candidateFallback.totalSubX !== null &&
+          !hasPositiveBidsWithZeroOrUnknownMultiple(candidateFallback, nseRec)
+        ) {
+          smeFallbackCurrentIssueRec = nseRec;
+          smeFallbackTotalSet = candidateFallback;
+        }
+      }
+    }
+  }
+
+  const hasValidNse = Boolean(validNseSet && hasAnySubscriptionMetric(validNseSet));
 
   // Headline output fields (default to existing stored values)
-  let qibSubX = item.qibSubX;
-  let bNiiSubX = item.bNiiSubX;
-  let sNiiSubX = item.sNiiSubX;
-  let niiSubX = item.niiSubX ?? 0;
-  let retailSubX = item.retailSubX;
-  let employeeSubX = item.employeeSubX;
-  let totalSubX = item.totalSubX;
-  let subUpdatedAtMs = item.subUpdatedAtMs;
-  let subTotalSource = item.subTotalSource;
-  let subscriptionScope: SubscriptionScope | undefined = item.subscriptionScope;
+  let qibSubX: number | null = item.qibSubX;
+  let bNiiSubX: number | null = item.bNiiSubX;
+  let sNiiSubX: number | null = item.sNiiSubX;
+  let niiSubX: number | null = item.niiSubX;
+  let retailSubX: number | null = item.retailSubX;
+  let employeeSubX: number | null = item.employeeSubX;
+  let totalSubX: number | null = item.totalSubX;
+  let subUpdatedAtMs: number | null = item.subUpdatedAtMs;
+  let subTotalSource: string | undefined = item.subTotalSource
+    ? sanitizeSourceName(item.subTotalSource)
+    : undefined;
+  let subscriptionSource: SubscriptionSource | null | undefined =
+    item.subscriptionSource ?? toSubscriptionSource(subTotalSource);
+  let subscriptionScope: SubscriptionScope | undefined = normalizeSubscriptionScope(
+    item.subscriptionScope
+  );
   let nseSubscription: NseSubscriptionSnapshot | undefined = item.nseSubscription;
 
   const applyHeadlineSet = (set: SingleSourceSubscriptionSet, scope: SubscriptionScope) => {
@@ -998,36 +1542,93 @@ function mergeSubscriptionsIntoItem(
     employeeSubX = set.employeeSubX;
     totalSubX = set.totalSubX;
     subUpdatedAtMs = set.updatedAtMs;
-    subTotalSource = set.source;
+    subTotalSource = sanitizeSourceName(set.source);
+    subscriptionSource = toSubscriptionSource(set.source);
     subscriptionScope = scope;
   };
 
   if (item.boardType === "MAINBOARD") {
-    // MAINBOARD: headline comes ONLY from InvestorGain (combined). Never use NSE as headline.
-    if (igSet && hasAnySubscriptionMetric(igSet)) {
-      applyHeadlineSet(igSet, "COMBINED");
-    }
-
-    // MAINBOARD: store NSE values ONLY in nseSubscription with scope "NSE_ONLY"
-    if (nseSet && hasAnySubscriptionMetric(nseSet)) {
+    // Update NSE_ONLY snapshot whenever we have a valid NSE set
+    if (hasValidNse && validNseSet) {
       nseSubscription = {
-        totalSubX: nseSet.totalSubX,
-        qibSubX: nseSet.qibSubX,
-        bNiiSubX: nseSet.bNiiSubX,
-        sNiiSubX: nseSet.sNiiSubX,
-        niiSubX: nseSet.niiSubX,
-        retailSubX: nseSet.retailSubX,
-        updatedAtMs: nseSet.updatedAtMs,
+        totalSubX: validNseSet.totalSubX,
+        qibSubX: validNseSet.qibSubX,
+        bNiiSubX: validNseSet.bNiiSubX,
+        sNiiSubX: validNseSet.sNiiSubX,
+        niiSubX: validNseSet.niiSubX,
+        retailSubX: validNseSet.retailSubX,
+        updatedAtMs: validNseSet.updatedAtMs,
         scope: "NSE_ONLY"
       };
+    }
 
-      // Informational merge_conflict only when comparing against combined IG headline (>10% diff)
-      const headlineTotal = igSet ? igSet.totalSubX : storedIsIg ? item.totalSubX : 0;
-      const headlineSource = igSet?.source ?? item.subTotalSource ?? "investorgain_subscription";
+    // Effective NSE reference (fresh valid NSE, or stored nseSubscription, or stored NSE headline)
+    const effectiveNseForStaleCheck: StoredSubscriptionValues | undefined = validNseSet
+      ? validNseSet
+      : nseSubscription
+        ? toStoredNseSnapshotValues(nseSubscription)
+        : storedIsNse
+          ? storedHeadline
+          : undefined;
+
+    const effIgTotal = effectiveIgRef?.totalSubX ?? null;
+    const effIgTs = effectiveIgRef?.updatedAtMs ?? null;
+    const effNseTotal = effectiveNseForStaleCheck?.totalSubX ?? null;
+    const effNseTs = effectiveNseForStaleCheck?.updatedAtMs ?? null;
+
+    // STALE COMBINED rule:
+    // Combined demand cannot be lower than NSE-only. If valid NSE totalSubX >= IG totalSubX
+    // AND NSE updatedAtMs > IG updatedAtMs, treat IG as stale -> headline = NSE with "NSE_ONLY".
+    // Switch back to IG ("COMBINED_NSE_BSE") when IG is newer again.
+    const isIgStaleVsNse =
+      effIgTotal !== null &&
+      effIgTs !== null &&
+      effNseTotal !== null &&
+      effNseTs !== null &&
+      effNseTotal >= effIgTotal &&
+      effNseTs > effIgTs;
+
+    if (isIgStaleVsNse) {
+      if (hasValidNse && validNseSet) {
+        applyHeadlineSet(validNseSet, "NSE_ONLY");
+      } else if (storedIsNse) {
+        // Keep the newer stored NSE headline; do not downgrade to stale IG
+        subscriptionSource = "nse";
+        subscriptionScope = "NSE_ONLY";
+      } else if (
+        nseSubscription &&
+        nseSubscription.scope === "NSE_ONLY" &&
+        nseSubscription.totalSubX !== null
+      ) {
+        qibSubX = nseSubscription.qibSubX;
+        bNiiSubX = nseSubscription.bNiiSubX;
+        sNiiSubX = nseSubscription.sNiiSubX;
+        niiSubX = nseSubscription.niiSubX;
+        retailSubX = nseSubscription.retailSubX;
+        employeeSubX = null;
+        totalSubX = nseSubscription.totalSubX;
+        subUpdatedAtMs = nseSubscription.updatedAtMs;
+        subTotalSource = "nse_bid_details";
+        subscriptionSource = "nse";
+        subscriptionScope = "NSE_ONLY";
+      }
+    } else if (hasIg && igSet) {
+      // InvestorGain is either newer than NSE or higher than NSE -> headline is IG combined
+      applyHeadlineSet(igSet, "COMBINED_NSE_BSE");
+    }
+
+    // Informational merge_conflict only when comparing combined IG headline vs NSE_ONLY (>10% diff)
+    if (hasValidNse && validNseSet && !isIgStaleVsNse) {
+      const headlineTotal = hasIg && igSet ? igSet.totalSubX : storedIsIg ? item.totalSubX : null;
+      const headlineSource = sanitizeSourceName(
+        igSet?.source ?? item.subTotalSource ?? "investorgain_subscription"
+      );
       if (
+        headlineTotal !== null &&
+        validNseSet.totalSubX !== null &&
         headlineTotal > 0 &&
-        nseSet.totalSubX > 0 &&
-        differsByOverTenPercent(headlineTotal, nseSet.totalSubX) &&
+        validNseSet.totalSubX > 0 &&
+        differsByOverTenPercent(headlineTotal, validNseSet.totalSubX) &&
         conflicts
       ) {
         conflicts.push({
@@ -1038,62 +1639,37 @@ function mergeSubscriptionsIntoItem(
           chosenSource: headlineSource,
           candidates: [
             { source: headlineSource, value: String(headlineTotal) },
-            { source: nseSet.source, value: String(nseSet.totalSubX) }
+            { source: validNseSet.source, value: String(validNseSet.totalSubX) }
           ]
         });
-      }
-    }
-  } else if (smeExchange === "NSE_SME") {
-    // SME with "NSE SME" badge: NSE is complete. Pick ONE complete set (never mix sources).
-    // Use NSE when its updatedAtMs > InvestorGain timestamp, otherwise InvestorGain.
-    const hasIg = Boolean(igSet && hasAnySubscriptionMetric(igSet));
-    const hasNse = Boolean(nseSet && hasAnySubscriptionMetric(nseSet));
-
-    if (hasIg && hasNse) {
-      const useNse = nseSet!.updatedAtMs > igSet!.updatedAtMs;
-      const chosen = useNse ? nseSet! : igSet!;
-      const other = useNse ? igSet! : nseSet!;
-      applyHeadlineSet(chosen, "COMPLETE");
-
-      if (
-        chosen.totalSubX > 0 &&
-        other.totalSubX > 0 &&
-        differsByOverTenPercent(chosen.totalSubX, other.totalSubX) &&
-        conflicts
-      ) {
-        conflicts.push({
-          id: item.id,
-          companyName: item.companyName,
-          field: "totalSubX",
-          chosen: String(chosen.totalSubX),
-          chosenSource: chosen.source,
-          candidates: [
-            { source: chosen.source, value: String(chosen.totalSubX) },
-            { source: other.source, value: String(other.totalSubX) }
-          ]
-        });
-      }
-    } else if (hasNse) {
-      // Compare against stored InvestorGain headline timestamp if stored headline was from IG
-      const storedIgTs = storedIsIg && item.totalSubX > 0 ? item.subUpdatedAtMs : -1;
-      if (storedIgTs < 0 || nseSet!.updatedAtMs > storedIgTs) {
-        applyHeadlineSet(nseSet!, "COMPLETE");
-      } else {
-        subscriptionScope = "COMPLETE";
-      }
-    } else if (hasIg) {
-      // Compare against stored NSE headline timestamp if stored headline was from NSE
-      const storedNseTs = storedIsNse && item.totalSubX > 0 ? item.subUpdatedAtMs : -1;
-      if (storedNseTs < 0 || igSet!.updatedAtMs >= storedNseTs) {
-        applyHeadlineSet(igSet!, "COMPLETE");
-      } else {
-        subscriptionScope = "COMPLETE";
       }
     }
   } else {
-    // SME with "BSE SME" badge (or unspecified SME exchange): InvestorGain ONLY.
-    if (igSet && hasAnySubscriptionMetric(igSet)) {
+    // SME (both NSE SME and BSE SME):
+    // - Headline ALWAYS comes from InvestorGain page A (`investorgain_subscription`).
+    // - Series SM ipo-bid-details is NEVER used as a headline source; raw bid counts (if any)
+    //   are kept only as informational `nseSubscription` with `scope: "NSE_BIDS_ONLY"`.
+    // - NSE current-issue list total (`nse_subscription`) may be used ONLY as a fallback for
+    //   `totalSubX` when InvestorGain has NO row (neither incoming nor stored).
+    if (isNseSme && smeBidsOnlyRec) {
+      nseSubscription = buildNseBidsOnlySnapshot(smeBidsOnlyRec, item.nseSubscription, nowMs);
+    }
+
+    if (hasIg && igSet) {
       applyHeadlineSet(igSet, "COMPLETE");
+    } else if (!storedIsIg && isNseSme && smeFallbackTotalSet && smeFallbackCurrentIssueRec) {
+      bestNseRec = smeFallbackCurrentIssueRec;
+      qibSubX = null;
+      bNiiSubX = null;
+      sNiiSubX = null;
+      niiSubX = null;
+      retailSubX = null;
+      employeeSubX = null;
+      totalSubX = smeFallbackTotalSet.totalSubX;
+      subUpdatedAtMs = smeFallbackTotalSet.updatedAtMs;
+      subTotalSource = sanitizeSourceName(smeFallbackTotalSet.source);
+      subscriptionSource = "nse";
+      subscriptionScope = "NSE_ONLY";
     }
   }
 
@@ -1106,9 +1682,12 @@ function mergeSubscriptionsIntoItem(
     subRecords.find((r) => r.investorgainId && r.investorgainId.trim().length > 0)?.investorgainId;
 
   const usedSources: string[] = [];
-  if (bestIgRec) usedSources.push(bestIgRec.source);
-  if (bestNseRec) usedSources.push(bestNseRec.source);
-  const mergedSources = Array.from(new Set([...item.sources, ...usedSources])).sort();
+  if (bestIgRec) usedSources.push(sanitizeSourceName(bestIgRec.source));
+  if (bestNseRec) usedSources.push(sanitizeSourceName(bestNseRec.source));
+  if (smeBidsOnlyRec) usedSources.push(sanitizeSourceName(smeBidsOnlyRec.source));
+  const mergedSources = Array.from(
+    new Set([...item.sources.map(sanitizeSourceName), ...usedSources])
+  ).sort();
 
   const postCloseFlags: Partial<IpoBundleItem> = {};
   if (refreshPhase === "post_close_evening") {
@@ -1132,6 +1711,7 @@ function mergeSubscriptionsIntoItem(
     totalSubX,
     subUpdatedAtMs,
     ...(subTotalSource ? { subTotalSource } : {}),
+    ...(subscriptionSource ? { subscriptionSource } : {}),
     ...(subscriptionScope ? { subscriptionScope } : {}),
     ...(nseSubscription ? { nseSubscription } : {}),
     ...postCloseFlags,
@@ -1259,10 +1839,10 @@ function computeRichnessScore(item: IpoBundleItem): number {
   if (item.allotmentDate.trim()) score += 1;
   if (item.listingDate.trim()) score += 1;
   if (item.registrarName.trim()) score += 1;
-  if (item.totalSubX > 0) score += 2;
-  if (item.qibSubX > 0) score += 1;
-  if ((item.niiSubX ?? 0) > 0) score += 1;
-  if (item.retailSubX > 0) score += 1;
+  if (item.totalSubX !== null && item.totalSubX > 0) score += 2;
+  if (item.qibSubX !== null && item.qibSubX > 0) score += 1;
+  if (item.niiSubX !== null && item.niiSubX > 0) score += 1;
+  if (item.retailSubX !== null && item.retailSubX > 0) score += 1;
   if (item.nseSymbol) score += 1;
   if (item.investorgainId) score += 1;
   score += Math.min(item.sources.length, 4);
@@ -1283,7 +1863,9 @@ function chooseLongerOfficialCompanyName(nameA: string, nameB: string): string {
   return cleanB.length > cleanA.length ? cleanB : cleanA;
 }
 
-export function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): IpoBundleItem {
+export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleItem): IpoBundleItem {
+  const a = normalizeStoredSubscriptionFields(rawA);
+  const b = normalizeStoredSubscriptionFields(rawB);
   // Keep id from the record with more complete data; keep longer official companyName;
   // merge field by field taking non-empty, non-zero values; union sources.
   const scoreA = computeRichnessScore(a);
@@ -1320,26 +1902,38 @@ export function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): I
         ? secondary.listingPrice
         : undefined;
 
-  const pickHigherOrNonZero = (p: number, s: number): number => {
-    if (p > 0 && s > 0) return Math.max(p, s);
-    return p > 0 ? p : s;
+  const pickKnownSub = (p: number | null, s: number | null): number | null => {
+    if (p !== null && s !== null) return Math.max(p, s);
+    return p !== null ? p : s;
   };
 
-  const totalSubX = pickHigherOrNonZero(primary.totalSubX, secondary.totalSubX);
-  const subTotalSource =
-    totalSubX === primary.totalSubX && primary.totalSubX > 0
+  const pickKnownTs = (p: number | null, s: number | null): number | null => {
+    if (p !== null && s !== null) return Math.max(p, s);
+    return p !== null ? p : s;
+  };
+
+  const totalSubX = pickKnownSub(primary.totalSubX, secondary.totalSubX);
+  const rawSubTotalSource =
+    totalSubX !== null && primary.totalSubX !== null && totalSubX === primary.totalSubX
       ? primary.subTotalSource || secondary.subTotalSource
       : secondary.subTotalSource || primary.subTotalSource;
+  const subTotalSource = rawSubTotalSource ? sanitizeSourceName(rawSubTotalSource) : undefined;
+  const mergedSubscriptionSource =
+    primary.subscriptionSource ??
+    toSubscriptionSource(subTotalSource) ??
+    secondary.subscriptionSource;
 
   const mergedSmeExchange =
     primary.boardType === "SME"
       ? primary.smeExchange || secondary.smeExchange
       : undefined;
   const mergedSubscriptionScope =
-    primary.subscriptionScope || secondary.subscriptionScope;
+    normalizeSubscriptionScope(primary.subscriptionScope) ??
+    normalizeSubscriptionScope(secondary.subscriptionScope);
   const mergedNseSubscription =
     primary.nseSubscription && secondary.nseSubscription
-      ? secondary.nseSubscription.updatedAtMs > primary.nseSubscription.updatedAtMs
+      ? (secondary.nseSubscription.updatedAtMs ?? -1) >
+        (primary.nseSubscription.updatedAtMs ?? -1)
         ? secondary.nseSubscription
         : primary.nseSubscription
       : primary.nseSubscription || secondary.nseSubscription;
@@ -1364,15 +1958,16 @@ export function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): I
         : primary.issueSizeCr > 0
           ? primary.issueSizeCr
           : secondary.issueSizeCr,
-    qibSubX: pickHigherOrNonZero(primary.qibSubX, secondary.qibSubX),
-    bNiiSubX: pickHigherOrNonZero(primary.bNiiSubX, secondary.bNiiSubX),
-    sNiiSubX: pickHigherOrNonZero(primary.sNiiSubX, secondary.sNiiSubX),
-    niiSubX: pickHigherOrNonZero(primary.niiSubX ?? 0, secondary.niiSubX ?? 0),
-    retailSubX: pickHigherOrNonZero(primary.retailSubX, secondary.retailSubX),
-    employeeSubX: pickHigherOrNonZero(primary.employeeSubX, secondary.employeeSubX),
+    qibSubX: pickKnownSub(primary.qibSubX, secondary.qibSubX),
+    bNiiSubX: pickKnownSub(primary.bNiiSubX, secondary.bNiiSubX),
+    sNiiSubX: pickKnownSub(primary.sNiiSubX, secondary.sNiiSubX),
+    niiSubX: pickKnownSub(primary.niiSubX, secondary.niiSubX),
+    retailSubX: pickKnownSub(primary.retailSubX, secondary.retailSubX),
+    employeeSubX: pickKnownSub(primary.employeeSubX, secondary.employeeSubX),
     totalSubX,
-    subUpdatedAtMs: Math.max(primary.subUpdatedAtMs, secondary.subUpdatedAtMs),
+    subUpdatedAtMs: pickKnownTs(primary.subUpdatedAtMs, secondary.subUpdatedAtMs),
     ...(subTotalSource ? { subTotalSource } : {}),
+    ...(mergedSubscriptionSource ? { subscriptionSource: mergedSubscriptionSource } : {}),
     ...(mergedSubscriptionScope ? { subscriptionScope: mergedSubscriptionScope } : {}),
     ...(mergedNseSubscription ? { nseSubscription: mergedNseSubscription } : {}),
     ...(primary.subPostCloseEveningRefreshed || secondary.subPostCloseEveningRefreshed
@@ -1390,7 +1985,12 @@ export function mergeDuplicateBundleItems(a: IpoBundleItem, b: IpoBundleItem): I
     ...(primary.investorgainId || secondary.investorgainId
       ? { investorgainId: primary.investorgainId || secondary.investorgainId }
       : {}),
-    sources: Array.from(new Set([...primary.sources, ...secondary.sources])).sort(),
+    sources: Array.from(
+      new Set([
+        ...primary.sources.map(sanitizeSourceName),
+        ...secondary.sources.map(sanitizeSourceName)
+      ])
+    ).sort(),
     lastSeenAtMs: Math.max(primary.lastSeenAtMs ?? 0, secondary.lastSeenAtMs ?? 0) || undefined
   });
   if (priceBandIncomplete) {
@@ -1411,7 +2011,8 @@ export function deduplicateBundleItemsWithStats(
   const deduped: IpoBundleItem[] = [];
   let duplicatesMerged = 0;
 
-  for (const item of items) {
+  for (const rawItem of items) {
+    const item = normalizeStoredSubscriptionFields(rawItem);
     const idx = deduped.findIndex((existing) => {
       if (existing.id && item.id && existing.id === item.id) return true;
       if (
@@ -1427,7 +2028,7 @@ export function deduplicateBundleItemsWithStats(
       deduped[idx] = mergeDuplicateBundleItems(deduped[idx], item);
       duplicatesMerged += 1;
     } else {
-      deduped.push({ ...item, niiSubX: item.niiSubX ?? 0, sources: [...item.sources] });
+      deduped.push({ ...item, sources: [...item.sources] });
     }
   }
 
@@ -1458,7 +2059,7 @@ export function cleanAndDedupeBaseList(
   const kept: IpoBundleItem[] = [];
 
   for (const rawItem of items) {
-    const stripped = stripLegacyGmpFields(rawItem);
+    const stripped = normalizeStoredSubscriptionFields(rawItem);
     if (isJunkStoredItem(stripped, nowMs)) {
       purgedIds.push(stripped.id || stripped.companyName);
       continue;
@@ -1521,12 +2122,13 @@ function canonicalItemPayload(item: IpoBundleItem): string {
     qibSubX: item.qibSubX,
     bNiiSubX: item.bNiiSubX,
     sNiiSubX: item.sNiiSubX,
-    niiSubX: item.niiSubX ?? 0,
+    niiSubX: item.niiSubX,
     retailSubX: item.retailSubX,
     employeeSubX: item.employeeSubX,
     totalSubX: item.totalSubX,
     subUpdatedAtMs: item.subUpdatedAtMs,
-    subscriptionScope: item.subscriptionScope ?? "",
+    subscriptionSource: item.subscriptionSource ?? null,
+    subscriptionScope: normalizeSubscriptionScope(item.subscriptionScope) ?? "",
     nseSubscription: item.nseSubscription ?? null,
     subPostCloseEveningRefreshed: Boolean(item.subPostCloseEveningRefreshed),
     subNextMorningRefreshed: Boolean(item.subNextMorningRefreshed),
@@ -1535,7 +2137,7 @@ function canonicalItemPayload(item: IpoBundleItem): string {
     registrarUrl: item.registrarUrl,
     nseSymbol: item.nseSymbol ?? "",
     investorgainId: item.investorgainId ?? "",
-    sources: [...item.sources].sort()
+    sources: [...item.sources].map(sanitizeSourceName).sort()
   });
 }
 
@@ -1589,12 +2191,12 @@ export function computeSelectionStats(
     if (item.closeDate.trim().length > 0) fieldCoverage.closeDate += 1;
     if (item.allotmentDate.trim().length > 0) fieldCoverage.allotmentDate += 1;
     if (item.listingDate.trim().length > 0) fieldCoverage.listingDate += 1;
-    if (item.totalSubX > 0) fieldCoverage.totalSubX += 1;
-    if (item.qibSubX > 0) fieldCoverage.qibSubX += 1;
-    if (item.bNiiSubX > 0) fieldCoverage.bNiiSubX += 1;
-    if (item.sNiiSubX > 0) fieldCoverage.sNiiSubX += 1;
-    if ((item.niiSubX ?? 0) > 0) fieldCoverage.niiSubX += 1;
-    if (item.retailSubX > 0) fieldCoverage.retailSubX += 1;
+    if (item.totalSubX !== null) fieldCoverage.totalSubX += 1;
+    if (item.qibSubX !== null) fieldCoverage.qibSubX += 1;
+    if (item.bNiiSubX !== null) fieldCoverage.bNiiSubX += 1;
+    if (item.sNiiSubX !== null) fieldCoverage.sNiiSubX += 1;
+    if (item.niiSubX !== null) fieldCoverage.niiSubX += 1;
+    if (item.retailSubX !== null) fieldCoverage.retailSubX += 1;
   }
 
   const droppedTotal = totalDroppedCount(droppedByReason);
@@ -1861,6 +2463,7 @@ export function patchCatalogWithIncrementalUpdates(
   boardTypeConflicts: BoardTypeConflict[];
   priceBandIncomplete: PriceBandIncompleteNotice[];
   subscriptionInconsistencies: SubscriptionInconsistencyNotice[];
+  nseSetsRejected: NseSetRejectedNotice[];
   subscriptionRowsMatched: number;
   duplicatesMerged: number;
 } {
@@ -1877,22 +2480,21 @@ export function patchCatalogWithIncrementalUpdates(
   };
   const conflicts: MergeConflict[] = [];
   const subscriptionInconsistencies: SubscriptionInconsistencyNotice[] = [];
+  const nseSetsRejected: NseSetRejectedNotice[] = [];
   let subscriptionRowsMatched = 0;
 
   const { items: workingList, duplicatesMerged } = deduplicateBundleItemsWithStats(
-    baseItems.map((item) =>
-      stripLegacyGmpFields({
-        ...item,
-        niiSubX: item.niiSubX ?? 0,
-        sources: [...item.sources]
-      })
-    ),
+    baseItems.map((item) => normalizeStoredSubscriptionFields(item)),
     nowMs
   );
 
   const matchedSubByIndex = new Map<number, RawSubscriptionRecord[]>();
 
-  for (const sub of newSubRecords) {
+  for (const rawSub of newSubRecords) {
+    const sub: RawSubscriptionRecord = {
+      ...rawSub,
+      source: sanitizeSourceName(rawSub.source)
+    };
     const cleanedName = cleanCompanyName(sub.companyName);
     const normalizedKey = normalizeCompanyKey(cleanedName);
     if (
@@ -1936,7 +2538,8 @@ export function patchCatalogWithIncrementalUpdates(
         nowMs,
         conflicts,
         subscriptionInconsistencies,
-        didRunSubscriptionRefresh
+        didRunSubscriptionRefresh,
+        nseSetsRejected
       );
     }
 
@@ -1972,6 +2575,7 @@ export function patchCatalogWithIncrementalUpdates(
     boardTypeConflicts: [],
     priceBandIncomplete: [],
     subscriptionInconsistencies,
+    nseSetsRejected,
     subscriptionRowsMatched,
     duplicatesMerged
   };
@@ -2027,7 +2631,7 @@ export function trimBundleToByteLimit(
  *    and marks `priceBandIncomplete: true`. Merge logic itself never copies `priceHigh` into `priceLow`.
  */
 export function finalizePriceBandItemForWrite(item: IpoBundleItem): IpoBundleItem {
-  const clean = stripLegacyGmpFields(item);
+  const clean = normalizeStoredSubscriptionFields(item);
   if (clean.priceHigh > 0 && clean.priceLow <= 0) {
     return {
       ...clean,
@@ -2069,12 +2673,13 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
       qibSubX: item.qibSubX,
       bNiiSubX: item.bNiiSubX,
       sNiiSubX: item.sNiiSubX,
-      niiSubX: item.niiSubX ?? 0,
+      niiSubX: item.niiSubX,
       retailSubX: item.retailSubX,
       employeeSubX: item.employeeSubX,
       totalSubX: item.totalSubX,
       subUpdatedAtMs: item.subUpdatedAtMs,
-      subscriptionScope: item.subscriptionScope ?? "",
+      subscriptionSource: item.subscriptionSource ?? null,
+      subscriptionScope: normalizeSubscriptionScope(item.subscriptionScope) ?? "",
       nseSubscription: item.nseSubscription ?? null,
       subPostCloseEveningRefreshed: Boolean(item.subPostCloseEveningRefreshed),
       subNextMorningRefreshed: Boolean(item.subNextMorningRefreshed),
@@ -2083,7 +2688,7 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
       registrarUrl: item.registrarUrl,
       nseSymbol: item.nseSymbol ?? "",
       investorgainId: item.investorgainId ?? "",
-      sources: [...item.sources].sort()
+      sources: [...item.sources].map(sanitizeSourceName).sort()
     }));
 
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
@@ -2096,8 +2701,8 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
  * 3. Drops placeholders and withdrawn/cancelled IPOs early and tracks drop counts.
  * 4. Allows per-field fallback from existingItems ONLY for items present in the new selection
  *    whose old item was lastSeenAtMs within the last 24 hours.
- * 5. Applies GMP recency / >30% median rule, accepts valid single-source dates/fields with
- *    NSE > InvestorGain > IPOWatch conflict priority (and conflict logging), and subscription updates.
+ * 5. Accepts valid single-source dates/fields with NSE > InvestorGain > IPOWatch conflict
+ *    priority (and conflict logging), and merges subscription updates with NSE validation.
  * 6. Filters to strict IST relevance windows and caps at maxIpos (default 20) in priority order.
  * 7. Tracks item source counts: newlySelected, carriedOverUnchanged, updated, and dropped.
  */
@@ -2115,6 +2720,7 @@ export function mergeIpoCatalogWithStats(
   boardTypeConflicts: BoardTypeConflict[];
   priceBandIncomplete: PriceBandIncompleteNotice[];
   subscriptionInconsistencies: SubscriptionInconsistencyNotice[];
+  nseSetsRejected: NseSetRejectedNotice[];
   subscriptionRowsMatched: number;
   duplicatesMerged: number;
 } {
@@ -2135,7 +2741,8 @@ export function mergeIpoCatalogWithStats(
 
   // Group strictly by canonical company name (plus word-boundary prefix with shared dates)
   // so conflicting boardType labels or naming variants merge into ONE company group.
-  for (const rec of newIpoRecords) {
+  for (const rawRec of newIpoRecords) {
+    const rec: RawIpoRecord = { ...rawRec, source: sanitizeSourceName(rawRec.source) };
     const cleanedName = cleanCompanyName(rec.companyName);
     const normalizedKey = normalizeCompanyKey(cleanedName);
     if (isPlaceholderCompanyName(rec.companyName) || isPlaceholderCompanyName(cleanedName) || !normalizedKey) {
@@ -2222,6 +2829,7 @@ export function mergeIpoCatalogWithStats(
   const boardTypeConflicts: BoardTypeConflict[] = [];
   const priceBandIncomplete: PriceBandIncompleteNotice[] = [];
   const subscriptionInconsistencies: SubscriptionInconsistencyNotice[] = [];
+  const nseSetsRejected: NseSetRejectedNotice[] = [];
 
   for (const group of groups) {
     if (group.hasWithdrawn) {
@@ -2408,12 +3016,11 @@ export function mergeIpoCatalogWithStats(
 
     const targetId = makeIpoId(group.normalizedKey, resolvedBoardType);
     const target: IpoBundleItem = freshExisting
-      ? stripLegacyGmpFields({
+      ? normalizeStoredSubscriptionFields({
           ...freshExisting,
           id: targetId,
           boardType: resolvedBoardType,
           normalizedKey: group.normalizedKey,
-          niiSubX: freshExisting.niiSubX ?? 0,
           sources: [...freshExisting.sources],
           lastSeenAtMs: nowMs
         })
@@ -2580,7 +3187,10 @@ export function mergeIpoCatalogWithStats(
     const statusHint = group.records.find((r) => r.statusHint)?.statusHint;
     target.status = computeIpoStatus(target, nowMs, statusHint ?? target.status);
     target.sources = Array.from(
-      new Set([...target.sources, ...group.records.map((r) => r.source)])
+      new Set([
+        ...target.sources.map(sanitizeSourceName),
+        ...group.records.map((r) => sanitizeSourceName(r.source))
+      ])
     ).sort();
     target.lastSeenAtMs = nowMs;
 
@@ -2598,7 +3208,11 @@ export function mergeIpoCatalogWithStats(
   const matchedSubByCandidate = new Map<number, RawSubscriptionRecord[]>();
   let subscriptionRowsMatched = 0;
 
-  for (const sub of newSubRecords) {
+  for (const rawSub of newSubRecords) {
+    const sub: RawSubscriptionRecord = {
+      ...rawSub,
+      source: sanitizeSourceName(rawSub.source)
+    };
     const cleanedName = cleanCompanyName(sub.companyName);
     const normalizedKey = normalizeCompanyKey(cleanedName);
     if (
@@ -2625,7 +3239,7 @@ export function mergeIpoCatalogWithStats(
     }
   }
 
-  // Apply subscription records with consistency checks & post-close freezing
+  // Apply subscription records with NSE validity checks, stale combined rule & post-close freezing
   const withSubscriptions = dedupedCandidates.map((item, idx) => {
     const matchingSubs = matchedSubByCandidate.get(idx) ?? [];
     return mergeSubscriptionsIntoItem(
@@ -2634,7 +3248,8 @@ export function mergeIpoCatalogWithStats(
       nowMs,
       conflicts,
       subscriptionInconsistencies,
-      didRunSubscriptionRefresh
+      didRunSubscriptionRefresh,
+      nseSetsRejected
     );
   });
 
@@ -2677,6 +3292,7 @@ export function mergeIpoCatalogWithStats(
     boardTypeConflicts,
     priceBandIncomplete,
     subscriptionInconsistencies,
+    nseSetsRejected,
     subscriptionRowsMatched,
     duplicatesMerged
   };

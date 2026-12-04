@@ -295,6 +295,22 @@ export function extractNseBidDetailCategories(jsonText: string): string[] {
 
 export interface ParsedNseBidDetails {
   record: RawSubscriptionRecord;
+  multiples: {
+    qibSubX: number | null;
+    niiSubX: number | null;
+    bNiiSubX: number | null;
+    sNiiSubX: number | null;
+    retailSubX: number | null;
+    employeeSubX: number | null;
+    totalSubX: number | null;
+  };
+  bids: {
+    qibBid: number | null;
+    niiBid: number | null;
+    bNiiBid: number | null;
+    sNiiBid: number | null;
+    totalBid: number | null;
+  };
   totalSharesOffered?: number;
   totalSharesBid?: number;
   updateTimeRaw?: string;
@@ -321,21 +337,169 @@ function roundTo2(n: number): number {
   return Number(n.toFixed(2));
 }
 
+export interface NseBidDetailLayoutRow {
+  srNo: string | null;
+  category: string;
+}
+
+/**
+ * Extracts `{ srNo, category }` for every row in `data[]` (without any numeric values)
+ * for diagnostic SM layout logging.
+ */
+export function extractNseBidDetailsLayout(jsonText: string): NseBidDetailLayoutRow[] {
+  if (!jsonText.trim()) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return [];
+  }
+  const root = parsed as Record<string, unknown>;
+  if (!Array.isArray(root.data)) return [];
+
+  const rows: NseBidDetailLayoutRow[] = [];
+  for (const entry of root.data) {
+    if (!entry || typeof entry !== "object") continue;
+    const row = entry as Record<string, unknown>;
+    const srNo =
+      row.srNo === null || row.srNo === undefined
+        ? null
+        : String(row.srNo).trim() || null;
+    const category = (
+      asStr(row.category) ||
+      asStr(row.categoryName) ||
+      asStr(row.catName) ||
+      asStr(row.investorCategory) ||
+      asStr(row.description) ||
+      asStr(row.name)
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    rows.push({ srNo, category });
+  }
+  return rows;
+}
+
+type BidCategorySlot =
+  | "qib"
+  | "bNii"
+  | "sNii"
+  | "nii"
+  | "retail"
+  | "market_maker"
+  | "employee"
+  | "total"
+  | "anchor"
+  | "other_known";
+
+function classifyNseBidCategory(rawCat: string): BidCategorySlot | null {
+  if (!rawCat) return null;
+  const lower = rawCat.toLowerCase();
+
+  // Market Maker (common in SM layouts; must be recognized so it never falls through to srNo)
+  if (/\bmarket\s*maker/i.test(lower)) {
+    return "market_maker";
+  }
+
+  // Total / Overall row
+  if (
+    (/^\s*(?:grand\s+)?total\b/i.test(lower) || /\boverall\b/i.test(lower)) &&
+    !/qualified|non[\s-]+institutional|retail|market\s*maker|employee/i.test(lower)
+  ) {
+    return "total";
+  }
+
+  // Qualified Institutional Buyers (QIB) — checked before anchor so "QIB (Excluding Anchor)" maps to QIB
+  if (/\bqib\b|qualified\s+institutional/i.test(lower)) {
+    return "qib";
+  }
+
+  // Anchor Investors (ignored, never falls through to srNo)
+  if (/\banchor\b/i.test(lower)) {
+    return "anchor";
+  }
+
+  // Non Institutional — Small HNI / sNII ("Two Lakh" / "2 Lakh" to "Ten Lakh" / "10 Lakh", below/up to 10L)
+  // Checked BEFORE Ten Lakh alone because "Between Two Lakh and Ten Lakh" mentions both!
+  if (
+    /\bsnii\b|\bshni\b|small\s+nii|\btwo\s+lakh|\b2\s*(?:lakh|lac)|below\s*(?:rs\.?\s*)?(?:10|ten)\s*(?:lakh|lac)|up\s*to\s*(?:rs\.?\s*)?(?:10|ten)\s*(?:lakh|lac)|<\s*(?:rs\.?\s*)?10\b/i.test(
+      lower
+    )
+  ) {
+    return "sNii";
+  }
+
+  // Non Institutional — Big HNI / bNII ("More than Ten Lakh" / "Above Rs 10 Lakh" / "Ten Lakh")
+  if (
+    /\bbnii\b|\bbhni\b|big\s+nii|(?:above|more\s+than|exceeding|over|>=?)\s*(?:rs\.?\s*)?(?:10|ten)\s*(?:lakh|lac)|(?:10|ten)\s*(?:lakh|lac)/i.test(
+      lower
+    )
+  ) {
+    return "bNii";
+  }
+
+  // Non Institutional total (NII / HNI)
+  if (/\bnii\b|non[\s-]+institutional|\bhni\b/i.test(lower)) {
+    return "nii";
+  }
+
+  // Retail Individual Investors (RII)
+  if (/retail\s+individual|\bretail\b|\brii\b/i.test(lower)) {
+    return "retail";
+  }
+
+  // Employees
+  if (/\bemployees?\b|\bemp\b/i.test(lower)) {
+    return "employee";
+  }
+
+  // Other reserved categories (Shareholders, Policyholders, etc.) — prevent srNo mis-mapping
+  if (/\bshareholders?\b|\bpolicyholders?\b/i.test(lower)) {
+    return "other_known";
+  }
+
+  return null;
+}
+
+function classifyNseBidBySrNo(rawSrNo: string): BidCategorySlot | null {
+  if (rawSrNo === "1") return "qib";
+  if (rawSrNo === "2") return "nii";
+  if (rawSrNo === "2.1") return "bNii";
+  if (rawSrNo === "2.2") return "sNii";
+  if (rawSrNo === "3") return "retail";
+  return null;
+}
+
 /**
  * Parses NSE `GET /api/ipo-bid-details?symbol=<SYMBOL>&series=<SERIES>` JSON:
  * `{ "data": [ headerRow, { category, noOfSharesOffered, noOfTime, noOfsharesBid, srNo }, ... ],
  *    "updateTime": "Updated as on 02-Dec-2026 10:20:11 hrs" }`
  *
  * - Always skips the FIRST element of `data` (header row of strings).
- * - Uses `Number()` for numeric values (supports scientific notation like `"3.3902247E7"`).
- * - Identifies rows by `srNo` first ("1"=QIB, "2"=NII, "2.1"=bNII, "2.2"=sNII, "3"=Retail,
- *   null/"" + category "Total"=Total), with category text fallback.
- * - Ignores sub-rows like `1(a)`, `2.1(a)`, `3(a)` and empty `noOfTime` rows.
- * - Rounds `noOfTime` to 2 decimals and parses `updateTime` as IST.
+ * - Uses `Number()` for numeric values (supports scientific notation like `"3.3902247E7"`, `"2.95176E7"`).
+ * - Matches by category text FIRST (Qualified Institutional, Non Institutional with
+ *   "Ten Lakh" and "Two Lakh" rows, Retail Individual, Market Maker, Employees, Total)
+ *   and by `srNo` SECOND so it works reliably for both EQ and SM layouts.
+ * - Ignores sub-rows like `1(a)`–`1(d)`, `2.1(a)`–`2.1(c)`, `2.2(a)`–`2.2(c)`, `3(a)`.
+ * - A multiple is KNOWN ONLY when `noOfSharesOffered > 0`. If `noOfSharesOffered` is `""`, `"0"`,
+ *   or `"0.0"` (<= 0 or missing), the multiple is UNKNOWN (`undefined` on `record`, `null` in `multiples`),
+ *   even if `noOfTime` is `"0.00"` while `noOfsharesBid > 0`. Same rule applies to Total.
+ * - A missing Retail row leaves `retailSubX` unknown (`undefined` / `null`).
+ * - Captures raw bid counts (`qibBid`, `niiBid`, `bNiiBid`, `sNiiBid`, `totalBid`) for informational
+ *   `NSE_BIDS_ONLY` storage and NSE validity checks.
  */
 export function parseNseBidDetailsPayload(
   jsonText: string,
-  target: { symbol: string; companyName: string; boardType?: BoardType; smeExchange?: SmeExchange },
+  target: {
+    symbol: string;
+    companyName: string;
+    boardType?: BoardType;
+    smeExchange?: SmeExchange;
+    series?: string;
+  },
   sourceName: string = "nse_bid_details",
   nowMs: number = Date.now()
 ): ParsedNseBidDetails | null {
@@ -379,9 +543,15 @@ export function parseNseBidDetailsPayload(
   let retailSubX: number | undefined;
   let employeeSubX: number | undefined;
   let totalSubX: number | undefined;
+  let qibBid: number | undefined;
+  let niiBid: number | undefined;
+  let bNiiBid: number | undefined;
+  let sNiiBid: number | undefined;
+  let totalBid: number | undefined;
   let totalSharesOffered: number | undefined;
   let totalSharesBid: number | undefined;
   let matchedCategories = 0;
+  let matchedBidCategories = 0;
 
   for (const row of rows) {
     const rawSrNo = row.srNo === null || row.srNo === undefined ? "" : String(row.srNo).trim();
@@ -396,8 +566,14 @@ export function parseNseBidDetailsPayload(
       .replace(/\s+/g, " ")
       .trim();
 
-    // Ignore sub-rows such as "1(a)", "2.1(a)", "3(a)"
+    // Ignore sub-rows such as "1(a)", "1(b)", "2.1(a)", "2.2(a)", "3(a)"
     if (/\([^)]*\)/.test(rawSrNo)) continue;
+
+    // 1. Match by category text FIRST; 2. Fall back to srNo SECOND
+    const slot: BidCategorySlot | null =
+      classifyNseBidCategory(rawCat) ?? classifyNseBidBySrNo(rawSrNo);
+
+    if (!slot) continue;
 
     const offered = parseNseNumericString(
       row.noOfSharesOffered ?? row.sharesOffered ?? row.offeredShares
@@ -409,117 +585,97 @@ export function parseNseBidDetailsPayload(
       row.noOfTime ?? row.noOfTimes ?? row.times ?? row.subscription ?? row.bidTimes
     );
 
-    const isTotalRow =
-      rawSrNo === "" && /^\s*(?:grand\s+)?total\b|\boverall\b/i.test(rawCat);
+    const isTotalRow = slot === "total";
 
-    // Record Total row share counts (including scientific notation like "3.3902247E7")
+    // Record Total row share counts (including scientific notation like "3.3902247E7" / "2.95176E7")
     if (isTotalRow) {
       if (offered !== undefined) totalSharesOffered = offered;
-      if (bid !== undefined) totalSharesBid = bid;
+      if (bid !== undefined) {
+        totalSharesBid = bid;
+        if (totalBid === undefined) totalBid = bid;
+      }
     }
 
-    // Use noOfTime rounded to 2 decimals; for Total row also support bid / offered if noOfTime is blank
+    // Market Maker / Anchor / other reserved rows are recognized but not mapped to investor slots
+    if (slot === "market_maker" || slot === "anchor" || slot === "other_known") {
+      continue;
+    }
+
+    // Capture raw bid counts for investor categories (informational NSE_BIDS_ONLY + validity rule)
+    if (bid !== undefined) {
+      if (slot === "qib" && qibBid === undefined) {
+        qibBid = bid;
+        matchedBidCategories += 1;
+      } else if (slot === "nii" && niiBid === undefined) {
+        niiBid = bid;
+        matchedBidCategories += 1;
+      } else if (slot === "bNii" && bNiiBid === undefined) {
+        bNiiBid = bid;
+        matchedBidCategories += 1;
+      } else if (slot === "sNii" && sNiiBid === undefined) {
+        sNiiBid = bid;
+        matchedBidCategories += 1;
+      }
+    }
+
+    // Rule 1: A multiple is KNOWN ONLY when noOfSharesOffered > 0.
+    // If noOfSharesOffered is "", "0", or "0.0" (undefined or <= 0), the multiple is UNKNOWN (null),
+    // never converting "0.00" into 0. The same applies to Total.
+    const hasPositiveOffered = offered !== undefined && offered > 0;
     let subVal: number | undefined;
-    if (rawTimes !== undefined) {
-      subVal = roundTo2(rawTimes);
-    } else if (isTotalRow && offered !== undefined && offered > 0 && bid !== undefined) {
-      subVal = roundTo2(bid / offered);
+    if (hasPositiveOffered) {
+      if (rawTimes !== undefined) {
+        // Also never treat "0.00" as 0 if noOfSharesOffered <= 0 (already guarded above)
+        subVal = roundTo2(rawTimes);
+      } else if (isTotalRow && bid !== undefined) {
+        subVal = roundTo2(bid / offered);
+      }
     }
 
     if (subVal === undefined) continue;
 
-    // 1. Primary identification by srNo
-    if (rawSrNo === "1") {
+    if (slot === "qib") {
       if (qibSubX === undefined) {
         qibSubX = subVal;
         matchedCategories += 1;
       }
-      continue;
-    }
-    if (rawSrNo === "2") {
+    } else if (slot === "nii") {
       if (niiSubX === undefined) {
         niiSubX = subVal;
         matchedCategories += 1;
       }
-      continue;
-    }
-    if (rawSrNo === "2.1") {
+    } else if (slot === "bNii") {
       if (bNiiSubX === undefined) {
         bNiiSubX = subVal;
         matchedCategories += 1;
       }
-      continue;
-    }
-    if (rawSrNo === "2.2") {
+    } else if (slot === "sNii") {
       if (sNiiSubX === undefined) {
         sNiiSubX = subVal;
         matchedCategories += 1;
       }
-      continue;
-    }
-    if (rawSrNo === "3") {
+    } else if (slot === "retail") {
       if (retailSubX === undefined) {
         retailSubX = subVal;
         matchedCategories += 1;
       }
-      continue;
-    }
-    if (isTotalRow) {
-      if (totalSubX === undefined) {
-        totalSubX = subVal;
-      }
-      continue;
-    }
-
-    // 2. Fallback identification by category text
-    if (!rawCat) continue;
-    const lower = rawCat.toLowerCase();
-    if (/\bqib\b|qualified\s+institutional/i.test(lower)) {
-      if (qibSubX === undefined) {
-        qibSubX = subVal;
-        matchedCategories += 1;
-      }
-    } else if (
-      /\bsnii\b|\bshni\b|small\s+nii|below\s*10|<\s*10|2\s*(?:lakh|lac).*10\s*(?:lakh|lac)|up\s*to\s*10/i.test(
-        lower
-      )
-    ) {
-      if (sNiiSubX === undefined) {
-        sNiiSubX = subVal;
-        matchedCategories += 1;
-      }
-    } else if (
-      /\bbnii\b|\bbhni\b|big\s+nii|above\s*(?:rs\.?\s*)?10|>\s*10|more\s+than\s*10/i.test(lower)
-    ) {
-      if (bNiiSubX === undefined) {
-        bNiiSubX = subVal;
-        matchedCategories += 1;
-      }
-    } else if (/\bnii\b|non[\s-]+institutional|\bhni\b/i.test(lower)) {
-      if (niiSubX === undefined) {
-        niiSubX = subVal;
-        matchedCategories += 1;
-      }
-    } else if (/\bretail\b|\brii\b/i.test(lower)) {
-      if (retailSubX === undefined) {
-        retailSubX = subVal;
-        matchedCategories += 1;
-      }
-    } else if (/\bemployee\b|\bemp\b/i.test(lower)) {
+    } else if (slot === "employee") {
       if (employeeSubX === undefined) {
         employeeSubX = subVal;
       }
-    } else if (/^\s*(?:grand\s+)?total\b|\boverall\b/i.test(lower)) {
+    } else if (slot === "total") {
       if (totalSubX === undefined) {
         totalSubX = subVal;
       }
     }
   }
 
-  // Require at least 2 recognized category rows (or 1 category row + total) to qualify as valid bid details JSON
-  const hasValidCategoryPayload =
+  // Require at least 2 recognized category rows (or 1 category row + total) in either multiples or bids
+  const hasValidMultiplesPayload =
     matchedCategories >= 2 || (matchedCategories >= 1 && totalSubX !== undefined);
-  if (!hasValidCategoryPayload) return null;
+  const hasValidBidsPayload =
+    matchedBidCategories >= 2 || (matchedBidCategories >= 1 && totalBid !== undefined);
+  if (!hasValidMultiplesPayload && !hasValidBidsPayload) return null;
 
   const parsedUpdateMs = updateTimeRaw ? parseNseUpdateTimeIstMs(updateTimeRaw, nowMs) : null;
   const companyName = cleanCompanyName(target.companyName || target.symbol);
@@ -528,6 +684,7 @@ export function parseNseBidDetailsPayload(
   const boardType: BoardType = target.boardType ?? "MAINBOARD";
   const smeExchange: SmeExchange | undefined =
     target.smeExchange ?? (boardType === "SME" ? "NSE_SME" : undefined);
+  const normalizedSeries = target.series?.trim().toUpperCase() || undefined;
 
   const record: RawSubscriptionRecord = {
     companyName,
@@ -536,6 +693,7 @@ export function parseNseBidDetailsPayload(
     source: sourceName,
     isAuthoritative: true,
     nseSymbol: sanitizeNseSymbol(target.symbol),
+    ...(normalizedSeries ? { nseSeries: normalizedSeries } : {}),
     qibSubX,
     sNiiSubX,
     bNiiSubX,
@@ -543,12 +701,33 @@ export function parseNseBidDetailsPayload(
     retailSubX,
     employeeSubX,
     totalSubX,
+    ...(qibBid !== undefined ? { qibBid } : {}),
+    ...(niiBid !== undefined ? { niiBid } : {}),
+    ...(bNiiBid !== undefined ? { bNiiBid } : {}),
+    ...(sNiiBid !== undefined ? { sNiiBid } : {}),
+    ...(totalBid !== undefined ? { totalBid } : {}),
     subUpdatedAtMs: parsedUpdateMs ?? nowMs,
     hasExplicitTimestamp: parsedUpdateMs !== null
   };
 
   return {
     record,
+    multiples: {
+      qibSubX: qibSubX ?? null,
+      niiSubX: niiSubX ?? null,
+      bNiiSubX: bNiiSubX ?? null,
+      sNiiSubX: sNiiSubX ?? null,
+      retailSubX: retailSubX ?? null,
+      employeeSubX: employeeSubX ?? null,
+      totalSubX: totalSubX ?? null
+    },
+    bids: {
+      qibBid: qibBid ?? null,
+      niiBid: niiBid ?? null,
+      bNiiBid: bNiiBid ?? null,
+      sNiiBid: sNiiBid ?? null,
+      totalBid: totalBid ?? null
+    },
     ...(totalSharesOffered !== undefined ? { totalSharesOffered } : {}),
     ...(totalSharesBid !== undefined ? { totalSharesBid } : {}),
     ...(updateTimeRaw ? { updateTimeRaw } : {})

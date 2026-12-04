@@ -8,6 +8,7 @@ import {
   parseIpoWatchUpcomingHtml
 } from "./parsers/htmlTables.js";
 import {
+  extractNseBidDetailsLayout,
   parseNseBidDetailsPayload,
   parseNseIpoJson,
   parseNseSubscriptionJson
@@ -37,6 +38,8 @@ export interface SyncPhases {
 }
 
 export const IPOWATCH_UPCOMING_URL = "https://ipowatch.in/upcoming-ipo-list/";
+export const IPOWATCH_UPCOMING_TIMEOUT_MS = 15_000;
+export const IPOWATCH_UPCOMING_MAX_RETRIES = 1;
 export const INVESTORGAIN_CATALOG_HTML_URL =
   "https://www.investorgain.com/report/live-ipo-gmp/331/";
 export const INVESTORGAIN_SUBSCRIPTION_HTML_URL =
@@ -88,7 +91,10 @@ function buildIpoWatchUpcomingTask(
     sourceName,
     kind: "catalog",
     run: async (): Promise<SourceFetchResult> => {
-      const res = await client.fetchText(IPOWATCH_UPCOMING_URL);
+      const res = await client.fetchText(IPOWATCH_UPCOMING_URL, {
+        timeoutMs: IPOWATCH_UPCOMING_TIMEOUT_MS,
+        maxRetries: IPOWATCH_UPCOMING_MAX_RETRIES
+      });
       if (!res.ok || !res.body.trim()) {
         return {
           sourceName,
@@ -338,6 +344,7 @@ export async function fetchNseBidDetailsForLiveIpos(
 
   const results: RawSubscriptionRecord[] = [];
   let loggedSmeAttemptsThisRun = false;
+  let loggedSmLayoutThisRun = false;
 
   for (const target of dedupedTargets.values()) {
     if (target.boardType === "SME" && target.smeExchange === "BSE_SME") {
@@ -380,8 +387,24 @@ export async function fetchNseBidDetailsForLiveIpos(
         body = res.body;
         errorMsg = res.error;
 
+        // Once per run, for ONE SM symbol, log the category text and srNo of every row in data[] (no values)
+        if (series === "SM" && !loggedSmLayoutThisRun && res.ok) {
+          const layoutRows = extractNseBidDetailsLayout(res.body);
+          if (layoutRows.length > 0) {
+            loggedSmLayoutThisRun = true;
+            log(
+              JSON.stringify({
+                event: "nse_bid_details_sm_layout",
+                symbol: target.symbol,
+                series: "SM",
+                rows: layoutRows
+              })
+            );
+          }
+        }
+
         const parsedPayload = res.ok
-          ? parseNseBidDetailsPayload(res.body, target, "nse_bid_details", nowMs)
+          ? parseNseBidDetailsPayload(res.body, { ...target, series }, "nse_bid_details", nowMs)
           : null;
         const validRecord = parsedPayload
           ? filterValidSubscriptionRecords([parsedPayload.record]).valid[0]
@@ -422,6 +445,7 @@ export async function fetchNseBidDetailsForLiveIpos(
               bNiiSubX: validRecord.bNiiSubX ?? null,
               sNiiSubX: validRecord.sNiiSubX ?? null,
               retailSubX: validRecord.retailSubX ?? null,
+              ...(validRecord.totalBid !== undefined ? { totalBid: validRecord.totalBid } : {}),
               updatedAt: new Date(validRecord.subUpdatedAtMs).toISOString(),
               updatedAtMs: validRecord.subUpdatedAtMs
             })

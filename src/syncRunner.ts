@@ -11,10 +11,12 @@ import {
   computeIposHash,
   finalizePriceBandsForWrite,
   hasLegacyGmpFields,
+  hasLegacyGmpSourceNames,
   MAX_BUNDLE_BYTES,
   mergeIpoCatalogWithStats,
   parseMaxIpos,
   patchCatalogWithIncrementalUpdates,
+  sanitizeSourceName,
   stripLegacyGmpFields,
   trimBundleToByteLimit
 } from "./merge.js";
@@ -175,8 +177,8 @@ export function buildSourceErrorsMap(
   results: SourceFetchResult[]
 ): Record<string, string> {
   const entries = [...results]
-    .sort((a, b) => a.sourceName.localeCompare(b.sourceName))
-    .map((r) => [r.sourceName, formatSourceDiagnostic(r)] as const);
+    .sort((a, b) => sanitizeSourceName(a.sourceName).localeCompare(sanitizeSourceName(b.sourceName)))
+    .map((r) => [sanitizeSourceName(r.sourceName), formatSourceDiagnostic(r)] as const);
   return Object.fromEntries(entries);
 }
 
@@ -292,7 +294,9 @@ export async function runSyncPipeline(
     deps.store.readMeta()
   ]);
   const rawBaseList = existingBundle?.ipos ?? [];
-  const existingHadLegacyGmpFields = hasLegacyGmpFields(rawBaseList);
+  const existingHadLegacyGmpFields =
+    hasLegacyGmpFields(rawBaseList) ||
+    hasLegacyGmpSourceNames(rawBaseList, existingBundle ?? undefined);
   const strippedBaseList = rawBaseList.map(stripLegacyGmpFields);
 
   // Requirement A: On EVERY run mode (catalog, subscription, all), purge junk and
@@ -360,12 +364,18 @@ export async function runSyncPipeline(
         })
       );
       const cleanedIpos = finalizePriceBandsForWrite(baseList);
+      const sanitizedPrevOk = Array.from(
+        new Set((existingBundle.sourcesOk ?? []).map(sanitizeSourceName))
+      ).sort();
+      const sanitizedPrevFailed = Array.from(
+        new Set((existingBundle.sourcesFailed ?? []).map(sanitizeSourceName))
+      ).sort();
       const cleanedDoc = trimBundleToByteLimit(
         {
           version: existingBundle.version ?? 1,
           lastSuccessAt: new Date(nowMs).toISOString(),
-          sourcesOk: existingBundle.sourcesOk ?? [],
-          sourcesFailed: existingBundle.sourcesFailed ?? [],
+          sourcesOk: sanitizedPrevOk,
+          sourcesFailed: sanitizedPrevFailed,
           ipos: cleanedIpos
         },
         nowMs,
@@ -377,12 +387,12 @@ export async function runSyncPipeline(
       await deps.store.writeBundle(cleanedDoc);
       await deps.store.writeMeta({
         lastRunMode: runMode,
-        sourcesOk: existingBundle.sourcesOk ?? [],
-        sourcesFailed: existingBundle.sourcesFailed ?? [],
+        sourcesOk: sanitizedPrevOk,
+        sourcesFailed: sanitizedPrevFailed,
         sourceErrors: existingMeta?.sourceErrors ?? {},
         lastError: "",
         lastEvent: existingHadLegacyGmpFields
-          ? "sync_purged_legacy_gmp"
+          ? "sync_cleaned_legacy_fields"
           : "sync_cleaned_base_list",
         lastCatalogReason: catalogReason,
         lastCatalogRunAt: existingMeta?.lastCatalogRunAt,
@@ -443,16 +453,32 @@ export async function runSyncPipeline(
       ...(item.smeExchange ? { smeExchange: item.smeExchange } : {})
     }));
 
-  const results = await deps.fetchSources(phases, {
+  const rawResults = await deps.fetchSources(phases, {
     liveNseSymbols,
     rememberedSmeSeries: existingMeta?.nseSmeSeries ?? null
   });
+  const results = rawResults.map((r) => ({
+    ...r,
+    sourceName: sanitizeSourceName(r.sourceName),
+    ipoRecords: r.ipoRecords.map((rec) => ({ ...rec, source: sanitizeSourceName(rec.source) })),
+    subscriptionRecords: r.subscriptionRecords.map((rec) => ({
+      ...rec,
+      source: sanitizeSourceName(rec.source)
+    })),
+    ...(r.subscriptionDebug
+      ? {
+          subscriptionDebug: {
+            ...r.subscriptionDebug,
+            source: sanitizeSourceName(r.subscriptionDebug.source)
+          }
+        }
+      : {})
+  }));
   const nextNseSmeSeries = getRememberedNseSmeSeries() ?? existingMeta?.nseSmeSeries;
-  const sourcesOk = results.filter((r) => r.ok).map((r) => r.sourceName).sort();
-  const sourcesFailed = results
-    .filter((r) => !r.ok)
-    .map((r) => r.sourceName)
-    .sort();
+  const sourcesOk = Array.from(new Set(results.filter((r) => r.ok).map((r) => r.sourceName))).sort();
+  const sourcesFailed = Array.from(
+    new Set(results.filter((r) => !r.ok).map((r) => r.sourceName))
+  ).sort();
   const sourceErrors = buildSourceErrorsMap(results);
 
   // Per-source parse coverage log (rows parsed + how many have open, close, allotment, listing dates)
@@ -585,6 +611,16 @@ export async function runSyncPipeline(
       JSON.stringify({
         event: "subscriptionInconsistent",
         ...inconsistency
+      })
+    );
+  }
+
+  // Log explicit nseSetRejected events whenever an NSE bid-details set fails validity checks
+  for (const rejected of mergeResult.nseSetsRejected) {
+    log(
+      JSON.stringify({
+        event: "nseSetRejected",
+        ...rejected
       })
     );
   }
@@ -792,9 +828,11 @@ export async function runSyncPipeline(
         qibSubX: item.qibSubX,
         sNiiSubX: item.sNiiSubX,
         bNiiSubX: item.bNiiSubX,
-        niiSubX: item.niiSubX ?? 0,
+        niiSubX: item.niiSubX,
         retailSubX: item.retailSubX,
         subUpdatedAtMs: item.subUpdatedAtMs,
+        subscriptionSource: item.subscriptionSource ?? null,
+        subscriptionScope: item.subscriptionScope ?? null,
         sources: item.sources
       }))
     })

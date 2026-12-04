@@ -2,17 +2,26 @@ export type BoardType = "MAINBOARD" | "SME";
 
 export type SmeExchange = "NSE_SME" | "BSE_SME";
 
-export type SubscriptionScope = "COMBINED" | "NSE_ONLY" | "COMPLETE";
+export type SubscriptionScope = "COMBINED_NSE_BSE" | "NSE_ONLY" | "COMPLETE";
+
+export type SubscriptionSource = "investorgain" | "nse";
+
+export type NseSubscriptionSnapshotScope = "NSE_ONLY" | "NSE_BIDS_ONLY";
 
 export interface NseSubscriptionSnapshot {
-  totalSubX: number;
-  qibSubX: number;
-  bNiiSubX: number;
-  sNiiSubX: number;
-  niiSubX: number;
-  retailSubX: number;
-  updatedAtMs: number;
-  scope: "NSE_ONLY";
+  totalSubX: number | null;
+  qibSubX: number | null;
+  bNiiSubX: number | null;
+  sNiiSubX: number | null;
+  niiSubX: number | null;
+  retailSubX: number | null;
+  qibBid?: number | null;
+  niiBid?: number | null;
+  bNiiBid?: number | null;
+  sNiiBid?: number | null;
+  totalBid?: number | null;
+  updatedAtMs: number | null;
+  scope: NseSubscriptionSnapshotScope;
 }
 
 export type BoardTypeConfidence = "explicit" | "badge" | "min_app" | "weak_hint";
@@ -37,15 +46,16 @@ export interface IpoBundleItem {
   listingPrice?: number;
   lotSize: number;
   issueSizeCr: number;
-  qibSubX: number;
-  bNiiSubX: number;
-  sNiiSubX: number;
-  niiSubX: number;
-  retailSubX: number;
-  employeeSubX: number;
-  totalSubX: number;
-  subUpdatedAtMs: number;
+  qibSubX: number | null;
+  bNiiSubX: number | null;
+  sNiiSubX: number | null;
+  niiSubX: number | null;
+  retailSubX: number | null;
+  employeeSubX: number | null;
+  totalSubX: number | null;
+  subUpdatedAtMs: number | null;
   subTotalSource?: string;
+  subscriptionSource?: SubscriptionSource | null;
   subscriptionScope?: SubscriptionScope;
   nseSubscription?: NseSubscriptionSnapshot;
   subPostCloseEveningRefreshed?: boolean;
@@ -182,6 +192,7 @@ export interface RawSubscriptionRecord {
   source: string;
   isAuthoritative?: boolean;
   nseSymbol?: string;
+  nseSeries?: string;
   investorgainId?: string;
   qibSubX?: number;
   bNiiSubX?: number;
@@ -190,6 +201,11 @@ export interface RawSubscriptionRecord {
   retailSubX?: number;
   employeeSubX?: number;
   totalSubX?: number;
+  qibBid?: number;
+  niiBid?: number;
+  bNiiBid?: number;
+  sNiiBid?: number;
+  totalBid?: number;
   issueSizeCr?: number;
   priceHigh?: number;
   closeDate?: string;
@@ -213,6 +229,16 @@ export interface SubscriptionInconsistencyNotice {
   minCategory: number;
   maxCategory: number;
   candidates: Array<{ source: string; totalSubX: number }>;
+}
+
+export interface NseSetRejectedNotice {
+  id: string;
+  companyName: string;
+  nseSymbol?: string;
+  source: string;
+  reason: string;
+  nseTotalSubX: number | null;
+  igTotalSubX: number | null;
 }
 
 export interface MergeConflict {

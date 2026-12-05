@@ -1,0 +1,143 @@
+name: Debug Docs and Day-wise
+on:
+  workflow_dispatch:
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Dump sources
+        run: |
+          cat > dump.py <<'EOF'
+          import re, urllib.parse, urllib.request
+          from html.parser import HTMLParser
+
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+          def get(url):
+              req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+              with urllib.request.urlopen(req, timeout=25) as r:
+                  return r.geturl(), r.status, r.read().decode("utf-8", "ignore")
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.links = []
+                  self.href = None
+                  self.txt = []
+              def handle_starttag(self, tag, attrs):
+                  if tag == "a":
+                      self.href = dict(attrs).get("href")
+                      self.txt = []
+              def handle_data(self, d):
+                  if self.href is not None:
+                      self.txt.append(d)
+              def handle_endtag(self, tag):
+                  if tag == "a" and self.href is not None:
+                      self.links.append((self.href, " ".join("".join(self.txt).split())))
+                      self.href = None
+
+          class Tables(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.tables = []
+                  self.cur = None
+                  self.row = None
+                  self.cell = None
+              def handle_starttag(self, tag, attrs):
+                  if tag == "table":
+                      self.cur = []
+                      self.tables.append(self.cur)
+                  elif tag == "tr" and self.cur is not None:
+                      self.row = []
+                      self.cur.append(self.row)
+                  elif tag in ("td", "th") and self.row is not None:
+                      self.cell = []
+              def handle_endtag(self, tag):
+                  if tag in ("td", "th") and self.cell is not None and self.row is not None:
+                      self.row.append(" ".join("".join(self.cell).split()))
+                      self.cell = None
+                  elif tag == "tr":
+                      self.row = None
+                  elif tag == "table":
+                      self.cur = None
+              def handle_data(self, d):
+                  if self.cell is not None:
+                      self.cell.append(d)
+
+          def show_tables(html, max_tables=4, max_rows=10):
+              t = Tables()
+              t.feed(html)
+              print("   tables:", len(t.tables))
+              for i, tb in enumerate(t.tables[:max_tables]):
+                  print("   -- table", i, "rows =", len(tb))
+                  for r in tb[:max_rows]:
+                      print("      ", " | ".join(c[:30] for c in r)[:300])
+
+          def sebi():
+              url = "https://www.sebi.gov.in/filings/public-issues.html"
+              try:
+                  final, status, html = get(url)
+              except Exception as e:
+                  print("SEBI ERR", e)
+                  return
+              print("== SEBI", final, status, len(html))
+              p = Links()
+              p.feed(html)
+              seen = []
+              for h, t in p.links:
+                  if h and ("doListing" in h or "/filings/public-issues" in h) and (h, t) not in seen:
+                      seen.append((h, t))
+              for h, t in seen[:25]:
+                  print("   link:", t[:60], "|", h[:170])
+              for h, t in [x for x in seen if "doListing" in x[0]][:4]:
+                  u = urllib.parse.urljoin(url, h)
+                  try:
+                      f2, s2, h2 = get(u)
+                  except Exception as e:
+                      print("   LISTING ERR", u, e)
+                      continue
+                  print("== LISTING", t[:50], u[:170], s2, len(h2))
+                  l2 = Links()
+                  l2.feed(h2)
+                  docs = [(a, b) for a, b in l2.links if a and "/filings/public-issues/" in a][:8]
+                  for a, b in docs:
+                      print("   doc:", b[:80], "|", a[:150])
+
+          def ig():
+              base = "https://www.investorgain.com"
+              try:
+                  final, status, html = get(base + "/report/ipo-subscription-live/333/")
+              except Exception as e:
+                  print("IG ERR", e)
+                  return
+              print("== InvestorGain page A", status, len(html))
+              p = Links()
+              p.feed(html)
+              targets = []
+              for h, t in p.links:
+                  if h and re.search(r"/subscription/[^/]+/\d+/?$", h) and any(k in (t + h).lower() for k in ("matangi", "monomark", "a-j-packaging", "swara")):
+                      if h not in [x[0] for x in targets]:
+                          targets.append((h, t))
+              print("   detail links found:", targets[:6])
+              for h, t in targets[:3]:
+                  u = urllib.parse.urljoin(base, h)
+                  try:
+                      f2, s2, h2 = get(u)
+                  except Exception as e:
+                      print("   DETAIL ERR", u, e)
+                      continue
+                  print("== DETAIL", u, s2, len(h2))
+                  m = re.search(r"<title>([^<]*)", h2)
+                  print("   title:", m.group(1)[:120] if m else "-")
+                  show_tables(h2)
+                  l2 = Links()
+                  l2.feed(h2)
+                  for a, b in l2.links:
+                      if a and re.search(r"\.pdf|rhp|drhp|prospectus", (a + " " + b).lower()):
+                          print("   doc link:", b[:60], "|", a[:150])
+
+          sebi()
+          ig()
+          EOF
+          python3 dump.py

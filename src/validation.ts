@@ -36,6 +36,18 @@ export const RawIpoRecordSchema = z.object({
   registrarUrl: z.string().optional()
 });
 
+export const DailySubscriptionEntrySchema = z.object({
+  dayLabel: z.string().min(1),
+  dateLabel: z.string(),
+  timeLabel: z.string().optional(),
+  qibX: z.number().finite().nonnegative(),
+  niiX: z.number().finite().nonnegative(),
+  bNiiX: z.number().finite().nonnegative(),
+  sNiiX: z.number().finite().nonnegative(),
+  retailX: z.number().finite().nonnegative(),
+  totalX: z.number().finite().nonnegative()
+});
+
 export const RawSubscriptionRecordSchema = z.object({
   companyName: z.string().min(2),
   boardType: BoardTypeSchema,
@@ -45,6 +57,7 @@ export const RawSubscriptionRecordSchema = z.object({
   nseSymbol: z.string().optional(),
   nseSeries: z.string().optional(),
   investorgainId: z.string().min(1).optional(),
+  subscriptionPagePath: z.string().min(1).optional(),
   qibSubX: z.number().finite().optional(),
   bNiiSubX: z.number().finite().optional(),
   sNiiSubX: z.number().finite().optional(),
@@ -61,7 +74,8 @@ export const RawSubscriptionRecordSchema = z.object({
   priceHigh: z.number().finite().optional(),
   closeDate: z.string().optional(),
   subUpdatedAtMs: z.number().finite().nonnegative(),
-  hasExplicitTimestamp: z.boolean().optional()
+  hasExplicitTimestamp: z.boolean().optional(),
+  dailySubscriptions: z.array(DailySubscriptionEntrySchema).optional()
 });
 
 export interface ValidationResult<T> {

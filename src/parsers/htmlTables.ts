@@ -1,6 +1,7 @@
 import * as cheerio from "cheerio";
 import {
   DAY_MS,
+  formatIstShortDate,
   normalizeDateAfterAnchor,
   normalizeDateString,
   parseDateRange,
@@ -22,9 +23,11 @@ import {
   normalizeCompanyKey,
   parseInvestorGainNameBadge
 } from "../normalize.js";
+import { isBlockedRegistrarUrl } from "../registrars.js";
 import type {
   BoardType,
   BoardTypeConfidence,
+  DailySubscriptionEntry,
   IpoStatus,
   RawIpoRecord,
   RawSubscriptionRecord,
@@ -71,6 +74,34 @@ export function extractInvestorGainIdFromHref(href: string | undefined): string 
   if (!trimmed) return undefined;
   const match = trimmed.match(/\/(\d+)\/?(?:[?#].*)?$/);
   return match ? match[1] : undefined;
+}
+
+/**
+ * Extracts a safe relative InvestorGain subscription detail path
+ * (e.g. "/subscription/foodlink-fb-ipo/1810/"). Never accepts "/gmp/" paths or foreign origins.
+ */
+export function extractInvestorGainSubscriptionPathFromHref(
+  href: string | undefined
+): string | undefined {
+  if (!href) return undefined;
+  const trimmed = href.trim();
+  if (!trimmed) return undefined;
+  let pathOnly = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (!/^(?:www\.)?investorgain\.com$/i.test(parsed.hostname)) return undefined;
+      pathOnly = parsed.pathname;
+    } catch {
+      return undefined;
+    }
+  } else {
+    pathOnly = trimmed.split(/[?#]/)[0] ?? "";
+  }
+  if (!/^\/subscription\/[a-z0-9-]+\/\d+\/?$/i.test(pathOnly)) {
+    return undefined;
+  }
+  return pathOnly.endsWith("/") ? pathOnly : `${pathOnly}/`;
 }
 
 /**
@@ -221,6 +252,7 @@ interface ParsedInvestorGainNameCell {
   smeExchange?: SmeExchange;
   statusHint?: IpoStatus;
   investorgainId?: string;
+  subscriptionPagePath?: string;
   listingPrice?: number;
   rawNameForLog: string;
 }
@@ -230,6 +262,7 @@ interface ParsedInvestorGainNameCell {
  * - Name = `title` attribute (or text) of the FIRST non-cfemail `<a>`, never full cell text
  *   (which also contains GMP text).
  * - `investorgainId` = numeric ID from the first `<a>` href (e.g. ".../1810/" -> "1810").
+ * - `subscriptionPagePath` = safe `/subscription/<slug>/<id>/` path when present (never `/gmp/`).
  * - `boardType` = from first badge span: "IPO" -> MAINBOARD; any badge containing "SME" -> SME.
  * - `smeExchange` = "NSE_SME" or "BSE_SME" when the badge specifies NSE SME / BSE SME.
  * - Other badge (O, U, CT, L, ...) = `statusHint` only.
@@ -243,7 +276,9 @@ function parseInvestorGainNameCell(
 ): ParsedInvestorGainNameCell {
   const $cell = $(cellEl);
   const $firstLink = $cell.find("a:not(.__cf_email__)").first();
-  const investorgainId = extractInvestorGainIdFromHref($firstLink.attr("href"));
+  const firstHref = $firstLink.attr("href");
+  const investorgainId = extractInvestorGainIdFromHref(firstHref);
+  const subscriptionPagePath = extractInvestorGainSubscriptionPathFromHref(firstHref);
   const listingPrice = options.extractListingPrice
     ? extractListingPriceFromCell($, cellEl)
     : undefined;
@@ -305,6 +340,7 @@ function parseInvestorGainNameCell(
       ...(smeExchange !== undefined ? { smeExchange } : {}),
       statusHint: statusHint ?? mapInvestorGainStatusCode(parsedAnchor.statusLetter ?? ""),
       investorgainId,
+      ...(subscriptionPagePath !== undefined ? { subscriptionPagePath } : {}),
       listingPrice: listingPrice ?? (options.extractListingPrice ? parsedAnchor.listingPrice : undefined),
       rawNameForLog: stripGmpText(rawAnchorName)
     };
@@ -320,6 +356,7 @@ function parseInvestorGainNameCell(
     ...(smeExchange !== undefined ? { smeExchange } : {}),
     statusHint: statusHint ?? mapInvestorGainStatusCode(parsed.statusLetter ?? ""),
     investorgainId,
+    ...(subscriptionPagePath !== undefined ? { subscriptionPagePath } : {}),
     listingPrice: listingPrice ?? (options.extractListingPrice ? parsed.listingPrice : undefined),
     rawNameForLog: rawCellText
   };
@@ -413,6 +450,7 @@ export function parseIpoWatchUpcomingHtml(
     const colLot = normHeaders.findIndex((h) => h.includes("lot") || h.includes("min qty"));
     const colSub = normHeaders.findIndex((h) => h.includes("sub"));
     const colStatus = normHeaders.findIndex((h) => h.includes("status"));
+    const colRegistrar = normHeaders.findIndex((h) => h.includes("registrar"));
 
     if (colCompany === -1 || (colDates === -1 && colPrice === -1)) return;
 
@@ -470,6 +508,21 @@ export function parseIpoWatchUpcomingHtml(
       const statusHint = mapStatusHint(statusCell);
       const isWithdrawn = isWithdrawnOrCancelled(rawName, statusCell) || undefined;
 
+      let registrarName: string | undefined;
+      let registrarUrl: string | undefined;
+      if (colRegistrar !== -1 && colRegistrar < cells.length) {
+        const $regCell = $(cells[colRegistrar]);
+        const text = $regCell.text().replace(/\s+/g, " ").trim();
+        if (text && !/^([\-–—]+|na|n\/a|tba)$/i.test(text)) {
+          registrarName = text;
+        }
+        const href = $regCell.find("a").first().attr("href");
+        const sanitized = sanitizeHttpUrl(href);
+        if (sanitized && !isBlockedRegistrarUrl(sanitized)) {
+          registrarUrl = sanitized;
+        }
+      }
+
       ipoRecords.push({
         companyName,
         boardType,
@@ -482,7 +535,9 @@ export function parseIpoWatchUpcomingHtml(
         closeDate,
         priceLow,
         priceHigh,
-        lotSize
+        lotSize,
+        ...(registrarName ? { registrarName } : {}),
+        ...(registrarUrl ? { registrarUrl } : {})
       });
 
       // Subscription: "—" means unknown, NOT 0
@@ -1162,7 +1217,13 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
         const parsedName = parseInvestorGainNameCell($, row.nameEl, {
           extractListingPrice: false
         });
-        const { companyName, boardType: badgeBoard, smeExchange, investorgainId } = parsedName;
+        const {
+          companyName,
+          boardType: badgeBoard,
+          smeExchange,
+          investorgainId,
+          subscriptionPagePath
+        } = parsedName;
 
         if (hasUncleanNameArtifacts(companyName)) {
           log(
@@ -1248,6 +1309,7 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
           source: sourceName,
           isAuthoritative: false,
           ...(investorgainId !== undefined ? { investorgainId } : {}),
+          ...(subscriptionPagePath !== undefined ? { subscriptionPagePath } : {}),
           totalSubX,
           qibSubX,
           sNiiSubX,
@@ -1341,11 +1403,18 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
               boardType: p.boardType,
               ...(p.smeExchange !== undefined ? { smeExchange: p.smeExchange } : {}),
               investorgainId: undefined,
+              subscriptionPagePath: undefined,
               rawNameForLog: cleanedRaw
             };
           })();
 
-      const { companyName, boardType: badgeBoard, smeExchange, investorgainId } = parsedName;
+      const {
+        companyName,
+        boardType: badgeBoard,
+        smeExchange,
+        investorgainId,
+        subscriptionPagePath
+      } = parsedName;
       if (hasUncleanNameArtifacts(companyName)) {
         log(
           JSON.stringify({
@@ -1475,6 +1544,7 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
         source: sourceName,
         isAuthoritative: false,
         ...(investorgainId !== undefined ? { investorgainId } : {}),
+        ...(subscriptionPagePath !== undefined ? { subscriptionPagePath } : {}),
         totalSubX,
         qibSubX,
         sNiiSubX,
@@ -1670,7 +1740,8 @@ export function parseHtmlCatalogTables(
           registrarName = text;
         }
         const href = $regCell.find("a").first().attr("href");
-        registrarUrl = sanitizeHttpUrl(href);
+        const sanitized = sanitizeHttpUrl(href);
+        registrarUrl = sanitized && !isBlockedRegistrarUrl(sanitized) ? sanitized : undefined;
       }
 
       const statusText =
@@ -1875,3 +1946,251 @@ export function extractTrimmedTablesText(html: string, maxChars: number = 15_000
   }
   return text;
 }
+
+function roundTwoDecimals(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function extractTime12hFromText(raw: string): string | undefined {
+  const m12 = raw.match(/\b(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)\b/i);
+  if (m12) {
+    const hh = Number(m12[1]);
+    const mm = Number(m12[2]);
+    if (hh >= 1 && hh <= 12 && mm >= 0 && mm <= 59) {
+      return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")} ${m12[3].toUpperCase()}`;
+    }
+  }
+  const m24 = raw.match(/\b([01]?\d|2[0-3]):([0-5]\d)(?::\d{2})?\b/);
+  if (m24) {
+    const h24 = Number(m24[1]);
+    const mm = Number(m24[2]);
+    const suffix = h24 >= 12 ? "PM" : "AM";
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    return `${String(h12).padStart(2, "0")}:${String(mm).padStart(2, "0")} ${suffix}`;
+  }
+  return undefined;
+}
+
+function extractDateMsFromDayCell(raw: string, nowMs: number): number | null {
+  const cleaned = raw.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  const direct = parseFlexibleDateMs(cleaned, nowMs);
+  if (direct !== null) return direct;
+
+  // Match embedded date tokens like "01-12-26", "01-12-2026", "01 Dec 2026", "Dec 01, 2026", "01 Dec"
+  const patterns = [
+    /\b\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/,
+    /\b\d{1,2}(?:st|nd|rd|th)?[\s\-,]+[A-Za-z]{3,9}(?:[\s\-,]+\d{2,4})?\b/,
+    /\b[A-Za-z]{3,9}[\s\-]+\d{1,2}(?:st|nd|rd|th)?(?:[\s,]+\d{2,4})?\b/
+  ];
+  for (const regex of patterns) {
+    const m = cleaned.match(regex);
+    if (m) {
+      const parsed = parseFlexibleDateMs(m[0], nowMs);
+      if (parsed !== null) return parsed;
+    }
+  }
+  return null;
+}
+
+type DailyColKind = "day" | "date" | "qib" | "nii" | "bnii" | "snii" | "retail" | "total";
+
+function classifyDailySubHeader(rawHeader: string): DailyColKind | null {
+  const norm = normalizeSubscriptionHeader(rawHeader);
+  if (!norm || norm.includes("GMP") || norm.includes("ANCHOR") || norm.includes("APPLICATION")) {
+    return null;
+  }
+  if (norm === "DAY" || norm === "ASON" || norm.startsWith("DAY") || norm.includes("SUBSCRIPTIONDAY")) {
+    return "day";
+  }
+  if (norm === "DATE" || norm.includes("BIDDATE")) {
+    return "date";
+  }
+  if (norm === "QIB" || norm.startsWith("QIB") || norm.includes("QUALIFIEDINSTITUTIONAL")) {
+    return "qib";
+  }
+  if (
+    norm === "BHNI" ||
+    norm === "BNII" ||
+    norm.startsWith("BHNI") ||
+    norm.startsWith("BNII") ||
+    norm.includes("BIGNII") ||
+    norm.includes("ABOVE10L") ||
+    norm.includes("TENLAKH")
+  ) {
+    return "bnii";
+  }
+  if (
+    norm === "SHNI" ||
+    norm === "SNII" ||
+    norm.startsWith("SHNI") ||
+    norm.startsWith("SNII") ||
+    norm.includes("SMALLNII") ||
+    norm.includes("BELOW10L")
+  ) {
+    return "snii";
+  }
+  if (
+    norm === "NII" ||
+    norm === "HNI" ||
+    norm.startsWith("NII") ||
+    norm.startsWith("HNI") ||
+    norm.includes("NONINSTITUTIONAL")
+  ) {
+    return "nii";
+  }
+  if (norm === "RII" || norm === "RETAIL" || norm.startsWith("RII") || norm.startsWith("RETAIL")) {
+    return "retail";
+  }
+  if (norm === "TOTAL" || norm.startsWith("TOTAL") || norm === "OVERALL") {
+    return "total";
+  }
+  return null;
+}
+
+/**
+ * Parses an InvestorGain per-IPO subscription page (`/subscription/<slug>/<id>/`)
+ * to extract Day-Wise Subscription rows (Day 1, Day 2, Day 3, ...).
+ * Strictly ignores any GMP column or GMP text.
+ */
+export function parseInvestorGainDetailDailySubscriptionHtml(
+  html: string,
+  nowMs: number = Date.now()
+): DailySubscriptionEntry[] {
+  if (!html || !html.trim()) return [];
+  const $ = cheerio.load(html);
+
+  let bestRows: DailySubscriptionEntry[] = [];
+
+  $("table").each((_, tableEl) => {
+    const $table = $(tableEl);
+    const trs = $table.find("tr").toArray();
+    if (trs.length < 2) return;
+
+    // Try header mapping from the first 1..2 header rows
+    let headerRowIdx = -1;
+    let colMap: Partial<Record<DailyColKind, number>> = {};
+
+    for (let r = 0; r < Math.min(2, trs.length); r += 1) {
+      const cells = $(trs[r]).find("th, td").toArray();
+      if (cells.length < 4) continue;
+      const candidate: Partial<Record<DailyColKind, number>> = {};
+      cells.forEach((cell, idx) => {
+        const text = $(cell).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+        const kind = classifyDailySubHeader(text);
+        if (kind && candidate[kind] === undefined) {
+          candidate[kind] = idx;
+        }
+      });
+      const subMetricCount = [
+        candidate.qib,
+        candidate.nii,
+        candidate.bnii,
+        candidate.snii,
+        candidate.retail,
+        candidate.total
+      ].filter((v) => v !== undefined).length;
+      if ((candidate.day !== undefined || candidate.date !== undefined) && subMetricCount >= 3) {
+        headerRowIdx = r;
+        colMap = candidate;
+        break;
+      }
+    }
+
+    // Fallback: check data-label attributes on first body row
+    const bodyStart = headerRowIdx >= 0 ? headerRowIdx + 1 : 0;
+    const byDayNum = new Map<number, DailySubscriptionEntry>();
+    let sequentialDay = 0;
+
+    for (let i = bodyStart; i < trs.length; i += 1) {
+      const cells = $(trs[i]).find("td").toArray();
+      if (cells.length < 4) continue;
+
+      const rowMap: Partial<Record<DailyColKind, string>> = {};
+      let usedDataLabels = false;
+
+      cells.forEach((cell) => {
+        const label = $(cell).attr("data-label")?.trim();
+        if (!label) return;
+        const kind = classifyDailySubHeader(label);
+        if (kind && rowMap[kind] === undefined) {
+          rowMap[kind] = extractCellTextWithoutGmp($, cell);
+          usedDataLabels = true;
+        }
+      });
+
+      if (!usedDataLabels) {
+        if (headerRowIdx < 0) continue;
+        for (const [kind, idx] of Object.entries(colMap) as [DailyColKind, number][]) {
+          if (idx >= 0 && idx < cells.length) {
+            rowMap[kind] = extractCellTextWithoutGmp($, cells[idx]);
+          }
+        }
+      }
+
+      const dayText = (rowMap.day ?? "").trim();
+      const dateText = (rowMap.date ?? "").trim();
+      const combinedDayDate = `${dayText} ${dateText}`.trim();
+      if (!combinedDayDate) continue;
+
+      // Skip summary / footer rows (e.g. "Total", "Shares Offered", "Applications")
+      if (/^(total|overall|shares\s+offered|applications|anchor|qib|nii|rii|retail)\b/i.test(dayText)) {
+        continue;
+      }
+
+      const explicitDayMatch = combinedDayDate.match(/\bday\s*(\d{1,2})\b/i);
+      const parsedDateMs =
+        extractDateMsFromDayCell(dateText, nowMs) ?? extractDateMsFromDayCell(dayText, nowMs);
+
+      if (!explicitDayMatch && parsedDateMs === null) {
+        continue;
+      }
+
+      const qibX = parseSubscriptionX(rowMap.qib ?? "") ?? 0;
+      const bNiiX = parseSubscriptionX(rowMap.bnii ?? "") ?? 0;
+      const sNiiX = parseSubscriptionX(rowMap.snii ?? "") ?? 0;
+      let niiX = parseSubscriptionX(rowMap.nii ?? "") ?? 0;
+      if (niiX === 0 && (bNiiX > 0 || sNiiX > 0)) {
+        niiX = roundTwoDecimals((bNiiX * 2 + sNiiX) / 3);
+      }
+      const retailX = parseSubscriptionX(rowMap.retail ?? "") ?? 0;
+      const totalX = parseSubscriptionX(rowMap.total ?? "") ?? 0;
+
+      // Ignore empty/placeholder rows where all multiples are zero
+      if (totalX <= 0 && qibX <= 0 && niiX <= 0 && bNiiX <= 0 && sNiiX <= 0 && retailX <= 0) {
+        continue;
+      }
+
+      sequentialDay += 1;
+      const dayNum = explicitDayMatch ? Number(explicitDayMatch[1]) : sequentialDay;
+      if (!Number.isFinite(dayNum) || dayNum < 1 || dayNum > 10) continue;
+
+      const dateLabel = parsedDateMs !== null ? formatIstShortDate(parsedDateMs) : "";
+      const timeLabel = extractTime12hFromText(combinedDayDate);
+
+      byDayNum.set(dayNum, {
+        dayLabel: `Day ${dayNum}`,
+        dateLabel,
+        ...(timeLabel ? { timeLabel } : {}),
+        qibX: roundTwoDecimals(qibX),
+        niiX: roundTwoDecimals(niiX),
+        bNiiX: roundTwoDecimals(bNiiX),
+        sNiiX: roundTwoDecimals(sNiiX),
+        retailX: roundTwoDecimals(retailX),
+        totalX: roundTwoDecimals(totalX)
+      });
+    }
+
+    const parsed = Array.from(byDayNum.entries())
+      .sort((a, b) => a[0] - b[0])
+      .slice(0, 5)
+      .map(([, entry]) => entry);
+
+    if (parsed.length > bestRows.length) {
+      bestRows = parsed;
+    }
+  });
+
+  return bestRows;
+}
+

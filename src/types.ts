@@ -24,6 +24,18 @@ export interface NseSubscriptionSnapshot {
   scope: NseSubscriptionSnapshotScope;
 }
 
+export interface DailySubscriptionEntry {
+  dayLabel: string;
+  dateLabel: string;
+  timeLabel?: string;
+  qibX: number;
+  niiX: number;
+  bNiiX: number;
+  sNiiX: number;
+  retailX: number;
+  totalX: number;
+}
+
 export type BoardTypeConfidence = "explicit" | "badge" | "min_app" | "weak_hint";
 
 export type IpoStatus = "LIVE" | "PRE_APPLY" | "UPCOMING" | "CLOSED";
@@ -66,8 +78,21 @@ export interface IpoBundleItem {
   sources: string[];
   nseSymbol?: string;
   investorgainId?: string;
+  subscriptionPagePath?: string;
+  dailySubscriptions?: DailySubscriptionEntry[];
   lastSeenAtMs?: number;
   priceBandIncomplete?: boolean;
+}
+
+export interface IpoOverrideRecord {
+  id: string;
+  canonicalKey?: string;
+  targetIpoId?: string;
+  normalizedKey?: string;
+  companyName?: string;
+  published?: boolean;
+  registrarName?: string;
+  registrarUrl?: string;
 }
 
 export interface DroppedByReason {
@@ -77,6 +102,8 @@ export interface DroppedByReason {
   placeholder: number;
   withdrawn: number;
   overCap: number;
+  overActiveCap: number;
+  overListedCap: number;
   overUndatedCap: number;
   noCatalogMatch: number;
 }
@@ -103,8 +130,14 @@ export interface FieldCoverageCounts {
 
 export interface SelectionStats {
   maxIpos: number;
+  maxIposActive: number;
+  maxIposListed: number;
   beforeCap: number;
   afterCap: number;
+  activeBeforeCap: number;
+  listedBeforeCap: number;
+  activeCount: number;
+  listedCount: number;
   byStatus: Record<IpoStatus, number>;
   byBoardType: Record<BoardType, number>;
   droppedByReason: DroppedByReason;
@@ -194,6 +227,8 @@ export interface RawSubscriptionRecord {
   nseSymbol?: string;
   nseSeries?: string;
   investorgainId?: string;
+  subscriptionPagePath?: string;
+  dailySubscriptions?: DailySubscriptionEntry[];
   qibSubX?: number;
   bNiiSubX?: number;
   sNiiSubX?: number;
@@ -218,6 +253,14 @@ export interface LiveNseSymbolTarget {
   symbol: string;
   companyName: string;
   boardType?: BoardType;
+  smeExchange?: SmeExchange;
+}
+
+export interface InvestorGainDailyTarget {
+  investorgainId?: string;
+  subscriptionPagePath: string;
+  companyName: string;
+  boardType: BoardType;
   smeExchange?: SmeExchange;
 }
 
@@ -311,6 +354,8 @@ export interface SourceFetchResult {
   sourceName: string;
   kind: "catalog" | "subscription";
   ok: boolean;
+  /** True when NSE was marked blocked (403/429) for this run and this source was skipped cleanly. */
+  skippedBlocked?: boolean;
   httpStatus?: number;
   ipoRecords: RawIpoRecord[];
   subscriptionRecords: RawSubscriptionRecord[];

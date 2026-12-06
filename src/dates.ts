@@ -653,6 +653,8 @@ export function addWorkingDaysIst(istStartMs: number, workingDays: number): numb
   return current;
 }
 
+export const LISTING_PRICE_REFRESH_DAYS = 3;
+
 /**
  * Determines whether an IPO is already listed.
  * If listingDate is present, listed when today (IST) >= listingDate.
@@ -673,6 +675,41 @@ export function isIpoListed(
     return today > expectedListing;
   }
   return false;
+}
+
+/**
+ * Returns the number of calendar days (IST) elapsed since the IPO's listing date
+ * (or closeDate + 3 working days fallback), or null if neither date is available.
+ */
+export function getDaysSinceListingIst(
+  item: Pick<IpoBundleItem, "closeDate" | "listingDate">,
+  nowMs: number = Date.now()
+): number | null {
+  const today = startOfIstDayMs(nowMs);
+  const listingMs = parseFlexibleDateMs(item.listingDate, nowMs);
+  if (listingMs !== null) {
+    return Math.round((today - listingMs) / DAY_MS);
+  }
+  const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
+  if (closeMs !== null) {
+    const expectedListing = addWorkingDaysIst(closeMs, 3);
+    return Math.round((today - expectedListing) / DAY_MS);
+  }
+  return null;
+}
+
+/**
+ * True when an IPO is already listed and within its first `refreshDays` (default 3) days
+ * after listing in IST, so `listingPrice` (decoded `L@price` from InvestorGain) keeps refreshing.
+ */
+export function isWithinListingPriceRefreshWindow(
+  item: Pick<IpoBundleItem, "closeDate" | "listingDate">,
+  nowMs: number = Date.now(),
+  refreshDays: number = LISTING_PRICE_REFRESH_DAYS
+): boolean {
+  if (!isIpoListed(item, nowMs)) return false;
+  const days = getDaysSinceListingIst(item, nowMs);
+  return days !== null && days >= 0 && days <= refreshDays;
 }
 
 /**
@@ -834,3 +871,40 @@ export function getInvestorGainDateParams(nowMs: number = Date.now()): InvestorG
     prevFy: toIndianFinancialYear(prevYear, prevMonth)
   };
 }
+
+/** Formats UTC epoch ms into IST "DD-MM-YY" (e.g., "01-12-26"). */
+export function formatIstShortDate(utcMs: number): string {
+  const p = toIstParts(utcMs);
+  const dd = String(p.day).padStart(2, "0");
+  const mm = String(p.month).padStart(2, "0");
+  const yy = String(p.year % 100).padStart(2, "0");
+  return `${dd}-${mm}-${yy}`;
+}
+
+/** Formats UTC epoch ms into IST 12-hour clock "hh:mm AM/PM" (e.g., "05:00 PM"). */
+export function formatIstTime12h(utcMs: number): string {
+  const p = toIstParts(utcMs);
+  const suffix = p.hour >= 12 ? "PM" : "AM";
+  const hour12 = p.hour % 12 === 0 ? 12 : p.hour % 12;
+  return `${String(hour12).padStart(2, "0")}:${String(p.minute).padStart(2, "0")} ${suffix}`;
+}
+
+/**
+ * Counts Mon–Fri trading days inclusively between two IST start-of-day timestamps (clamped 1..5).
+ */
+export function countTradingDaysInclusiveIst(startDayMs: number, endDayMs: number): number {
+  const start = startOfIstDayMs(startDayMs);
+  const end = startOfIstDayMs(endDayMs);
+  if (end <= start) return 1;
+  let count = 0;
+  let cursor = start;
+  while (cursor <= end && count < 10) {
+    const dow = toIstParts(cursor).dayOfWeek;
+    if (dow !== 0 && dow !== 6) {
+      count += 1;
+    }
+    cursor += DAY_MS;
+  }
+  return Math.max(1, Math.min(5, count || 1));
+}
+

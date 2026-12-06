@@ -1,12 +1,18 @@
 import {
   computeIpoStatus,
+  countTradingDaysInclusiveIst,
+  DAY_MS,
   getSubscriptionRefreshPhase,
   isSubscriptionWindowIst,
+  parseFlexibleDateMs,
+  startOfIstDayMs,
   toIstParts
 } from "./dates.js";
 import type { SyncStore } from "./firestore.js";
 import {
+  applyRegistrarOverridesWithStats,
   assertNoDuplicatesBeforeWrite,
+  canonicalizeOverridesOnLoad,
   cleanAndDedupeBaseList,
   computeIposHash,
   finalizePriceBandsForWrite,
@@ -14,7 +20,8 @@ import {
   hasLegacyGmpSourceNames,
   MAX_BUNDLE_BYTES,
   mergeIpoCatalogWithStats,
-  parseMaxIpos,
+  parseMaxIposActive,
+  parseMaxIposListed,
   patchCatalogWithIncrementalUpdates,
   sanitizeSourceName,
   stripLegacyGmpFields,
@@ -22,12 +29,20 @@ import {
 } from "./merge.js";
 import { areSameCompany } from "./normalize.js";
 import {
+  isLoadedRegistrarOverrides,
+  loadRegistrarOverridesFromFile,
+  parseRegistrarOverrides,
+  type LoadedRegistrarOverrides,
+  type RawRegistrarOverridesFile
+} from "./registrars.js";
+import {
   DISABLED_SOURCES,
   getRememberedNseSmeSeries,
   type SyncPhases
 } from "./sources.js";
 import type {
   CatalogTriggerReason,
+  InvestorGainDailyTarget,
   IpoLiveBundleDoc,
   LiveNseSymbolTarget,
   RawIpoRecord,
@@ -141,6 +156,10 @@ export function formatSourceDiagnostic(result: SourceFetchResult): string {
     return `ok (${rows} rows)`;
   }
 
+  if (result.skippedBlocked) {
+    return result.httpStatus ? `blocked (HTTP ${result.httpStatus})` : "blocked";
+  }
+
   const raw = (result.error ?? "").trim();
 
   // Check for non-2xx HTTP status codes (e.g., HTTP 403, HTTP 429, HTTP 503)
@@ -249,6 +268,7 @@ export function resolvePhasesForRun(
 export interface FetchSourcesContext {
   liveNseSymbols: LiveNseSymbolTarget[];
   rememberedSmeSeries?: string | null;
+  dailySubTargets?: InvestorGainDailyTarget[];
 }
 
 export interface RunSyncDependencies {
@@ -263,6 +283,10 @@ export interface RunSyncDependencies {
   nowMs?: number;
   maxBundleBytes?: number;
   maxIpos?: number;
+  maxIposActive?: number;
+  maxIposListed?: number;
+  registrarOverrides?: RawRegistrarOverridesFile | LoadedRegistrarOverrides;
+  registrarOverridesPath?: string;
   log?: (line: string) => void;
 }
 
@@ -271,10 +295,10 @@ export interface RunSyncDependencies {
  * 1. Always loads existing ipo_live_bundle/current ipos array as the base list.
  * 2. Decides whether to run catalog based on RUN_MODE, manual workflow_dispatch,
  *    lastCatalogRunAt staleness (>60m or missing), and stored bundle size (<8 IPOs).
- * 3. When runCatalog is false (GMP-only / subscription-only), patches ONLY matched
- *    base items' GMP or subscription fields without re-filtering or shrinking the base list.
- * 4. When runCatalog is true, runs full selection (20-IPO cap and IST windows) and stores
- *    lastCatalogRunAt in ipo_live_meta/sync whenever the catalog phase completes (even if unchanged).
+ * 3. When runCatalog is false (subscription-only), patches ONLY matched
+ *    base items' subscription fields without re-filtering or shrinking the base list.
+ * 4. When runCatalog is true, runs full selection (MAX_IPOS_ACTIVE + MAX_IPOS_LISTED and IST windows)
+ *    and stores lastCatalogRunAt in ipo_live_meta/sync whenever the catalog phase completes (even if unchanged).
  * 5. Enforces data-loss guard before writing: aborts if new ipos is empty or < 50% of existing count.
  * 6. Writes sanitized per-source diagnostics (sourceErrors) to ipo_live_meta/sync.
  */
@@ -285,14 +309,25 @@ export async function runSyncPipeline(
   const runMode = deps.runMode ?? parseRunMode(process.env.RUN_MODE);
   const manualDispatch = deps.isManualDispatch ?? isManualWorkflowDispatch();
   const maxBundleBytes = deps.maxBundleBytes ?? MAX_BUNDLE_BYTES;
-  const maxIpos = parseMaxIpos(deps.maxIpos ?? process.env.MAX_IPOS);
+  const maxIposActive = parseMaxIposActive(
+    deps.maxIposActive ?? deps.maxIpos ?? process.env.MAX_IPOS_ACTIVE ?? process.env.MAX_IPOS
+  );
+  const maxIposListed = parseMaxIposListed(deps.maxIposListed ?? process.env.MAX_IPOS_LISTED);
   const log = deps.log ?? console.log;
 
   // 1. Always load existing ipo_live_bundle/current ipos array as the base list regardless of phases
-  const [existingBundle, existingMeta] = await Promise.all([
+  const [existingBundle, existingMeta, rawOverrides] = await Promise.all([
     deps.store.readBundle(),
-    deps.store.readMeta()
+    deps.store.readMeta(),
+    deps.store.readOverrides ? deps.store.readOverrides() : Promise.resolve([])
   ]);
+  const overrides = canonicalizeOverridesOnLoad(rawOverrides);
+  const fileRegistrarOverrides: LoadedRegistrarOverrides =
+    deps.registrarOverrides !== undefined
+      ? isLoadedRegistrarOverrides(deps.registrarOverrides)
+        ? deps.registrarOverrides
+        : parseRegistrarOverrides(deps.registrarOverrides, log)
+      : loadRegistrarOverridesFromFile(deps.registrarOverridesPath, log);
   const rawBaseList = existingBundle?.ipos ?? [];
   const existingHadLegacyGmpFields =
     hasLegacyGmpFields(rawBaseList) ||
@@ -453,9 +488,35 @@ export async function runSyncPipeline(
       ...(item.smeExchange ? { smeExchange: item.smeExchange } : {})
     }));
 
+  const todayIst = startOfIstDayMs(nowMs);
+  const dailySubTargets: InvestorGainDailyTarget[] = baseList
+    .filter((item) => {
+      if (!item.subscriptionPagePath || !item.subscriptionPagePath.trim()) return false;
+      const status = computeIpoStatus(item, nowMs, item.status);
+      if (status === "LIVE") return true;
+      if (status !== "CLOSED") return false;
+      const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
+      if (closeMs === null) return false;
+      if (todayIst - closeMs > 10 * DAY_MS) return false;
+      const openMs = parseFlexibleDateMs(item.openDate, nowMs);
+      const expectedDays =
+        openMs !== null && closeMs >= openMs
+          ? Math.min(5, countTradingDaysInclusiveIst(openMs, closeMs))
+          : 3;
+      return (item.dailySubscriptions?.length ?? 0) < expectedDays;
+    })
+    .map((item) => ({
+      companyName: item.companyName,
+      boardType: item.boardType,
+      ...(item.smeExchange ? { smeExchange: item.smeExchange } : {}),
+      ...(item.investorgainId ? { investorgainId: item.investorgainId } : {}),
+      subscriptionPagePath: item.subscriptionPagePath!.trim()
+    }));
+
   const rawResults = await deps.fetchSources(phases, {
     liveNseSymbols,
-    rememberedSmeSeries: existingMeta?.nseSmeSeries ?? null
+    rememberedSmeSeries: existingMeta?.nseSmeSeries ?? null,
+    dailySubTargets
   });
   const results = rawResults.map((r) => ({
     ...r,
@@ -476,8 +537,9 @@ export async function runSyncPipeline(
   }));
   const nextNseSmeSeries = getRememberedNseSmeSeries() ?? existingMeta?.nseSmeSeries;
   const sourcesOk = Array.from(new Set(results.filter((r) => r.ok).map((r) => r.sourceName))).sort();
+  // Blocked NSE sources (403/429) are skipped cleanly and do NOT count as failed sources.
   const sourcesFailed = Array.from(
-    new Set(results.filter((r) => !r.ok).map((r) => r.sourceName))
+    new Set(results.filter((r) => !r.ok && !r.skippedBlocked).map((r) => r.sourceName))
   ).sort();
   const sourceErrors = buildSourceErrorsMap(results);
 
@@ -571,18 +633,28 @@ export async function runSyncPipeline(
         allIpoRecords,
         allSubRecords,
         nowMs,
-        maxIpos,
-        phases.runSubscription
+        maxIposActive,
+        phases.runSubscription,
+        maxIposListed,
+        overrides
       )
     : patchCatalogWithIncrementalUpdates(
         baseList,
         allSubRecords,
         nowMs,
-        maxIpos,
-        phases.runSubscription
+        maxIposActive,
+        phases.runSubscription,
+        maxIposListed
       );
-  // Final write step ONLY: strip any legacy GMP fields and normalize incomplete price bands
-  const finalizedIpos = finalizePriceBandsForWrite(mergeResult.ipos);
+  // Final write step ONLY: strip any legacy GMP fields, normalize incomplete price bands,
+  // and enforce registrar invariants (with registrars/overrides.json and ipo_overrides always winning)
+  const registrarResult = applyRegistrarOverridesWithStats(
+    finalizePriceBandsForWrite(mergeResult.ipos),
+    overrides,
+    fileRegistrarOverrides
+  );
+  const finalizedIpos = registrarResult.items;
+  const overridesApplied = registrarResult.overridesApplied;
   const selectionStats = mergeResult.stats;
   const totalJunkPurged = baseCleanup.junkPurged;
   const totalDuplicatesMerged = baseCleanup.duplicatesMerged + mergeResult.duplicatesMerged;
@@ -721,13 +793,36 @@ export async function runSyncPipeline(
       catalogReason,
       disabledSources: [...DISABLED_SOURCES],
       maxIpos: selectionStats.maxIpos,
+      maxIposActive: selectionStats.maxIposActive,
+      maxIposListed: selectionStats.maxIposListed,
       beforeCap: selectionStats.beforeCap,
       afterCap: selectionStats.afterCap,
+      activeBeforeCap: selectionStats.activeBeforeCap,
+      listedBeforeCap: selectionStats.listedBeforeCap,
+      activeCount: selectionStats.activeCount,
+      listedCount: selectionStats.listedCount,
       byStatus: selectionStats.byStatus,
       byBoardType: selectionStats.byBoardType,
       droppedByReason: selectionStats.droppedByReason,
       fieldCoverage: selectionStats.fieldCoverage,
       source: selectionStats.source
+    })
+  );
+
+  // ONE registrar_summary event per run: overridesApplied count, resolved count, and company names with no registrar (max 30)
+  const registrarResolvedCount = finalizedIpos.filter((item) =>
+    Boolean(item.registrarUrl.trim())
+  ).length;
+  const registrarMissingCompanies = finalizedIpos
+    .filter((item) => !item.registrarUrl.trim())
+    .map((item) => item.companyName)
+    .slice(0, 30);
+  log(
+    JSON.stringify({
+      event: "registrar_summary",
+      overridesApplied,
+      resolvedCount: registrarResolvedCount,
+      missingCompanies: registrarMissingCompanies
     })
   );
 

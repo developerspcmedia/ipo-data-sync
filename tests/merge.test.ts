@@ -18,6 +18,7 @@ import {
   hasLegacyGmpFields,
   LAST_SEEN_MERGE_WINDOW_MS,
   MAX_UNDATED_PRICE_BAND_IPOS,
+  mergeDailySubscriptions,
   mergeIpoCatalog,
   mergeIpoCatalogWithStats,
   parseMaxIpos,
@@ -93,7 +94,7 @@ function makeExistingItem(overrides: Partial<IpoBundleItem> = {}): IpoBundleItem
     totalSubX: 7.8,
     subUpdatedAtMs: NOW_MS - 3_600_000,
     registrarName: "KFin Technologies",
-    registrarUrl: "https://ris.kfintech.com/",
+    registrarUrl: "https://kosmic.kfintech.com/ipostatus/",
     sources: ["investorgain_catalog", "ipowatch_upcoming"],
     lastSeenAtMs: NOW_MS - 3_600_000,
     ...overrides
@@ -544,11 +545,15 @@ describe("IST Selection Windows & Eligibility", () => {
       placeholder: 1,
       withdrawn: 1,
       overCap: 0,
+      overActiveCap: 0,
+      overListedCap: 0,
       overUndatedCap: 2,
       noCatalogMatch: 0
     });
     expect(stats.beforeCap).toBe(9); // 1 live + 1 upcoming + 5 undated priced + 1 awaiting + 1 listed
     expect(stats.afterCap).toBe(7); // 2 undated priced trimmed by 3-item undated cap (overUndatedCap, NOT overCap)
+    expect(stats.activeCount).toBe(6);
+    expect(stats.listedCount).toBe(1);
   });
 
   it("drops withdrawn IPOs when ANY source sets isWithdrawn=true in mergeIpoCatalogWithStats", () => {
@@ -654,13 +659,20 @@ describe("MAX_IPOS cap & priority ordering", () => {
       )
     ];
 
-    // Total eligible = 4 + 5 + 8 + 7 = 24 -> cap at 20 (drops 4 oldest recently listed)
+    // Total eligible = 17 active (4 LIVE + 5 awaiting + 8 upcoming) + 7 recently listed = 24
+    // With two-group caps (MAX_IPOS_ACTIVE=20, MAX_IPOS_LISTED=8), all 17 active AND all 7 listed are kept.
     const { ipos, stats } = selectRelevantIpos(items, NOW_MS);
-    expect(ipos).toHaveLength(20);
+    expect(ipos).toHaveLength(24);
     expect(stats.maxIpos).toBe(20);
+    expect(stats.maxIposActive).toBe(20);
+    expect(stats.maxIposListed).toBe(8);
     expect(stats.beforeCap).toBe(24);
-    expect(stats.afterCap).toBe(20);
-    expect(stats.droppedByReason.overCap).toBe(4);
+    expect(stats.afterCap).toBe(24);
+    expect(stats.activeCount).toBe(17);
+    expect(stats.listedCount).toBe(7);
+    expect(stats.droppedByReason.overCap).toBe(0);
+    expect(stats.droppedByReason.overActiveCap).toBe(0);
+    expect(stats.droppedByReason.overListedCap).toBe(0);
 
     // 1. First 4 must be LIVE sorted by closeDate ascending
     expect(ipos.slice(0, 4).map((i) => i.id)).toEqual([
@@ -691,11 +703,15 @@ describe("MAX_IPOS cap & priority ordering", () => {
       "upcoming-0-mainboard"
     ]);
 
-    // 4. Final 3 slots filled by most recently listed (listingDate descending)
-    expect(ipos.slice(17, 20).map((i) => i.id)).toEqual([
+    // 4. Recently listed group sorted by listingDate descending (newest first)
+    expect(ipos.slice(17, 24).map((i) => i.id)).toEqual([
       "recent-listed-day1-mainboard",
       "recent-listed-day2-mainboard",
-      "recent-listed-day3-mainboard"
+      "recent-listed-day3-mainboard",
+      "recent-listed-day4-mainboard",
+      "recent-listed-day5-mainboard",
+      "recent-listed-day6-mainboard",
+      "recent-listed-day7-mainboard"
     ]);
   });
 
@@ -789,7 +805,7 @@ describe("Replacement-only array policy & 24h per-field merge window", () => {
       lotSize: 51,
       issueSizeCr: 2900,
       registrarName: "KFin Technologies",
-      registrarUrl: "https://ris.kfintech.com/",
+      registrarUrl: "https://kosmic.kfintech.com/ipostatus/",
       qibSubX: 10.2,
       totalSubX: 7.8,
       lastSeenAtMs: NOW_MS
@@ -969,8 +985,14 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
       catalogReason: "last_catalog_missing",
       disabledSources: [...DISABLED_SOURCES],
       maxIpos: 20,
+      maxIposActive: 20,
+      maxIposListed: 8,
       beforeCap: 2,
       afterCap: 2,
+      activeBeforeCap: 2,
+      listedBeforeCap: 0,
+      activeCount: 2,
+      listedCount: 0,
       byStatus: { LIVE: 1, PRE_APPLY: 0, UPCOMING: 1, CLOSED: 0 },
       byBoardType: { MAINBOARD: 1, SME: 1 },
       droppedByReason: {
@@ -980,6 +1002,8 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
         placeholder: 0,
         withdrawn: 0,
         overCap: 0,
+        overActiveCap: 0,
+        overListedCap: 0,
         overUndatedCap: 0,
         noCatalogMatch: 0
       },
@@ -1489,12 +1513,34 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
 
   it("skips writing ipo_live_bundle/current when SHA-256 hash of ipos is unchanged and lastSeenAtMs is fresh", async () => {
     const store = new InMemorySyncStore();
-    const existingItem = makeExistingItem({
+    const baseExisting = makeExistingItem({
       sources: ["investorgain_subscription"],
       subscriptionSource: "investorgain",
       subscriptionScope: "COMBINED_NSE_BSE",
       lastSeenAtMs: NOW_MS - 3_600_000 // 1h old (< 12h refresh threshold)
     });
+    const existingItem = {
+      ...baseExisting,
+      dailySubscriptions: mergeDailySubscriptions(
+        undefined,
+        undefined,
+        {
+          qibSubX: baseExisting.qibSubX,
+          bNiiSubX: baseExisting.bNiiSubX,
+          sNiiSubX: baseExisting.sNiiSubX,
+          niiSubX: baseExisting.niiSubX,
+          retailSubX: baseExisting.retailSubX,
+          totalSubX: baseExisting.totalSubX
+        },
+        {
+          openDate: baseExisting.openDate,
+          closeDate: baseExisting.closeDate,
+          status: baseExisting.status
+        },
+        baseExisting.subUpdatedAtMs,
+        NOW_MS
+      )
+    };
     store.bundle = {
       version: 1,
       updatedAt: "PREV",
@@ -2347,23 +2393,23 @@ describe("InvestorGain primary Mainboard subscription merge, nseSubscription iso
       NOW_MS
     );
 
-    // 1. Exact URLs & Referer headers; BSE_SME skipped; NEXTSME reused remembered "SME" first!
+    // 1. Exact URLs & Referer headers (defaulting to www.nseindia.in); BSE_SME skipped; NEXTSME reused remembered "SME" first!
     expect(calls).toEqual([
       {
-        url: "https://www.nseindia.com/api/ipo-bid-details?symbol=MATANGI&series=EQ",
-        referer: "https://www.nseindia.com/market-data/issue-information?symbol=MATANGI&series=EQ&type=Active"
+        url: "https://www.nseindia.in/api/ipo-bid-details?symbol=MATANGI&series=EQ",
+        referer: "https://www.nseindia.in/market-data/issue-information?symbol=MATANGI&series=EQ&type=Active"
       },
       {
-        url: "https://www.nseindia.com/api/ipo-bid-details?symbol=AJPACK&series=SM",
-        referer: "https://www.nseindia.com/market-data/issue-information?symbol=AJPACK&series=SM&type=Active"
+        url: "https://www.nseindia.in/api/ipo-bid-details?symbol=AJPACK&series=SM",
+        referer: "https://www.nseindia.in/market-data/issue-information?symbol=AJPACK&series=SM&type=Active"
       },
       {
-        url: "https://www.nseindia.com/api/ipo-bid-details?symbol=AJPACK&series=SME",
-        referer: "https://www.nseindia.com/market-data/issue-information?symbol=AJPACK&series=SME&type=Active"
+        url: "https://www.nseindia.in/api/ipo-bid-details?symbol=AJPACK&series=SME",
+        referer: "https://www.nseindia.in/market-data/issue-information?symbol=AJPACK&series=SME&type=Active"
       },
       {
-        url: "https://www.nseindia.com/api/ipo-bid-details?symbol=NEXTSME&series=SME",
-        referer: "https://www.nseindia.com/market-data/issue-information?symbol=NEXTSME&series=SME&type=Active"
+        url: "https://www.nseindia.in/api/ipo-bid-details?symbol=NEXTSME&series=SME",
+        referer: "https://www.nseindia.in/market-data/issue-information?symbol=NEXTSME&series=SME&type=Active"
       }
     ]);
     expect(getRememberedNseSmeSeries()).toBe("SME");

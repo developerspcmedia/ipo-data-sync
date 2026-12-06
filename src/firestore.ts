@@ -1,6 +1,7 @@
 import { cert, getApps, initializeApp, type ServiceAccount } from "firebase-admin/app";
 import { FieldValue, getFirestore, type Firestore } from "firebase-admin/firestore";
-import type { IpoLiveBundleDoc, IpoLiveMetaDoc } from "./types.js";
+import { canonicalComparisonName } from "./normalize.js";
+import type { IpoLiveBundleDoc, IpoLiveMetaDoc, IpoOverrideRecord } from "./types.js";
 
 /**
  * Named Firestore database ID for IPO Guruji.
@@ -13,10 +14,12 @@ export const BUNDLE_COLLECTION = "ipo_live_bundle";
 export const BUNDLE_DOC_ID = "current";
 export const META_COLLECTION = "ipo_live_meta";
 export const META_DOC_ID = "sync";
+export const OVERRIDES_COLLECTION = "ipo_overrides";
 
 export interface SyncStore {
   readBundle(): Promise<IpoLiveBundleDoc | null>;
   readMeta(): Promise<IpoLiveMetaDoc | null>;
+  readOverrides?(): Promise<IpoOverrideRecord[]>;
   writeBundle(doc: Omit<IpoLiveBundleDoc, "updatedAt">): Promise<void>;
   writeMeta(doc: Omit<IpoLiveMetaDoc, "updatedAt">): Promise<void>;
 }
@@ -81,6 +84,58 @@ export class FirebaseAdminStore implements SyncStore {
     const snap = await this.db.collection(META_COLLECTION).doc(META_DOC_ID).get();
     if (!snap.exists) return null;
     return (snap.data() as IpoLiveMetaDoc) ?? null;
+  }
+
+  async readOverrides(): Promise<IpoOverrideRecord[]> {
+    const snap = await this.db.collection(OVERRIDES_COLLECTION).get();
+    if (snap.empty) return [];
+
+    const overrides: IpoOverrideRecord[] = [];
+    for (const doc of snap.docs) {
+      const data = doc.data();
+      if (!data || data.published === false) continue;
+
+      const registrarMap =
+        data.registrar && typeof data.registrar === "object"
+          ? (data.registrar as Record<string, unknown>)
+          : undefined;
+      const registrarNameRaw =
+        typeof registrarMap?.registrarName === "string"
+          ? registrarMap.registrarName
+          : typeof data.registrarName === "string"
+            ? data.registrarName
+            : "";
+      const registrarUrlRaw =
+        typeof registrarMap?.registrarUrl === "string"
+          ? registrarMap.registrarUrl
+          : typeof data.registrarUrl === "string"
+            ? data.registrarUrl
+            : "";
+      const registrarName = registrarNameRaw.trim();
+      const registrarUrl = registrarUrlRaw.trim();
+      if (!registrarName && !registrarUrl) continue;
+
+      const targetIpoId =
+        typeof data.targetIpoId === "string" ? data.targetIpoId.trim() || undefined : undefined;
+      const normalizedKey =
+        typeof data.normalizedKey === "string" ? data.normalizedKey.trim() || undefined : undefined;
+      const companyName =
+        typeof data.companyName === "string" ? data.companyName.trim() || undefined : undefined;
+      const rawKeyForCanonical = companyName || normalizedKey || targetIpoId || doc.id;
+      const canonicalKey = canonicalComparisonName(rawKeyForCanonical) || undefined;
+
+      overrides.push({
+        id: doc.id,
+        ...(canonicalKey ? { canonicalKey } : {}),
+        ...(targetIpoId ? { targetIpoId } : {}),
+        ...(normalizedKey ? { normalizedKey } : {}),
+        ...(companyName ? { companyName } : {}),
+        published: data.published !== false,
+        ...(registrarName ? { registrarName } : {}),
+        ...(registrarUrl ? { registrarUrl } : {})
+      });
+    }
+    return overrides;
   }
 
   async writeBundle(doc: Omit<IpoLiveBundleDoc, "updatedAt">): Promise<void> {

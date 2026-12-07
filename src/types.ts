@@ -303,6 +303,20 @@ export interface SubscriptionKeptStoredNotice {
   incomingSource?: string;
 }
 
+export interface SubscriptionNseIgnoredNotice {
+  id: string;
+  companyName: string;
+  source: string;
+  values: {
+    totalSubX: number | null;
+    qibSubX: number | null;
+    bNiiSubX: number | null;
+    sNiiSubX: number | null;
+    niiSubX: number | null;
+    retailSubX: number | null;
+  };
+}
+
 export interface MergeConflict {
   id: string;
   companyName: string;

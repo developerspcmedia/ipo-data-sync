@@ -4361,17 +4361,22 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
 
     const fallbackSme = res.ipos.find((i) => i.id === "fallback-sme-sme")!;
     expect(fallbackSme).toMatchObject({
-      totalSubX: 4.25,
+      totalSubX: null,
       qibSubX: null,
       niiSubX: null,
       bNiiSubX: null,
       sNiiSubX: null,
       retailSubX: null,
       employeeSubX: null,
-      subTotalSource: "nse_subscription",
-      subscriptionSource: "nse",
-      subscriptionScope: "NSE_ONLY"
+      subUpdatedAtMs: null
     });
+    expect(fallbackSme.subscriptionSource).toBeUndefined();
+    expect(fallbackSme.subscriptionScope).toBeUndefined();
+    expect(
+      res.subscriptionNseIgnored.some(
+        (n) => n.id === "fallback-sme-sme" && n.source === "nse_subscription"
+      )
+    ).toBe(true);
   });
 
   it("refreshes a closed IPO once after 17:30 IST on closing day, once on next morning, then freezes subscription values against lower, blank, or missing rows", async () => {
@@ -4914,7 +4919,7 @@ describe("NSE set validity, Encube stale-combined rule, unknown-is-null, clean s
     expect(outOfBounds.nseSetsRejected[0].reason).toMatch(/total_outside_category_bounds/);
   });
 
-  it("Encube stale combined rule: switches Mainboard headline to NSE_ONLY when valid NSE >= IG and newer, and switches back to COMBINED_NSE_BSE when InvestorGain becomes newer", async () => {
+  it("Encube NSE-never-headline rule: keeps Mainboard headline on InvestorGain COMBINED_NSE_BSE even when NSE is higher/newer, storing NSE only in nseSubscription", async () => {
     const dec2RunMs = istDateToUtcMs(2026, 12, 2)! + 11 * 60 * 60 * 1000;
     const igOldTs = Date.UTC(2026, 11, 2, 4, 30, 0); // 10:00 IST
     const nseNewerTs = Date.UTC(2026, 11, 2, 4, 50, 0); // 10:20 IST
@@ -4951,12 +4956,13 @@ describe("NSE set validity, Encube stale-combined rule, unknown-is-null, clean s
       ]
     };
 
-    // Run 1: IG has stale 0.02 (10:00), NSE has valid 0.05 (10:20) -> headline becomes NSE with NSE_ONLY
+    const run1Logs: string[] = [];
+    // Run 1: IG has 0.02 (10:00), NSE has valid 0.05 (10:20) -> headline stays IG with COMBINED_NSE_BSE; NSE goes to nseSubscription
     await runSyncPipeline({
       store,
       runMode: "subscription",
       nowMs: dec2RunMs,
-      log: () => {},
+      log: (line) => run1Logs.push(line),
       fetchSources: async () => [
         {
           sourceName: "investorgain_subscription",
@@ -5001,23 +5007,38 @@ describe("NSE set validity, Encube stale-combined rule, unknown-is-null, clean s
       ]
     });
 
-    const afterStale = store.bundle!.ipos.find((i) => i.id === "encube-ethicals-mainboard")!;
-    expect(afterStale).toMatchObject({
-      totalSubX: 0.05,
-      qibSubX: 0.01,
-      niiSubX: 0.04,
-      retailSubX: 0.09,
-      subUpdatedAtMs: nseNewerTs,
-      subscriptionSource: "nse",
-      subscriptionScope: "NSE_ONLY"
+    const afterRun1 = store.bundle!.ipos.find((i) => i.id === "encube-ethicals-mainboard")!;
+    expect(afterRun1).toMatchObject({
+      totalSubX: 0.02,
+      qibSubX: 0.0,
+      niiSubX: 0.01,
+      retailSubX: 0.04,
+      subUpdatedAtMs: igOldTs,
+      subscriptionSource: "investorgain",
+      subscriptionScope: "COMBINED_NSE_BSE"
     });
-    expect(afterStale.nseSubscription).toMatchObject({
+    expect(afterRun1.nseSubscription).toMatchObject({
       totalSubX: 0.05,
       updatedAtMs: nseNewerTs,
       scope: "NSE_ONLY"
     });
+    const ignoredLog = run1Logs
+      .map((l) => {
+        try {
+          return JSON.parse(l);
+        } catch {
+          return null;
+        }
+      })
+      .find((entry) => entry?.event === "subscriptionNseIgnored");
+    expect(ignoredLog).toMatchObject({
+      event: "subscriptionNseIgnored",
+      id: "encube-ethicals-mainboard",
+      source: "nse_bid_details",
+      values: { totalSubX: 0.05, qibSubX: 0.01, niiSubX: 0.04, retailSubX: 0.09 }
+    });
 
-    // Run 2: InvestorGain updates at 10:40 (newer than NSE 10:20) with combined 0.12 -> switches BACK to InvestorGain + COMBINED_NSE_BSE
+    // Run 2: InvestorGain updates at 10:40 with combined 0.12 -> headline updates cleanly to 0.12 + COMBINED_NSE_BSE
     await runSyncPipeline({
       store,
       runMode: "subscription",
@@ -5046,8 +5067,8 @@ describe("NSE set validity, Encube stale-combined rule, unknown-is-null, clean s
       ]
     });
 
-    const afterSwitchBack = store.bundle!.ipos.find((i) => i.id === "encube-ethicals-mainboard")!;
-    expect(afterSwitchBack).toMatchObject({
+    const afterRun2 = store.bundle!.ipos.find((i) => i.id === "encube-ethicals-mainboard")!;
+    expect(afterRun2).toMatchObject({
       totalSubX: 0.12,
       qibSubX: 0.03,
       niiSubX: 0.09,

@@ -766,6 +766,19 @@ export async function runSyncPipeline(
     );
   }
 
+  // Log explicit subscriptionNseIgnored events whenever NSE subscription records are excluded from headline
+  for (const ignored of mergeResult.subscriptionNseIgnored) {
+    log(
+      JSON.stringify({
+        event: "subscriptionNseIgnored",
+        id: ignored.id,
+        companyName: ignored.companyName,
+        source: ignored.source,
+        values: ignored.values
+      })
+    );
+  }
+
   // Log explicit boardTypeConflict events whenever sources disagree on MAINBOARD vs SME
   for (const btConflict of mergeResult.boardTypeConflicts) {
     log(
@@ -936,6 +949,15 @@ export async function runSyncPipeline(
       event: "listedByDate",
       count: listedByDateIds.length,
       ids: listedByDateIds
+    })
+  );
+
+  // ONE carriedByListingWindow event per run: ids of recently listed IPOs (within 14 days IST) carried over without a fresh source
+  log(
+    JSON.stringify({
+      event: "carriedByListingWindow",
+      count: mergeResult.carriedByListingWindow.length,
+      ids: mergeResult.carriedByListingWindow
     })
   );
 

@@ -2497,26 +2497,27 @@ function findMatchingCatalogIndex(
 
 /**
  * Returns true if a stored base-list item is junk that must be purged at the start of every run:
- * - companyName contains "[email", "protected", "@", or "%", or ends with "IPO", OR
- * - no openDate AND no closeDate AND (allotmentDate or listingDate is > 2 days in the past).
+ * - Never purges an item whose `listingDate` is on or before today (IST), or within the last 14 days.
+ * - Otherwise purges ONLY items whose `companyName` contains "[email", "protected", "@", or "%",
+ *   or ends with "IPO".
  */
 export function isJunkStoredItem(
   item: Pick<IpoBundleItem, "companyName" | "openDate" | "closeDate" | "allotmentDate" | "listingDate">,
   nowMs: number = Date.now()
 ): boolean {
-  if (isJunkCompanyName(item.companyName)) return true;
-
-  const openMs = parseFlexibleDateMs(item.openDate, nowMs);
-  const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
-  if (openMs === null && closeMs === null) {
+  const listMs = parseFlexibleDateMs(item.listingDate, nowMs);
+  if (listMs !== null) {
     const today = startOfIstDayMs(nowMs);
-    const allotMs = parseFlexibleDateMs(item.allotmentDate, nowMs);
-    const listMs = parseFlexibleDateMs(item.listingDate, nowMs);
-    if (allotMs !== null && today - allotMs > 2 * DAY_MS) return true;
-    if (listMs !== null && today - listMs > 2 * DAY_MS) return true;
+    const daysSinceListing = Math.round((today - listMs) / DAY_MS);
+    if (
+      listMs <= today ||
+      (daysSinceListing >= 0 && daysSinceListing <= RECENTLY_LISTED_WINDOW_DAYS)
+    ) {
+      return false;
+    }
   }
 
-  return false;
+  return isJunkCompanyName(item.companyName);
 }
 
 /**
@@ -4168,26 +4169,28 @@ export function mergeIpoCatalogWithStats(
       const priority = getSourcePriority(r.source, r.isAuthoritative);
       const listedOnly = isListedOnlySource(r.source);
 
-      // Listed-only sources (ipowatch_listed) fill ONLY listingDate, listingPrice, and issue price.
-      // They must never clear or overwrite openDate, closeDate, allotmentDate, lotSize, or issueSizeCr.
-      if (!listedOnly) {
-        if (r.openDate && parseFlexibleDateMs(r.openDate, nowMs) !== null) {
-          openCandidates.push({ value: r.openDate, source: r.source, family, priority, authoritative });
-        } else if (r.openDate !== undefined && r.openDate.trim() === "") {
-          recordZeroOrBlank("openDate", "", r.source);
-        }
+      // Run keptStoredValue zero/blank capture BEFORE listed-only source filtering so any
+      // incoming 0 or blank from ipowatch_listed preserves stored catalog fields AND logs keptStoredValue.
+      if (r.openDate !== undefined && r.openDate.trim() === "") {
+        recordZeroOrBlank("openDate", "", r.source);
+      } else if (!listedOnly && r.openDate && parseFlexibleDateMs(r.openDate, nowMs) !== null) {
+        openCandidates.push({ value: r.openDate, source: r.source, family, priority, authoritative });
+      }
 
-        if (r.closeDate && parseFlexibleDateMs(r.closeDate, nowMs) !== null) {
-          closeCandidates.push({ value: r.closeDate, source: r.source, family, priority, authoritative });
-        } else if (r.closeDate !== undefined && r.closeDate.trim() === "") {
-          recordZeroOrBlank("closeDate", "", r.source);
-        }
+      if (r.closeDate !== undefined && r.closeDate.trim() === "") {
+        recordZeroOrBlank("closeDate", "", r.source);
+      } else if (!listedOnly && r.closeDate && parseFlexibleDateMs(r.closeDate, nowMs) !== null) {
+        closeCandidates.push({ value: r.closeDate, source: r.source, family, priority, authoritative });
+      }
 
-        if (r.allotmentDate && parseFlexibleDateMs(r.allotmentDate, nowMs) !== null) {
-          allotCandidates.push({ value: r.allotmentDate, source: r.source, family, priority, authoritative });
-        } else if (r.allotmentDate !== undefined && r.allotmentDate.trim() === "") {
-          recordZeroOrBlank("allotmentDate", "", r.source);
-        }
+      if (r.allotmentDate !== undefined && r.allotmentDate.trim() === "") {
+        recordZeroOrBlank("allotmentDate", "", r.source);
+      } else if (
+        !listedOnly &&
+        r.allotmentDate &&
+        parseFlexibleDateMs(r.allotmentDate, nowMs) !== null
+      ) {
+        allotCandidates.push({ value: r.allotmentDate, source: r.source, family, priority, authoritative });
       }
 
       if (r.listingDate && parseFlexibleDateMs(r.listingDate, nowMs) !== null) {
@@ -4228,24 +4231,22 @@ export function mergeIpoCatalogWithStats(
         recordZeroOrBlank("listingPrice", r.listingPrice, r.source);
       }
 
-      if (!listedOnly) {
-        if (r.lotSize !== undefined && r.lotSize > 0) {
-          lotCandidates.push({ value: r.lotSize, source: r.source, family, priority, authoritative });
-        } else if (r.lotSize !== undefined && r.lotSize <= 0) {
-          recordZeroOrBlank("lotSize", r.lotSize, r.source);
-        }
+      if (r.lotSize !== undefined && r.lotSize <= 0) {
+        recordZeroOrBlank("lotSize", r.lotSize, r.source);
+      } else if (!listedOnly && r.lotSize !== undefined && r.lotSize > 0) {
+        lotCandidates.push({ value: r.lotSize, source: r.source, family, priority, authoritative });
+      }
 
-        if (r.issueSizeCr !== undefined && r.issueSizeCr > 0) {
-          issueSizeCandidates.push({
-            value: r.issueSizeCr,
-            source: r.source,
-            family,
-            priority: getIssueSizePriority(r.source, r.isAuthoritative),
-            authoritative
-          });
-        } else if (r.issueSizeCr !== undefined && r.issueSizeCr <= 0) {
-          recordZeroOrBlank("issueSizeCr", r.issueSizeCr, r.source);
-        }
+      if (r.issueSizeCr !== undefined && r.issueSizeCr <= 0) {
+        recordZeroOrBlank("issueSizeCr", r.issueSizeCr, r.source);
+      } else if (!listedOnly && r.issueSizeCr !== undefined && r.issueSizeCr > 0) {
+        issueSizeCandidates.push({
+          value: r.issueSizeCr,
+          source: r.source,
+          family,
+          priority: getIssueSizePriority(r.source, r.isAuthoritative),
+          authoritative
+        });
       }
     }
 
@@ -4942,7 +4943,18 @@ export function mergeIpoCatalogWithStats(
   );
 
   const priceOverrideResult = applyPriceOverridesWithStats(selection.ipos, overrides);
-  const selectedIpos = applyRegistrarOverrides(priceOverrideResult.items, overrides);
+  const registrarAppliedIpos = applyRegistrarOverrides(priceOverrideResult.items, overrides);
+  const issueSizeReconciled = reconcileIssueSizeChanges({
+    previousItems: existingItems,
+    nextItems: registrarAppliedIpos,
+    recordedChanges: issueSizeChanged,
+    ipoRecords: newIpoRecords,
+    subRecords: newSubRecords,
+    nowMs
+  });
+  const selectedIpos = issueSizeReconciled.items;
+  const finalIssueSizeChanged = issueSizeReconciled.issueSizeChanged;
+  const finalKeptStoredValue = [...keptStoredValue, ...issueSizeReconciled.keptStoredValue];
   const selectedIncompleteIds = new Set(
     selectedIpos.filter((item) => Boolean(item.priceBandIncomplete)).map((item) => item.id)
   );
@@ -4999,8 +5011,8 @@ export function mergeIpoCatalogWithStats(
     priceBandIncomplete: finalPriceBandIncomplete,
     bandRestoredFromHistory,
     overridePriceApplied: priceOverrideResult.applied,
-    keptStoredValue,
-    issueSizeChanged,
+    keptStoredValue: finalKeptStoredValue,
+    issueSizeChanged: finalIssueSizeChanged,
     subscriptionInconsistencies,
     nseSetsRejected,
     subscriptionKeptStored,
@@ -5010,6 +5022,165 @@ export function mergeIpoCatalogWithStats(
     subscriptionRowsMatched,
     duplicatesMerged
   };
+}
+
+/**
+ * Finds which non-listed-only incoming record in the current run produced `issueSizeCr`
+ * for `item` (checking catalog records first, then subscription records).
+ */
+export function findIssueSizeSourceInRecords(
+  item: Pick<
+    IpoBundleItem,
+    "id" | "companyName" | "normalizedKey" | "boardType" | "investorgainId" | "openDate" | "closeDate"
+  >,
+  issueSizeCr: number,
+  ipoRecords: readonly RawIpoRecord[],
+  subRecords: readonly RawSubscriptionRecord[] = [],
+  nowMs: number = Date.now()
+): string | undefined {
+  for (const r of ipoRecords) {
+    if (isListedOnlySource(r.source)) continue;
+    if (r.issueSizeCr === undefined || r.issueSizeCr <= 0) continue;
+    if (Math.abs(r.issueSizeCr - issueSizeCr) >= 0.005) continue;
+    const cleaned = cleanCompanyName(r.companyName);
+    const normKey = normalizeCompanyKey(cleaned);
+    const igMatch =
+      Boolean(item.investorgainId && r.investorgainId) &&
+      item.investorgainId!.trim() === r.investorgainId!.trim();
+    if (
+      igMatch ||
+      areSameCompany(item, {
+        companyName: cleaned,
+        normalizedKey: normKey,
+        boardType: r.boardType
+      }) ||
+      areCanonicalSameCompanyWithDates(
+        item,
+        {
+          companyName: cleaned,
+          normalizedKey: normKey,
+          openDate: r.openDate,
+          closeDate: r.closeDate
+        },
+        nowMs
+      )
+    ) {
+      return sanitizeSourceName(r.source);
+    }
+  }
+
+  for (const s of subRecords) {
+    if (s.issueSizeCr === undefined || s.issueSizeCr <= 0) continue;
+    if (Math.abs(s.issueSizeCr - issueSizeCr) >= 0.005) continue;
+    const cleaned = cleanCompanyName(s.companyName);
+    const normKey = normalizeCompanyKey(cleaned);
+    const igMatch =
+      Boolean(item.investorgainId && s.investorgainId) &&
+      item.investorgainId!.trim() === s.investorgainId!.trim();
+    if (
+      igMatch ||
+      areSameCompany(item, {
+        companyName: cleaned,
+        normalizedKey: normKey,
+        boardType: s.boardType
+      }) ||
+      areCanonicalSameCompanyWithDates(
+        item,
+        {
+          companyName: cleaned,
+          normalizedKey: normKey,
+          closeDate: s.closeDate
+        },
+        nowMs
+      )
+    ) {
+      return sanitizeSourceName(s.source);
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Guarantees that every `issueSizeCr` change between `previousItems` and `nextItems` is
+ * attributed to a source from the current run (`issueSizeChanged`). If no source in the run
+ * produced the changed value, reverts to the stored `issueSizeCr` and records `keptStoredValue`.
+ */
+export function reconcileIssueSizeChanges(params: {
+  previousItems: readonly IpoBundleItem[];
+  nextItems: IpoBundleItem[];
+  recordedChanges: readonly IssueSizeChangedNotice[];
+  ipoRecords: readonly RawIpoRecord[];
+  subRecords?: readonly RawSubscriptionRecord[];
+  nowMs?: number;
+}): {
+  items: IpoBundleItem[];
+  issueSizeChanged: IssueSizeChangedNotice[];
+  keptStoredValue: KeptStoredValueNotice[];
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const subRecords = params.subRecords ?? [];
+  const issueSizeChanged: IssueSizeChangedNotice[] = [];
+  const keptStoredValue: KeptStoredValueNotice[] = [];
+  const seenChangedIds = new Set<string>();
+
+  const items = params.nextItems.map((item) => {
+    const prev =
+      params.previousItems.find((e) => e.id && item.id && e.id === item.id) ??
+      (item.investorgainId
+        ? params.previousItems.find(
+            (e) => e.investorgainId?.trim() === item.investorgainId?.trim()
+          )
+        : undefined) ??
+      params.previousItems.find((e) => areSameCompany(e, item)) ??
+      params.previousItems.find((e) => areCanonicalSameCompanyWithDates(e, item, nowMs));
+
+    if (!prev || prev.issueSizeCr <= 0) {
+      return item;
+    }
+
+    if (item.issueSizeCr > 0 && Math.abs(item.issueSizeCr - prev.issueSizeCr) >= 0.005) {
+      const recorded = params.recordedChanges.find(
+        (n) =>
+          (n.id === item.id || n.id === prev.id) &&
+          Math.abs(n.newValue - item.issueSizeCr) < 0.005
+      );
+      const source =
+        recorded?.source ||
+        findIssueSizeSourceInRecords(item, item.issueSizeCr, params.ipoRecords, subRecords, nowMs);
+
+      if (source) {
+        if (!seenChangedIds.has(item.id)) {
+          seenChangedIds.add(item.id);
+          issueSizeChanged.push({
+            id: item.id,
+            companyName: item.companyName,
+            oldValue: prev.issueSizeCr,
+            newValue: item.issueSizeCr,
+            source: sanitizeSourceName(source)
+          });
+        }
+        return item;
+      }
+
+      // No source in this run produced the changed value -> keep the stored value
+      keptStoredValue.push({
+        id: item.id,
+        companyName: item.companyName,
+        field: "issueSizeCr",
+        stored: prev.issueSizeCr,
+        incoming: item.issueSizeCr
+      });
+      return {
+        ...item,
+        issueSizeCr: prev.issueSizeCr
+      };
+    }
+
+    return item;
+  });
+
+  return { items, issueSizeChanged, keptStoredValue };
 }
 
 /**

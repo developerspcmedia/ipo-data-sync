@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { SyncStore } from "../src/firestore.js";
 import {
+  cleanAndDedupeBaseList,
+  isJunkStoredItem,
   isListedOnlySource,
   LAST_SEEN_MERGE_WINDOW_MS,
-  mergeIpoCatalogWithStats
+  mergeIpoCatalogWithStats,
+  reconcileIssueSizeChanges
 } from "../src/merge.js";
 import { runSyncPipeline } from "../src/syncRunner.js";
 import type {
@@ -265,7 +268,7 @@ describe("Listed-only source (ipowatch_listed) isolation", () => {
 
   it("fills only listingDate, listingPrice, and issue price while leaving issueSizeCr, lotSize, and open/close/allotment dates unchanged", () => {
     const existing = makeStoredItem({
-      id: "foodlink-fb-holdings-mainboard",
+      id: "foodlink-f-b-holdings-mainboard",
       companyName: "Foodlink F&B Holdings",
       normalizedKey: "foodlink f b holdings",
       status: "CLOSED",
@@ -313,6 +316,172 @@ describe("Listed-only source (ipowatch_listed) isolation", () => {
     expect(out.openDate).toBe("27 Nov 2026");
     expect(out.closeDate).toBe("01 Dec 2026");
     expect(out.allotmentDate).toBe("02 Dec 2026");
+    expect(res.keptStoredValue).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: "foodlink-f-b-holdings-mainboard",
+          field: "lotSize",
+          stored: 78,
+          incoming: 0,
+          source: "ipowatch_listed"
+        }),
+        expect.objectContaining({
+          id: "foodlink-f-b-holdings-mainboard",
+          field: "issueSizeCr",
+          stored: 360.76,
+          incoming: 0,
+          source: "ipowatch_listed"
+        }),
+        expect.objectContaining({
+          id: "foodlink-f-b-holdings-mainboard",
+          field: "openDate",
+          stored: "27 Nov 2026",
+          incoming: "",
+          source: "ipowatch_listed"
+        }),
+        expect.objectContaining({
+          id: "foodlink-f-b-holdings-mainboard",
+          field: "closeDate",
+          stored: "01 Dec 2026",
+          incoming: "",
+          source: "ipowatch_listed"
+        }),
+        expect.objectContaining({
+          id: "foodlink-f-b-holdings-mainboard",
+          field: "allotmentDate",
+          stored: "02 Dec 2026",
+          incoming: "",
+          source: "ipowatch_listed"
+        })
+      ])
+    );
+  });
+});
+
+describe("Junk-only purge rule and listed IPO protection", () => {
+  it("does not purge a listed IPO (listingDate 03 Dec, no open or close date)", () => {
+    const listedWithoutOpenClose = makeStoredItem({
+      id: "foodlink-f-b-holdings-mainboard",
+      companyName: "Foodlink F&B Holdings",
+      normalizedKey: "foodlink f b holdings",
+      status: "CLOSED",
+      openDate: "",
+      closeDate: "",
+      allotmentDate: "",
+      listingDate: "03 Dec 2026",
+      listingPrice: 192
+    });
+
+    expect(isJunkStoredItem(listedWithoutOpenClose, DEC_06_2026_NOON_IST)).toBe(false);
+    const cleaned = cleanAndDedupeBaseList([listedWithoutOpenClose], DEC_06_2026_NOON_IST);
+    expect(cleaned.junkPurged).toBe(0);
+    expect(cleaned.purgedIds).toEqual([]);
+    expect(cleaned.cleaned.map((i) => i.id)).toEqual(["foodlink-f-b-holdings-mainboard"]);
+  });
+
+  it("purges a junk name containing '[email' and logs purgedJunkRecords with its id", async () => {
+    const junkItem = makeStoredItem({
+      id: "crystal-crop-junk-mainboard",
+      companyName: "Crystal Crop Protection IPO[email protected] (2.21%)",
+      normalizedKey: "crystal crop protection",
+      listingDate: "12 Dec 2026"
+    });
+    const listedItem = makeStoredItem({
+      id: "foodlink-f-b-holdings-mainboard",
+      companyName: "Foodlink F&B Holdings",
+      normalizedKey: "foodlink f b holdings",
+      status: "CLOSED",
+      openDate: "",
+      closeDate: "",
+      allotmentDate: "",
+      listingDate: "03 Dec 2026",
+      listingPrice: 192
+    });
+
+    const store = new InMemorySyncStore();
+    store.bundle = {
+      version: 1,
+      updatedAt: "OLD",
+      lastSuccessAt: new Date(DEC_06_2026_NOON_IST - 60 * 60_000).toISOString(),
+      sourcesOk: ["investorgain_catalog"],
+      sourcesFailed: [],
+      ipos: [junkItem, listedItem]
+    };
+
+    const logs: string[] = [];
+    await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs: DEC_06_2026_NOON_IST,
+      log: (line) => logs.push(line),
+      publicDataPath: null,
+      fetchSources: async (): Promise<SourceFetchResult[]> => [
+        {
+          sourceName: "ipowatch_listed",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Foodlink F&B Holdings",
+              boardType: "MAINBOARD",
+              boardTypeConfidence: "weak_hint",
+              source: "ipowatch_listed",
+              listingDate: "03 Dec 2026",
+              priceHigh: 191,
+              listingPrice: 192
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(parsedLogs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          event: "purgedJunkRecords",
+          count: 1,
+          ids: ["crystal-crop-junk-mainboard"]
+        })
+      ])
+    );
+    expect(store.bundle?.ipos.map((i) => i.id)).toEqual(["foodlink-f-b-holdings-mainboard"]);
+  });
+
+  it("keeps stored issueSizeCr if no source in the run produced the changed value", () => {
+    const prev = makeStoredItem({
+      id: "swara-fibrotech-mainboard",
+      companyName: "Swara Fibrotech Limited",
+      normalizedKey: "swara fibrotech",
+      issueSizeCr: 799.88
+    });
+    const unexplainedNext = {
+      ...prev,
+      issueSizeCr: 631.69
+    };
+
+    const reconciled = reconcileIssueSizeChanges({
+      previousItems: [prev],
+      nextItems: [unexplainedNext],
+      recordedChanges: [],
+      ipoRecords: [],
+      subRecords: [],
+      nowMs: DEC_06_2026_NOON_IST
+    });
+
+    expect(reconciled.items[0].issueSizeCr).toBe(799.88);
+    expect(reconciled.issueSizeChanged).toHaveLength(0);
+    expect(reconciled.keptStoredValue).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: "swara-fibrotech-mainboard",
+          field: "issueSizeCr",
+          stored: 799.88,
+          incoming: 631.69
+        })
+      ])
+    );
   });
 });
 

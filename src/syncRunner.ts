@@ -26,6 +26,7 @@ import {
   parseMaxIposActive,
   parseMaxIposListed,
   patchCatalogWithIncrementalUpdates,
+  reconcileIssueSizeChanges,
   resolveStoredLastRealBand,
   sanitizeSourceName,
   stripLegacyGmpFields,
@@ -746,7 +747,20 @@ export async function runSyncPipeline(
     overrides,
     fileRegistrarOverrides
   );
-  const finalizedIpos = registrarResult.items;
+  const issueSizeReconciled = reconcileIssueSizeChanges({
+    previousItems: baseList,
+    nextItems: registrarResult.items,
+    recordedChanges: mergeResult.issueSizeChanged,
+    ipoRecords: allIpoRecords,
+    subRecords: allSubRecords,
+    nowMs
+  });
+  const finalizedIpos = issueSizeReconciled.items;
+  const finalIssueSizeChanged = issueSizeReconciled.issueSizeChanged;
+  const finalKeptStoredValue = [
+    ...mergeResult.keptStoredValue,
+    ...issueSizeReconciled.keptStoredValue
+  ];
   const overridesApplied = registrarResult.overridesApplied;
   const selectionStats = mergeResult.stats;
   const totalJunkPurged = baseCleanup.junkPurged;
@@ -844,7 +858,7 @@ export async function runSyncPipeline(
   }
 
   // Log explicit keptStoredValue events whenever a zero or blank incoming value is ignored
-  for (const kept of mergeResult.keptStoredValue.filter((n) => selectedFinalIds.has(n.id))) {
+  for (const kept of finalKeptStoredValue.filter((n) => selectedFinalIds.has(n.id))) {
     log(
       JSON.stringify({
         event: "keptStoredValue",
@@ -859,7 +873,7 @@ export async function runSyncPipeline(
   }
 
   // Log explicit issueSizeChanged events whenever a stored issueSizeCr value is changed by a source
-  for (const changed of mergeResult.issueSizeChanged.filter((n) => selectedFinalIds.has(n.id))) {
+  for (const changed of finalIssueSizeChanged.filter((n) => selectedFinalIds.has(n.id))) {
     log(
       JSON.stringify({
         event: "issueSizeChanged",

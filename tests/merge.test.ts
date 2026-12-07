@@ -3740,7 +3740,7 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
     expect(guj.sources).toEqual(["investorgain_catalog", "nse_current"]);
   });
 
-  it("purges the 3 real junk records and stale undated records on EVERY run mode (catalog, subscription, all) and logs purgedJunkRecords with ids", async () => {
+  it("purges only the 3 real junk-name records (not undated non-junk items) on EVERY run mode (catalog, subscription, all) and logs purgedJunkRecords with ids", async () => {
     const buildDirtyBase = (): IpoBundleItem[] => [
       makeExistingItem({
         id: "crystal-crop-junk-mainboard",
@@ -3758,15 +3758,6 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
         companyName: "Johnsoncab Electricals BSE SME[email protected] (19.25%)",
         normalizedKey: "johnsoncab electricals",
         boardType: "SME"
-      }),
-      makeExistingItem({
-        id: "stale-undated-past-allot-mainboard",
-        companyName: "Old Undated Corp",
-        normalizedKey: "old undated",
-        openDate: "",
-        closeDate: "",
-        allotmentDate: istDateOffset(-4),
-        listingDate: ""
       }),
       makeExistingItem({
         id: "valid-alpha-industries-mainboard",
@@ -3862,7 +3853,7 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
 
       expect(summary.wroteBundle).toBe(true);
       expect(summary.abortedByDataLossGuard).toBe(false);
-      expect(summary.junkPurged).toBe(4);
+      expect(summary.junkPurged).toBe(3);
       expect(store.bundle?.ipos.map((i) => i.id).sort()).toEqual([
         "valid-alpha-industries-mainboard",
         "valid-beta-logistics-mainboard"
@@ -3872,19 +3863,18 @@ describe("Purge/dedupe on every run mode, NSE lotSize=0 guard, Matangi consisten
       const purgeLog = parsedLogs.find((e) => e.event === "purgedJunkRecords");
       expect(purgeLog).toEqual({
         event: "purgedJunkRecords",
-        count: 4,
+        count: 3,
         ids: [
           "crystal-crop-junk-mainboard",
           "watrana-rentals-junk-sme",
-          "johnsoncab-electricals-junk-sme",
-          "stale-undated-past-allot-mainboard"
+          "johnsoncab-electricals-junk-sme"
         ]
       });
       const summaryLog = parsedLogs.find((e) => e.event === "dedupe_and_purge_summary");
       expect(summaryLog).toEqual({
         event: "dedupe_and_purge_summary",
         duplicatesMerged: 0,
-        junkPurged: 4
+        junkPurged: 3
       });
     }
   });

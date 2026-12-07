@@ -284,6 +284,23 @@ export interface NseSetRejectedNotice {
   igTotalSubX: number | null;
 }
 
+export interface SubscriptionKeptStoredNotice {
+  id: string;
+  companyName: string;
+  field:
+    | "totalSubX"
+    | "qibSubX"
+    | "sNiiSubX"
+    | "bNiiSubX"
+    | "niiSubX"
+    | "retailSubX"
+    | "employeeSubX";
+  stored: number;
+  incoming: number;
+  storedSource?: string;
+  incomingSource?: string;
+}
+
 export interface MergeConflict {
   id: string;
   companyName: string;

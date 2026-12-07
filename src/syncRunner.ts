@@ -18,6 +18,7 @@ import {
   finalizePriceBandsForWrite,
   hasLegacyGmpFields,
   hasLegacyGmpSourceNames,
+  isClosedSubscriptionFrozen,
   MAX_BUNDLE_BYTES,
   mergeIpoCatalogWithStats,
   parseMaxIposActive,
@@ -697,6 +698,16 @@ export async function runSyncPipeline(
     );
   }
 
+  // Log explicit subscriptionKeptStored events whenever a lower incoming total from another source is rejected
+  for (const kept of mergeResult.subscriptionKeptStored) {
+    log(
+      JSON.stringify({
+        event: "subscriptionKeptStored",
+        ...kept
+      })
+    );
+  }
+
   // Log explicit boardTypeConflict events whenever sources disagree on MAINBOARD vs SME
   for (const btConflict of mergeResult.boardTypeConflicts) {
     log(
@@ -823,6 +834,18 @@ export async function runSyncPipeline(
       overridesApplied,
       resolvedCount: registrarResolvedCount,
       missingCompanies: registrarMissingCompanies
+    })
+  );
+
+  // ONE subscriptionFrozen event per run: count of frozen closed IPOs and their ids
+  const frozenClosedIds = finalizedIpos
+    .filter((item) => isClosedSubscriptionFrozen(item, nowMs))
+    .map((item) => item.id);
+  log(
+    JSON.stringify({
+      event: "subscriptionFrozen",
+      count: frozenClosedIds.length,
+      ids: frozenClosedIds
     })
   );
 

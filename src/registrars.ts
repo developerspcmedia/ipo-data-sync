@@ -44,11 +44,6 @@ export const REGISTRARS: readonly RegistrarEntry[] = [
     aliases: ["purva sharegistry", "purvashare"],
     portalUrl: "https://www.purvashare.com/investor-service/ipo-query"
   }
-  {
-  name: "MAS Services",
-  aliases: ["mas services", "masserv", "mas services limited"],
-  portalUrl: "https://www.masserv.com/opt.asp" 
-}
 ];
 
 /** Static map of Indian IPO registrars keyed by canonical registrar name. */

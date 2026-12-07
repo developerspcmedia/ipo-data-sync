@@ -418,7 +418,10 @@ export async function runSyncPipeline(
     const hasRestorablePriceBand = baseList.some((item) => {
       const { lastRealPriceLow, lastRealPriceHigh } = resolveStoredLastRealBand(item);
       const hasCurrentReal = item.priceLow > 0 && item.priceHigh > item.priceLow;
-      return !hasCurrentReal && lastRealPriceLow > 0 && lastRealPriceHigh > lastRealPriceLow;
+      return (
+        (!hasCurrentReal && lastRealPriceLow > 0 && lastRealPriceHigh > lastRealPriceLow) ||
+        (hasCurrentReal && Boolean(item.priceBandIncomplete))
+      );
     });
     const previewPriceOverride = applyPriceOverridesWithStats(baseList, overrides);
     const hasOverridePriceChange = previewPriceOverride.items.some((next, idx) => {
@@ -529,7 +532,7 @@ export async function runSyncPipeline(
     }
 
     publishPublicData(
-      finalizePriceBandsForWrite(baseList),
+      applyPriceOverridesWithStats(finalizePriceBandsForWrite(baseList), overrides).items,
       existingBundle?.sourcesOk ?? [],
       existingBundle?.lastSuccessAt ?? new Date(nowMs).toISOString()
     );
@@ -679,7 +682,7 @@ export async function runSyncPipeline(
     });
 
     publishPublicData(
-      finalizePriceBandsForWrite(baseList),
+      applyPriceOverridesWithStats(finalizePriceBandsForWrite(baseList), overrides).items,
       existingBundle?.sourcesOk ?? [],
       existingBundle?.lastSuccessAt ?? new Date(nowMs).toISOString()
     );
@@ -840,6 +843,35 @@ export async function runSyncPipeline(
     );
   }
 
+  // Log explicit keptStoredValue events whenever a zero or blank incoming value is ignored
+  for (const kept of mergeResult.keptStoredValue.filter((n) => selectedFinalIds.has(n.id))) {
+    log(
+      JSON.stringify({
+        event: "keptStoredValue",
+        id: kept.id,
+        companyName: kept.companyName,
+        field: kept.field,
+        stored: kept.stored,
+        incoming: kept.incoming,
+        ...(kept.source ? { source: kept.source } : {})
+      })
+    );
+  }
+
+  // Log explicit issueSizeChanged events whenever a stored issueSizeCr value is changed by a source
+  for (const changed of mergeResult.issueSizeChanged.filter((n) => selectedFinalIds.has(n.id))) {
+    log(
+      JSON.stringify({
+        event: "issueSizeChanged",
+        id: changed.id,
+        companyName: changed.companyName,
+        oldValue: changed.oldValue,
+        newValue: changed.newValue,
+        source: changed.source
+      })
+    );
+  }
+
   // Log explicit overridePriceApplied events for published ipo_overrides price bands applied this run
   for (const applied of priceOverrideResult.applied) {
     log(
@@ -853,14 +885,14 @@ export async function runSyncPipeline(
     );
   }
 
-  // ONE summary line per run for incomplete price bands (count + first 10 ids)
+  // ONE summary line per run for incomplete price bands (count + first 10 ids),
+  // strictly reflecting items that STILL have priceBandIncomplete after restoration & overrides
   const incompleteIds = Array.from(
-    new Set([
-      ...finalizedIpos.filter((item) => item.priceBandIncomplete).map((item) => item.id),
-      ...mergeResult.priceBandIncomplete
-        .filter((n) => finalizedIpos.some((item) => item.id === n.id))
-        .map((n) => n.id)
-    ])
+    new Set(
+      finalizedIpos
+        .filter((item) => Boolean(item.priceBandIncomplete))
+        .map((item) => item.id)
+    )
   );
   if (incompleteIds.length > 0) {
     log(

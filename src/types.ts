@@ -377,6 +377,34 @@ export interface OverridePriceAppliedNotice {
   overrideId?: string;
 }
 
+export type KeptStoredValueField =
+  | "lotSize"
+  | "issueSizeCr"
+  | "openDate"
+  | "closeDate"
+  | "allotmentDate"
+  | "listingDate"
+  | "priceLow"
+  | "priceHigh"
+  | "listingPrice";
+
+export interface KeptStoredValueNotice {
+  id: string;
+  companyName: string;
+  field: KeptStoredValueField;
+  stored: number | string;
+  incoming: number | string;
+  source?: string;
+}
+
+export interface IssueSizeChangedNotice {
+  id: string;
+  companyName: string;
+  oldValue: number;
+  newValue: number;
+  source: string;
+}
+
 export interface SubscriptionDebugRow {
   companyName: string;
   normalizedKey: string;

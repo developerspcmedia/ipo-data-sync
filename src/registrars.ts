@@ -43,6 +43,11 @@ export const REGISTRARS: readonly RegistrarEntry[] = [
     name: "Purva Sharegistry",
     aliases: ["purva sharegistry", "purvashare"],
     portalUrl: "https://www.purvashare.com/investor-service/ipo-query"
+  },
+  { 
+    name: "MAS Services",
+    aliases: ["mas services", "masserv", "mas services limited"],
+   portalUrl: "https://www.masserv.com/opt.asp" 
   }
 ];
 

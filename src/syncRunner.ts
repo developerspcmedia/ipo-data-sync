@@ -25,11 +25,13 @@ import {
   parseMaxIposActive,
   parseMaxIposListed,
   patchCatalogWithIncrementalUpdates,
+  resolveStoredLastRealBand,
   sanitizeSourceName,
   stripLegacyGmpFields,
   trimBundleToByteLimit
 } from "./merge.js";
 import { areSameCompany } from "./normalize.js";
+import { buildPublicDataPayload, writePublicDataJson } from "./publicSite.js";
 import {
   isLoadedRegistrarOverrides,
   loadRegistrarOverridesFromFile,
@@ -43,8 +45,10 @@ import {
   type SyncPhases
 } from "./sources.js";
 import type {
+  BandRestoredNotice,
   CatalogTriggerReason,
   InvestorGainDailyTarget,
+  IpoBundleItem,
   IpoLiveBundleDoc,
   LiveNseSymbolTarget,
   RawIpoRecord,
@@ -289,6 +293,7 @@ export interface RunSyncDependencies {
   maxIposListed?: number;
   registrarOverrides?: RawRegistrarOverridesFile | LoadedRegistrarOverrides;
   registrarOverridesPath?: string;
+  publicDataPath?: string | null;
   log?: (line: string) => void;
 }
 
@@ -316,6 +321,28 @@ export async function runSyncPipeline(
   );
   const maxIposListed = parseMaxIposListed(deps.maxIposListed ?? process.env.MAX_IPOS_LISTED);
   const log = deps.log ?? console.log;
+
+  const publishPublicData = (
+    iposToPublish: readonly IpoBundleItem[],
+    sourcesUsed: readonly string[],
+    lastSuccessAt: string
+  ): void => {
+    if (!deps.publicDataPath) return;
+    const payload = buildPublicDataPayload({
+      ipos: iposToPublish,
+      sourcesUsed,
+      nowMs,
+      lastSuccessAt
+    });
+    const written = writePublicDataJson(deps.publicDataPath, payload);
+    log(
+      JSON.stringify({
+        event: "public_data_written",
+        count: payload.ipos.length,
+        bytes: written.bytes
+      })
+    );
+  };
 
   // 1. Always load existing ipo_live_bundle/current ipos array as the base list regardless of phases
   const [existingBundle, existingMeta, rawOverrides] = await Promise.all([
@@ -387,10 +414,16 @@ export async function runSyncPipeline(
   // Outside subscription hours when catalog is fresh: nothing to fetch,
   // EXCEPT if existing stored items carried legacy GMP fields, junk, or duplicates, persist the cleaned bundle.
   if (!phases.runCatalog && !phases.runSubscription) {
+    const hasRestorablePriceBand = baseList.some((item) => {
+      const { lastRealPriceLow, lastRealPriceHigh } = resolveStoredLastRealBand(item);
+      const hasCurrentReal = item.priceLow > 0 && item.priceHigh > item.priceLow;
+      return !hasCurrentReal && lastRealPriceLow > 0 && lastRealPriceHigh > lastRealPriceLow;
+    });
     const needsCleanupWrite =
       existingHadLegacyGmpFields ||
       baseCleanup.junkPurged > 0 ||
-      baseCleanup.duplicatesMerged > 0;
+      baseCleanup.duplicatesMerged > 0 ||
+      hasRestorablePriceBand;
 
     if (existingBundle && needsCleanupWrite && baseList.length > 0) {
       log(
@@ -400,7 +433,18 @@ export async function runSyncPipeline(
           junkPurged: baseCleanup.junkPurged
         })
       );
-      const cleanedIpos = finalizePriceBandsForWrite(baseList);
+      const cleanupRestored: BandRestoredNotice[] = [];
+      const cleanedIpos = finalizePriceBandsForWrite(baseList, (notice) =>
+        cleanupRestored.push(notice)
+      );
+      for (const restored of cleanupRestored) {
+        log(
+          JSON.stringify({
+            event: "bandRestoredFromHistory",
+            ...restored
+          })
+        );
+      }
       const sanitizedPrevOk = Array.from(
         new Set((existingBundle.sourcesOk ?? []).map(sanitizeSourceName))
       ).sort();
@@ -437,6 +481,7 @@ export async function runSyncPipeline(
         lastBundleHash: nextHash,
         geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0
       });
+      publishPublicData(cleanedDoc.ipos, sanitizedPrevOk, cleanedDoc.lastSuccessAt);
       return {
         runMode,
         phases,
@@ -457,6 +502,11 @@ export async function runSyncPipeline(
       };
     }
 
+    publishPublicData(
+      finalizePriceBandsForWrite(baseList),
+      existingBundle?.sourcesOk ?? [],
+      existingBundle?.lastSuccessAt ?? new Date(nowMs).toISOString()
+    );
     return {
       runMode,
       phases,
@@ -602,6 +652,12 @@ export async function runSyncPipeline(
       geminiCallsUsed
     });
 
+    publishPublicData(
+      finalizePriceBandsForWrite(baseList),
+      existingBundle?.sourcesOk ?? [],
+      existingBundle?.lastSuccessAt ?? new Date(nowMs).toISOString()
+    );
+
     return {
       runMode,
       phases,
@@ -648,10 +704,11 @@ export async function runSyncPipeline(
         phases.runSubscription,
         maxIposListed
       );
-  // Final write step ONLY: strip any legacy GMP fields, normalize incomplete price bands,
+  // Final write step ONLY: strip any legacy GMP fields, restore/normalize price bands,
   // and enforce registrar invariants (with registrars/overrides.json and ipo_overrides always winning)
+  const finalizeBandRestored: BandRestoredNotice[] = [];
   const registrarResult = applyRegistrarOverridesWithStats(
-    finalizePriceBandsForWrite(mergeResult.ipos),
+    finalizePriceBandsForWrite(mergeResult.ipos, (notice) => finalizeBandRestored.push(notice)),
     overrides,
     fileRegistrarOverrides
   );
@@ -715,6 +772,26 @@ export async function runSyncPipeline(
       JSON.stringify({
         event: "boardTypeConflict",
         ...btConflict
+      })
+    );
+  }
+
+  // Log explicit bandRestoredFromHistory events whenever a real price band is restored from history
+  const selectedFinalIds = new Set(finalizedIpos.map((item) => item.id));
+  const seenRestoredIds = new Set<string>();
+  const allBandRestored = [
+    ...mergeResult.bandRestoredFromHistory.filter((n) => selectedFinalIds.has(n.id)),
+    ...finalizeBandRestored.filter((n) => selectedFinalIds.has(n.id))
+  ].filter((n) => {
+    if (seenRestoredIds.has(n.id)) return false;
+    seenRestoredIds.add(n.id);
+    return true;
+  });
+  for (const restored of allBandRestored) {
+    log(
+      JSON.stringify({
+        event: "bandRestoredFromHistory",
+        ...restored
       })
     );
   }
@@ -912,6 +989,12 @@ export async function runSyncPipeline(
       geminiCallsUsed
     });
 
+    publishPublicData(
+      finalizePriceBandsForWrite(baseList),
+      existingBundle?.sourcesOk ?? [],
+      existingBundle?.lastSuccessAt ?? new Date(nowMs).toISOString()
+    );
+
     return {
       runMode,
       phases,
@@ -1014,6 +1097,12 @@ export async function runSyncPipeline(
       geminiCallsUsed
     });
 
+    publishPublicData(
+      trimmedDoc.ipos,
+      sourcesOk,
+      existingBundle?.lastSuccessAt ?? trimmedDoc.lastSuccessAt
+    );
+
     return {
       runMode,
       phases,
@@ -1051,6 +1140,8 @@ export async function runSyncPipeline(
     ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
     geminiCallsUsed
   });
+
+  publishPublicData(trimmedDoc.ipos, sourcesOk, trimmedDoc.lastSuccessAt);
 
   return {
     runMode,

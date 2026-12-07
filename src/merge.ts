@@ -36,6 +36,7 @@ import {
   type RegistrarEntry
 } from "./registrars.js";
 import type {
+  BandRestoredNotice,
   BoardType,
   BoardTypeConflict,
   DailySubscriptionEntry,
@@ -402,12 +403,73 @@ export function mergeDailySubscriptions(
     .map(([, entry]) => entry);
 }
 
+function isRealPriceBand(low: number | undefined, high: number | undefined): boolean {
+  return (
+    typeof low === "number" &&
+    typeof high === "number" &&
+    Number.isFinite(low) &&
+    Number.isFinite(high) &&
+    low > 0 &&
+    high > low
+  );
+}
+
+function formatBandForLog(low: number | undefined, high: number | undefined): string {
+  const safeLow = typeof low === "number" && Number.isFinite(low) && low > 0 ? low : 0;
+  const safeHigh = typeof high === "number" && Number.isFinite(high) && high > 0 ? high : 0;
+  if (safeLow > 0 && safeHigh > 0) return `${safeLow}-${safeHigh}`;
+  if (safeHigh > 0) return `${safeHigh}`;
+  return "0";
+}
+
+/**
+ * Resolves the stored real price band history for an item (migration-safe):
+ * - If the item already has a real band (priceLow > 0 && priceHigh > priceLow), returns it.
+ * - Else if lastRealPriceLow > 0 and lastRealPriceHigh > lastRealPriceLow, keeps that history.
+ * - Else if lastRealPriceLow > 0 and lastRealPriceHigh is unset/0 while priceHigh > lastRealPriceLow,
+ *   pairs lastRealPriceLow with priceHigh.
+ * - Else returns { lastRealPriceLow: 0, lastRealPriceHigh: 0 } without inventing a band.
+ */
+export function resolveStoredLastRealBand(
+  item: Pick<IpoBundleItem, "priceLow" | "priceHigh" | "lastRealPriceLow" | "lastRealPriceHigh">
+): { lastRealPriceLow: number; lastRealPriceHigh: number } {
+  if (isRealPriceBand(item.priceLow, item.priceHigh)) {
+    return {
+      lastRealPriceLow: item.priceLow,
+      lastRealPriceHigh: item.priceHigh
+    };
+  }
+  if (isRealPriceBand(item.lastRealPriceLow, item.lastRealPriceHigh)) {
+    return {
+      lastRealPriceLow: item.lastRealPriceLow!,
+      lastRealPriceHigh: item.lastRealPriceHigh!
+    };
+  }
+  if (
+    typeof item.lastRealPriceLow === "number" &&
+    Number.isFinite(item.lastRealPriceLow) &&
+    item.lastRealPriceLow > 0 &&
+    (item.lastRealPriceHigh === undefined || item.lastRealPriceHigh <= 0) &&
+    typeof item.priceHigh === "number" &&
+    Number.isFinite(item.priceHigh) &&
+    item.priceHigh > item.lastRealPriceLow
+  ) {
+    return {
+      lastRealPriceLow: item.lastRealPriceLow,
+      lastRealPriceHigh: item.priceHigh
+    };
+  }
+  return { lastRealPriceLow: 0, lastRealPriceHigh: 0 };
+}
+
 /**
  * Normalizes subscription fields on a stored item so unknown/never-fetched values
  * are represented as `null` (not `0`), while real fetched `"0.00"` values stay `0`.
+ * Also migrates/defaults lastRealPriceLow and lastRealPriceHigh without inventing a band.
  */
 export function normalizeStoredSubscriptionFields(item: IpoBundleItem): IpoBundleItem {
   const stripped = stripLegacyGmpFields(item);
+  const { lastRealPriceLow, lastRealPriceHigh } = resolveStoredLastRealBand(stripped);
   const subUpdatedAtMs = toNullableTimestampMs(stripped.subUpdatedAtMs);
   const hasSubSource = Boolean(stripped.subTotalSource || stripped.subscriptionSource);
 
@@ -463,6 +525,8 @@ export function normalizeStoredSubscriptionFields(item: IpoBundleItem): IpoBundl
   if (neverFetched || !hasAnyNonNullMetric) {
     const normalized: IpoBundleItem = {
       ...stripped,
+      lastRealPriceLow,
+      lastRealPriceHigh,
       qibSubX: null,
       bNiiSubX: null,
       sNiiSubX: null,
@@ -495,6 +559,8 @@ export function normalizeStoredSubscriptionFields(item: IpoBundleItem): IpoBundl
 
   const normalized: IpoBundleItem = {
     ...stripped,
+    lastRealPriceLow,
+    lastRealPriceHigh,
     qibSubX: qib,
     bNiiSubX: bNii,
     sNiiSubX: sNii,
@@ -991,6 +1057,8 @@ function createEmptyItem(
     listingDate: "",
     priceLow: 0,
     priceHigh: 0,
+    lastRealPriceLow: 0,
+    lastRealPriceHigh: 0,
     lotSize: 0,
     issueSizeCr: 0,
     qibSubX: null,
@@ -2624,20 +2692,40 @@ export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleIt
   const secondary = primary === a ? b : a;
 
   const companyName = chooseLongerOfficialCompanyName(primary.companyName, secondary.companyName);
-  const primaryHasRealBand = primary.priceLow > 0 && primary.priceHigh > primary.priceLow;
-  const secondaryHasRealBand = secondary.priceLow > 0 && secondary.priceHigh > secondary.priceLow;
+  const primaryHasRealBand = isRealPriceBand(primary.priceLow, primary.priceHigh);
+  const secondaryHasRealBand = isRealPriceBand(secondary.priceLow, secondary.priceHigh);
+  const primaryHistory = resolveStoredLastRealBand(primary);
+  const secondaryHistory = resolveStoredLastRealBand(secondary);
   let priceLow: number;
   let priceHigh: number;
+  let lastRealPriceLow: number;
+  let lastRealPriceHigh: number;
   let priceBandIncomplete: boolean | undefined;
   if (primaryHasRealBand) {
     priceLow = primary.priceLow;
     priceHigh = primary.priceHigh;
+    lastRealPriceLow = primary.priceLow;
+    lastRealPriceHigh = primary.priceHigh;
   } else if (secondaryHasRealBand) {
     priceLow = secondary.priceLow;
     priceHigh = secondary.priceHigh;
+    lastRealPriceLow = secondary.priceLow;
+    lastRealPriceHigh = secondary.priceHigh;
+  } else if (primaryHistory.lastRealPriceLow > 0) {
+    priceLow = primaryHistory.lastRealPriceLow;
+    priceHigh = primaryHistory.lastRealPriceHigh;
+    lastRealPriceLow = primaryHistory.lastRealPriceLow;
+    lastRealPriceHigh = primaryHistory.lastRealPriceHigh;
+  } else if (secondaryHistory.lastRealPriceLow > 0) {
+    priceLow = secondaryHistory.lastRealPriceLow;
+    priceHigh = secondaryHistory.lastRealPriceHigh;
+    lastRealPriceLow = secondaryHistory.lastRealPriceLow;
+    lastRealPriceHigh = secondaryHistory.lastRealPriceHigh;
   } else {
     priceLow = primary.priceLow > 0 ? primary.priceLow : secondary.priceLow;
     priceHigh = primary.priceHigh > 0 ? primary.priceHigh : secondary.priceHigh;
+    lastRealPriceLow = 0;
+    lastRealPriceHigh = 0;
     priceBandIncomplete =
       primary.priceBandIncomplete || secondary.priceBandIncomplete || undefined;
   }
@@ -2729,6 +2817,8 @@ export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleIt
     listingDate: primary.listingDate || secondary.listingDate,
     priceLow,
     priceHigh,
+    lastRealPriceLow,
+    lastRealPriceHigh,
     ...(resolvedListingPrice !== undefined ? { listingPrice: resolvedListingPrice } : {}),
     lotSize: primary.lotSize > 0 ? primary.lotSize : secondary.lotSize,
     issueSizeCr:
@@ -3109,6 +3199,7 @@ export function assertNoDuplicatesBeforeWrite(items: IpoBundleItem[]): void {
 }
 
 function canonicalItemPayload(item: IpoBundleItem): string {
+  const { lastRealPriceLow, lastRealPriceHigh } = resolveStoredLastRealBand(item);
   return JSON.stringify({
     id: item.id,
     companyName: item.companyName,
@@ -3122,6 +3213,8 @@ function canonicalItemPayload(item: IpoBundleItem): string {
     listingDate: item.listingDate,
     priceLow: item.priceLow,
     priceHigh: item.priceHigh,
+    lastRealPriceLow,
+    lastRealPriceHigh,
     listingPrice: item.listingPrice ?? 0,
     priceBandIncomplete: Boolean(item.priceBandIncomplete),
     lotSize: item.lotSize,
@@ -3521,6 +3614,7 @@ export function patchCatalogWithIncrementalUpdates(
   conflicts: MergeConflict[];
   boardTypeConflicts: BoardTypeConflict[];
   priceBandIncomplete: PriceBandIncompleteNotice[];
+  bandRestoredFromHistory: BandRestoredNotice[];
   subscriptionInconsistencies: SubscriptionInconsistencyNotice[];
   nseSetsRejected: NseSetRejectedNotice[];
   subscriptionKeptStored: SubscriptionKeptStoredNotice[];
@@ -3648,6 +3742,7 @@ export function patchCatalogWithIncrementalUpdates(
     conflicts,
     boardTypeConflicts: [],
     priceBandIncomplete: [],
+    bandRestoredFromHistory: [],
     subscriptionInconsistencies,
     nseSetsRejected,
     subscriptionKeptStored,
@@ -3702,31 +3797,73 @@ export function trimBundleToByteLimit(
 /**
  * Final write-step normalization:
  * 1. Strips any legacy GMP or GMP-derived fields so they are never written to Firestore.
- * 2. If `priceLow` is still unknown (`<= 0`) while `priceHigh > 0`, sets `priceLow = priceHigh`
- *    and marks `priceBandIncomplete: true`. Merge logic itself never copies `priceHigh` into `priceLow`.
+ * 2. Restores real price band from lastRealPriceLow/lastRealPriceHigh whenever priceLow is
+ *    unknown (<= 0) or equal to priceHigh and lastRealPriceLow > 0, clearing priceBandIncomplete
+ *    and notifying via onBandRestored.
+ * 3. If a real band is present, ensures lastRealPriceLow/lastRealPriceHigh are set and clears priceBandIncomplete.
+ * 4. If no real band history exists and only a single price is present, writes priceLow = priceHigh
+ *    and marks priceBandIncomplete: true.
  */
-export function finalizePriceBandItemForWrite(item: IpoBundleItem): IpoBundleItem {
+export function finalizePriceBandItemForWrite(
+  item: IpoBundleItem,
+  onBandRestored?: (notice: BandRestoredNotice) => void
+): IpoBundleItem {
   const clean = normalizeStoredSubscriptionFields(item);
-  if (clean.priceHigh > 0 && clean.priceLow <= 0) {
+  const { lastRealPriceLow, lastRealPriceHigh } = resolveStoredLastRealBand(clean);
+  const hasCurrentRealBand = isRealPriceBand(clean.priceLow, clean.priceHigh);
+
+  if (!hasCurrentRealBand && lastRealPriceLow > 0 && lastRealPriceHigh > lastRealPriceLow) {
+    const wrongBand = formatBandForLog(clean.priceLow, clean.priceHigh);
+    const restoredBand = `${lastRealPriceLow}-${lastRealPriceHigh}`;
+    const next: IpoBundleItem = {
+      ...clean,
+      priceLow: lastRealPriceLow,
+      priceHigh: lastRealPriceHigh,
+      lastRealPriceLow,
+      lastRealPriceHigh
+    };
+    delete next.priceBandIncomplete;
+    onBandRestored?.({
+      id: next.id,
+      companyName: next.companyName,
+      wrongBand,
+      restoredBand
+    });
+    return next;
+  }
+
+  if (hasCurrentRealBand) {
+    const next: IpoBundleItem = {
+      ...clean,
+      lastRealPriceLow: clean.priceLow,
+      lastRealPriceHigh: clean.priceHigh
+    };
+    delete next.priceBandIncomplete;
+    return next;
+  }
+
+  if (clean.priceHigh > 0 && (clean.priceLow <= 0 || clean.priceLow === clean.priceHigh)) {
     return {
       ...clean,
       priceLow: clean.priceHigh,
+      lastRealPriceLow: 0,
+      lastRealPriceHigh: 0,
       priceBandIncomplete: true
     };
   }
-  if (clean.priceHigh > 0 && clean.priceLow > 0 && clean.priceHigh > clean.priceLow) {
-    if (clean.priceBandIncomplete) {
-      const next = { ...clean };
-      delete next.priceBandIncomplete;
-      return next;
-    }
-    return clean;
-  }
-  return clean;
+
+  return {
+    ...clean,
+    lastRealPriceLow,
+    lastRealPriceHigh
+  };
 }
 
-export function finalizePriceBandsForWrite(ipos: IpoBundleItem[]): IpoBundleItem[] {
-  return ipos.map(finalizePriceBandItemForWrite);
+export function finalizePriceBandsForWrite(
+  ipos: IpoBundleItem[],
+  onBandRestored?: (notice: BandRestoredNotice) => void
+): IpoBundleItem[] {
+  return ipos.map((item) => finalizePriceBandItemForWrite(item, onBandRestored));
 }
 
 /**
@@ -3736,45 +3873,50 @@ export function finalizePriceBandsForWrite(ipos: IpoBundleItem[]): IpoBundleItem
 export function computeIposHash(ipos: IpoBundleItem[]): string {
   const canonical = [...ipos]
     .sort((a, b) => a.id.localeCompare(b.id))
-    .map((item) => ({
-      id: item.id,
-      companyName: item.companyName,
-      normalizedKey: item.normalizedKey,
-      boardType: item.boardType,
-      smeExchange: item.smeExchange ?? "",
-      status: item.status,
-      openDate: item.openDate,
-      closeDate: item.closeDate,
-      allotmentDate: item.allotmentDate,
-      listingDate: item.listingDate,
-      priceLow: item.priceLow,
-      priceHigh: item.priceHigh,
-      listingPrice: item.listingPrice ?? 0,
-      priceBandIncomplete: Boolean(item.priceBandIncomplete),
-      lotSize: item.lotSize,
-      issueSizeCr: item.issueSizeCr,
-      qibSubX: item.qibSubX,
-      bNiiSubX: item.bNiiSubX,
-      sNiiSubX: item.sNiiSubX,
-      niiSubX: item.niiSubX,
-      retailSubX: item.retailSubX,
-      employeeSubX: item.employeeSubX,
-      totalSubX: item.totalSubX,
-      subUpdatedAtMs: item.subUpdatedAtMs,
-      subscriptionSource: item.subscriptionSource ?? null,
-      subscriptionScope: normalizeSubscriptionScope(item.subscriptionScope) ?? "",
-      nseSubscription: item.nseSubscription ?? null,
-      dailySubscriptions: item.dailySubscriptions ?? [],
-      subPostCloseEveningRefreshed: Boolean(item.subPostCloseEveningRefreshed),
-      subNextMorningRefreshed: Boolean(item.subNextMorningRefreshed),
-      subFrozen: Boolean(item.subFrozen),
-      registrarName: item.registrarName,
-      registrarUrl: item.registrarUrl,
-      nseSymbol: item.nseSymbol ?? "",
-      investorgainId: item.investorgainId ?? "",
-      subscriptionPagePath: item.subscriptionPagePath ?? "",
-      sources: [...item.sources].map(sanitizeSourceName).sort()
-    }));
+    .map((item) => {
+      const { lastRealPriceLow, lastRealPriceHigh } = resolveStoredLastRealBand(item);
+      return {
+        id: item.id,
+        companyName: item.companyName,
+        normalizedKey: item.normalizedKey,
+        boardType: item.boardType,
+        smeExchange: item.smeExchange ?? "",
+        status: item.status,
+        openDate: item.openDate,
+        closeDate: item.closeDate,
+        allotmentDate: item.allotmentDate,
+        listingDate: item.listingDate,
+        priceLow: item.priceLow,
+        priceHigh: item.priceHigh,
+        lastRealPriceLow,
+        lastRealPriceHigh,
+        listingPrice: item.listingPrice ?? 0,
+        priceBandIncomplete: Boolean(item.priceBandIncomplete),
+        lotSize: item.lotSize,
+        issueSizeCr: item.issueSizeCr,
+        qibSubX: item.qibSubX,
+        bNiiSubX: item.bNiiSubX,
+        sNiiSubX: item.sNiiSubX,
+        niiSubX: item.niiSubX,
+        retailSubX: item.retailSubX,
+        employeeSubX: item.employeeSubX,
+        totalSubX: item.totalSubX,
+        subUpdatedAtMs: item.subUpdatedAtMs,
+        subscriptionSource: item.subscriptionSource ?? null,
+        subscriptionScope: normalizeSubscriptionScope(item.subscriptionScope) ?? "",
+        nseSubscription: item.nseSubscription ?? null,
+        dailySubscriptions: item.dailySubscriptions ?? [],
+        subPostCloseEveningRefreshed: Boolean(item.subPostCloseEveningRefreshed),
+        subNextMorningRefreshed: Boolean(item.subNextMorningRefreshed),
+        subFrozen: Boolean(item.subFrozen),
+        registrarName: item.registrarName,
+        registrarUrl: item.registrarUrl,
+        nseSymbol: item.nseSymbol ?? "",
+        investorgainId: item.investorgainId ?? "",
+        subscriptionPagePath: item.subscriptionPagePath ?? "",
+        sources: [...item.sources].map(sanitizeSourceName).sort()
+      };
+    });
 
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
@@ -3806,6 +3948,7 @@ export function mergeIpoCatalogWithStats(
   conflicts: MergeConflict[];
   boardTypeConflicts: BoardTypeConflict[];
   priceBandIncomplete: PriceBandIncompleteNotice[];
+  bandRestoredFromHistory: BandRestoredNotice[];
   subscriptionInconsistencies: SubscriptionInconsistencyNotice[];
   nseSetsRejected: NseSetRejectedNotice[];
   subscriptionKeptStored: SubscriptionKeptStoredNotice[];
@@ -3916,6 +4059,7 @@ export function mergeIpoCatalogWithStats(
   const conflicts: MergeConflict[] = [];
   const boardTypeConflicts: BoardTypeConflict[] = [];
   const priceBandIncomplete: PriceBandIncompleteNotice[] = [];
+  const bandRestoredFromHistory: BandRestoredNotice[] = [];
   const subscriptionInconsistencies: SubscriptionInconsistencyNotice[] = [];
   const nseSetsRejected: NseSetRejectedNotice[] = [];
   const subscriptionKeptStored: SubscriptionKeptStoredNotice[] = [];
@@ -4119,10 +4263,10 @@ export function mergeIpoCatalogWithStats(
       // Even when catalog fields from matchedExisting are stale (>24h / missing lastSeenAtMs),
       // NEVER wipe a stored real price band (priceLow < priceHigh) or stored non-null subscription values.
       if (matchedExisting) {
-        if (
-          matchedExisting.priceLow > 0 &&
-          matchedExisting.priceHigh > matchedExisting.priceLow
-        ) {
+        const existingHistory = resolveStoredLastRealBand(matchedExisting);
+        if (existingHistory.lastRealPriceLow > 0) {
+          target.lastRealPriceLow = existingHistory.lastRealPriceLow;
+          target.lastRealPriceHigh = existingHistory.lastRealPriceHigh;
           target.priceLow = matchedExisting.priceLow;
           target.priceHigh = matchedExisting.priceHigh;
         }
@@ -4231,33 +4375,72 @@ export function mergeIpoCatalogWithStats(
       target.listingDate = resolvedListing;
     }
 
-    // Apply resolved price band (Rule 2 & Rule 4):
-    // - Real band (priceLow < priceHigh) ALWAYS overwrites stored values (including stale single priceLow).
-    // - Single-price NEVER replaces a real band.
-    // - During merge, keep priceLow = 0 (unknown) and mark priceBandIncomplete = true;
-    //   ONLY the final write step (`finalizePriceBandsForWrite`) sets priceLow = priceHigh.
+    // Apply resolved price band with lastRealPriceLow/lastRealPriceHigh history protection:
+    // - Real band (priceLow < priceHigh) from any source ALWAYS updates priceLow, priceHigh,
+    //   lastRealPriceLow, and lastRealPriceHigh.
+    // - Single-price NEVER replaces a real band: if incoming/merged priceLow is unknown or equal
+    //   to priceHigh and lastRealPriceLow > 0, restore lastRealPriceLow/lastRealPriceHigh,
+    //   clear priceBandIncomplete, and log bandRestoredFromHistory.
+    // - Only when no real band history exists: keep priceLow = 0 during merge and mark
+    //   priceBandIncomplete = true (final write sets priceLow = priceHigh).
+    const storedHistory = resolveStoredLastRealBand(target);
+    target.lastRealPriceLow = storedHistory.lastRealPriceLow;
+    target.lastRealPriceHigh = storedHistory.lastRealPriceHigh;
+
     if (resolvedPrice) {
       if (resolvedPrice.isRealBand && resolvedPrice.low !== undefined) {
         target.priceLow = resolvedPrice.low;
         target.priceHigh = resolvedPrice.high;
+        target.lastRealPriceLow = resolvedPrice.low;
+        target.lastRealPriceHigh = resolvedPrice.high;
         delete target.priceBandIncomplete;
+      } else if (
+        target.lastRealPriceLow > 0 &&
+        target.lastRealPriceHigh > target.lastRealPriceLow
+      ) {
+        const wrongBand =
+          !isRealPriceBand(target.priceLow, target.priceHigh) && target.priceHigh > 0
+            ? formatBandForLog(target.priceLow, target.priceHigh)
+            : formatBandForLog(resolvedPrice.low, resolvedPrice.high);
+        const restoredBand = `${target.lastRealPriceLow}-${target.lastRealPriceHigh}`;
+        target.priceLow = target.lastRealPriceLow;
+        target.priceHigh = target.lastRealPriceHigh;
+        delete target.priceBandIncomplete;
+        bandRestoredFromHistory.push({
+          id: target.id,
+          companyName: target.companyName,
+          wrongBand,
+          restoredBand
+        });
       } else {
-        const storedHasRealBand =
-          target.priceLow > 0 && target.priceHigh > target.priceLow;
-        if (storedHasRealBand) {
-          delete target.priceBandIncomplete;
-        } else {
-          target.priceLow = 0;
-          target.priceHigh = resolvedPrice.high;
-          target.priceBandIncomplete = true;
-          priceBandIncomplete.push({
-            id: target.id,
-            companyName: target.companyName,
-            priceHigh: resolvedPrice.high,
-            sources: resolvedPrice.allSources
-          });
-        }
+        target.priceLow = 0;
+        target.priceHigh = resolvedPrice.high;
+        target.lastRealPriceLow = 0;
+        target.lastRealPriceHigh = 0;
+        target.priceBandIncomplete = true;
+        priceBandIncomplete.push({
+          id: target.id,
+          companyName: target.companyName,
+          priceHigh: resolvedPrice.high,
+          sources: resolvedPrice.allSources
+        });
       }
+    } else if (
+      !isRealPriceBand(target.priceLow, target.priceHigh) &&
+      target.lastRealPriceLow > 0 &&
+      target.lastRealPriceHigh > target.lastRealPriceLow
+    ) {
+      const wrongBand = formatBandForLog(target.priceLow, target.priceHigh);
+      const restoredBand = `${target.lastRealPriceLow}-${target.lastRealPriceHigh}`;
+      target.priceLow = target.lastRealPriceLow;
+      target.priceHigh = target.lastRealPriceHigh;
+      delete target.priceBandIncomplete;
+      bandRestoredFromHistory.push({
+        id: target.id,
+        companyName: target.companyName,
+        wrongBand,
+        restoredBand
+      });
     }
 
     // Apply resolved lot size (Rule 4: new positive value wins over stale stored value)
@@ -4447,6 +4630,7 @@ export function mergeIpoCatalogWithStats(
     conflicts,
     boardTypeConflicts,
     priceBandIncomplete,
+    bandRestoredFromHistory,
     subscriptionInconsistencies,
     nseSetsRejected,
     subscriptionKeptStored,

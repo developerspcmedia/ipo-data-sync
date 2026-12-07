@@ -4,6 +4,7 @@ import type { SyncStore } from "../src/firestore.js";
 import {
   DEFAULT_MAX_IPOS_ACTIVE,
   DEFAULT_MAX_IPOS_LISTED,
+  finalizePriceBandItemForWrite,
   finalizePriceBandsForWrite,
   LAST_SEEN_MERGE_WINDOW_MS,
   mergeIpoCatalogWithStats,
@@ -14,6 +15,7 @@ import { parseInvestorGainCatalogHtml } from "../src/parsers/htmlTables.js";
 import { parseInvestorGainJson } from "../src/parsers/investorgain.js";
 import { runSyncPipeline } from "../src/syncRunner.js";
 import type {
+  BandRestoredNotice,
   IpoBundleItem,
   IpoLiveBundleDoc,
   IpoLiveMetaDoc,
@@ -256,7 +258,194 @@ describe("Price band regression protection", () => {
     const writtenSecond = finalizePriceBandsForWrite(secondRun.ipos);
     expect(writtenSecond[0].priceLow).toBe(60);
     expect(writtenSecond[0].priceHigh).toBe(65);
+    expect(writtenSecond[0].lastRealPriceLow).toBe(60);
+    expect(writtenSecond[0].lastRealPriceHigh).toBe(65);
     expect(writtenSecond[0].priceBandIncomplete).toBeUndefined();
+  });
+
+  it("a stored item with priceLow 172 and lastRealPriceLow 163 is restored to 163-172 in finalizePriceBandItemForWrite, merge, and runSyncPipeline with bandRestoredFromHistory logged", async () => {
+    // 1. Direct finalizePriceBandItemForWrite restoration (clears priceBandIncomplete and notifies)
+    const brokenWithHistory = makeStoredItem({
+      id: "matangi-rubber-mainboard",
+      companyName: "Matangi Rubber",
+      normalizedKey: "matangi rubber",
+      priceLow: 172,
+      priceHigh: 172,
+      lastRealPriceLow: 163,
+      lastRealPriceHigh: 172,
+      priceBandIncomplete: true
+    });
+
+    const directRestoredNotices: BandRestoredNotice[] = [];
+    const directFixed = finalizePriceBandItemForWrite(brokenWithHistory, (n) =>
+      directRestoredNotices.push(n)
+    );
+    expect(directFixed.priceLow).toBe(163);
+    expect(directFixed.priceHigh).toBe(172);
+    expect(directFixed.lastRealPriceLow).toBe(163);
+    expect(directFixed.lastRealPriceHigh).toBe(172);
+    expect(directFixed.priceBandIncomplete).toBeUndefined();
+    expect(directRestoredNotices).toEqual([
+      {
+        id: "matangi-rubber-mainboard",
+        companyName: "Matangi Rubber",
+        wrongBand: "172-172",
+        restoredBand: "163-172"
+      }
+    ]);
+
+    // 2. Also works in merge + runSyncPipeline when InvestorGain only reports single price 172
+    const store = new InMemoryStore();
+    store.bundle = {
+      version: 1,
+      updatedAt: "PREV_TS",
+      lastSuccessAt: new Date(DEC_03_2026_0900_IST - 60 * 60 * 1000).toISOString(),
+      sourcesOk: ["investorgain_catalog"],
+      sourcesFailed: [],
+      ipos: [brokenWithHistory]
+    };
+
+    const logs: string[] = [];
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs: DEC_03_2026_0900_IST,
+      log: (line) => logs.push(line),
+      fetchSources: async () => [
+        {
+          sourceName: "investorgain_catalog",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Matangi Rubber",
+              boardType: "MAINBOARD",
+              source: "investorgain_catalog",
+              openDate: "01 Dec 2026",
+              closeDate: "03 Dec 2026",
+              allotmentDate: "04 Dec 2026",
+              listingDate: "08 Dec 2026",
+              priceHigh: 172,
+              lotSize: 87
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    expect(summary.wroteBundle).toBe(true);
+    expect(store.bundle?.ipos[0].priceLow).toBe(163);
+    expect(store.bundle?.ipos[0].priceHigh).toBe(172);
+    expect(store.bundle?.ipos[0].lastRealPriceLow).toBe(163);
+    expect(store.bundle?.ipos[0].lastRealPriceHigh).toBe(172);
+    expect(store.bundle?.ipos[0].priceBandIncomplete).toBeUndefined();
+
+    const restoredLogs = logs
+      .map((l) => {
+        try {
+          return JSON.parse(l) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .filter((e): e is Record<string, unknown> => e !== null && e.event === "bandRestoredFromHistory");
+
+    expect(restoredLogs).toHaveLength(1);
+    expect(restoredLogs[0]).toMatchObject({
+      event: "bandRestoredFromHistory",
+      id: "matangi-rubber-mainboard",
+      wrongBand: "172-172",
+      restoredBand: "163-172"
+    });
+  });
+
+  it("a new real band from any source updates lastRealPriceLow and lastRealPriceHigh", () => {
+    const storedWithOldReal = makeStoredItem({
+      id: "swara-fibrotech-sme",
+      companyName: "Swara Fibrotech",
+      normalizedKey: "swara fibrotech",
+      boardType: "SME",
+      priceLow: 100,
+      priceHigh: 106,
+      lastRealPriceLow: 100,
+      lastRealPriceHigh: 106,
+      lotSize: 1200
+    });
+
+    const merged = mergeIpoCatalogWithStats(
+      [storedWithOldReal],
+      [
+        {
+          companyName: "Swara Fibrotech",
+          boardType: "SME",
+          source: "ipowatch_dates",
+          openDate: "01 Dec 2026",
+          closeDate: "03 Dec 2026",
+          listingDate: "08 Dec 2026",
+          priceLow: 105,
+          priceHigh: 111,
+          lotSize: 1200
+        }
+      ],
+      [],
+      DEC_03_2026_0900_IST
+    );
+
+    expect(merged.bandRestoredFromHistory).toHaveLength(0);
+    const finalized = finalizePriceBandsForWrite(merged.ipos);
+    expect(finalized[0].priceLow).toBe(105);
+    expect(finalized[0].priceHigh).toBe(111);
+    expect(finalized[0].lastRealPriceLow).toBe(105);
+    expect(finalized[0].lastRealPriceHigh).toBe(111);
+    expect(finalized[0].priceBandIncomplete).toBeUndefined();
+  });
+
+  it("migration: single price with no history stays single with lastRealPriceLow=0 and gets priceBandIncomplete true (never invents a band)", () => {
+    const legacySingleStored = makeStoredItem({
+      id: "cloud-interiors-sme",
+      companyName: "Cloud Interiors",
+      normalizedKey: "cloud interiors",
+      boardType: "SME",
+      priceLow: 66,
+      priceHigh: 66,
+      // No lastRealPriceLow / lastRealPriceHigh fields (pre-migration stored item)
+      lotSize: 2000
+    });
+
+    // Finalizing pre-migration single-price item keeps it single and sets lastReal to 0
+    const migratedSingle = finalizePriceBandItemForWrite(legacySingleStored);
+    expect(migratedSingle.priceLow).toBe(66);
+    expect(migratedSingle.priceHigh).toBe(66);
+    expect(migratedSingle.lastRealPriceLow).toBe(0);
+    expect(migratedSingle.lastRealPriceHigh).toBe(0);
+    expect(migratedSingle.priceBandIncomplete).toBe(true);
+
+    // Merging with incoming single price 66 and no history stays single + priceBandIncomplete: true
+    const merged = mergeIpoCatalogWithStats(
+      [legacySingleStored],
+      [
+        {
+          companyName: "Cloud Interiors",
+          boardType: "SME",
+          source: "investorgain_catalog",
+          openDate: "01 Dec 2026",
+          closeDate: "03 Dec 2026",
+          listingDate: "08 Dec 2026",
+          priceHigh: 66,
+          lotSize: 2000
+        }
+      ],
+      [],
+      DEC_03_2026_0900_IST
+    );
+    expect(merged.bandRestoredFromHistory).toHaveLength(0);
+    const written = finalizePriceBandsForWrite(merged.ipos);
+    expect(written[0].priceLow).toBe(66);
+    expect(written[0].priceHigh).toBe(66);
+    expect(written[0].lastRealPriceLow).toBe(0);
+    expect(written[0].lastRealPriceHigh).toBe(0);
+    expect(written[0].priceBandIncomplete).toBe(true);
   });
 });
 

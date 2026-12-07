@@ -55,6 +55,8 @@ export interface IpoBundleItem {
   listingDate: string;
   priceLow: number;
   priceHigh: number;
+  lastRealPriceLow?: number;
+  lastRealPriceHigh?: number;
   listingPrice?: number;
   lotSize: number;
   issueSizeCr: number;
@@ -338,6 +340,13 @@ export interface PriceBandIncompleteNotice {
   companyName: string;
   priceHigh: number;
   sources: string[];
+}
+
+export interface BandRestoredNotice {
+  id: string;
+  companyName: string;
+  wrongBand: string;
+  restoredBand: string;
 }
 
 export interface SubscriptionDebugRow {

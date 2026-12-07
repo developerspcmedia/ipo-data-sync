@@ -1,6 +1,7 @@
 import { FirebaseAdminStore, FIRESTORE_DATABASE_ID } from "./firestore.js";
 import { GeminiFallbackExtractor } from "./geminiFallback.js";
 import { PoliteHttpClient } from "./http.js";
+import { DEFAULT_PUBLIC_DATA_PATH } from "./publicSite.js";
 import { fetchAllEnabledSources } from "./sources.js";
 import {
   isManualWorkflowDispatch,
@@ -48,7 +49,8 @@ async function main(): Promise<void> {
         context?.rememberedSmeSeries ?? null,
         context?.dailySubTargets ?? []
       ),
-    getGeminiCallsUsed: () => gemini.getCallsUsed()
+    getGeminiCallsUsed: () => gemini.getCallsUsed(),
+    publicDataPath: DEFAULT_PUBLIC_DATA_PATH
   });
 
   console.log(

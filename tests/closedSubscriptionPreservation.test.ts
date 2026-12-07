@@ -309,7 +309,7 @@ describe("Closed IPO subscription preservation, freezing, cross-source guard & s
       subscriptionSource: "nse",
       subscriptionScope: "NSE_ONLY",
       registrarName: "KFin Technologies",
-      registrarUrl: "https://kosmic.kfintech.com/ipostatus/",
+      registrarUrl: "https://ipostatus.kfintech.com/",
       sources: ["nse_current", "nse_bid_details"],
       lastSeenAtMs: tStored
     };

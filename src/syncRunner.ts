@@ -3,6 +3,7 @@ import {
   countTradingDaysInclusiveIst,
   DAY_MS,
   getSubscriptionRefreshPhase,
+  isIpoListed,
   isSubscriptionWindowIst,
   parseFlexibleDateMs,
   startOfIstDayMs,
@@ -846,6 +847,18 @@ export async function runSyncPipeline(
       event: "subscriptionFrozen",
       count: frozenClosedIds.length,
       ids: frozenClosedIds
+    })
+  );
+
+  // ONE listedByDate event per run: ids of IPOs classified as listed by listingDate (IST)
+  const listedByDateIds = finalizedIpos
+    .filter((item) => isIpoListed(item, nowMs))
+    .map((item) => item.id);
+  log(
+    JSON.stringify({
+      event: "listedByDate",
+      count: listedByDateIds.length,
+      ids: listedByDateIds
     })
   );
 

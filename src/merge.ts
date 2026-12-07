@@ -654,16 +654,18 @@ function resolvePrioritizedValue<T>(
  * Price band priority order when merging real bands (priceLow < priceHigh):
  * 1 = NSE / BSE
  * 2 = IPOWatch upcoming
- * 3 = InvestorGain
- * 4 = Any other source
+ * 3 = IPOWatch GMP / other IPOWatch tables
+ * 4 = InvestorGain
+ * 5 = Any other source
  */
 export function getPriceBandPriority(sourceName: string, explicitAuth?: boolean): number {
   const lower = sourceName.toLowerCase();
   const family = getSourceFamily(sourceName);
   if (explicitAuth || family === "nse" || family === "bse") return 1;
   if (lower === "ipowatch_upcoming" || lower.startsWith("ipowatch_upcoming:")) return 2;
-  if (family === "investorgain") return 3;
-  return 4;
+  if (family === "ipowatch") return 3;
+  if (family === "investorgain") return 4;
+  return 5;
 }
 
 /**
@@ -3324,19 +3326,16 @@ export function selectRelevantIpos(
 
     const hasPriceBand = item.priceLow > 0 && item.priceHigh >= item.priceLow;
     const listed = isIpoListed(item, nowMs);
+    const hasInconsistentEarlierListingOnLive =
+      status === "LIVE" &&
+      listingMs !== null &&
+      closeMs !== null &&
+      listingMs < closeMs;
 
-    // 1. LIVE: bidding open today (requires at least openDate or closeDate)
-    if (status === "LIVE" && (openMs !== null || closeMs !== null)) {
-      liveBucket.push({
-        item,
-        sortPrimary: closeMs ?? Number.MAX_SAFE_INTEGER,
-        sortSecondary: openMs ?? Number.MAX_SAFE_INTEGER
-      });
-      continue;
-    }
-
-    // 2. Recently listed: listingDate (or T+3 fallback) already reached and within last 14 days
-    if (listed) {
+    // 1. Recently listed by listingDate (IST), not by status string:
+    //    listingDate before today, or today at/after 10:00 IST (or T+3 fallback if listingDate missing).
+    //    Within last 14 days -> Listed group (capped at MAX_IPOS_LISTED=8), never counts toward active cap.
+    if (listed && !hasInconsistentEarlierListingOnLive) {
       const effectiveListingMs =
         listingMs ?? (closeMs !== null ? addWorkingDaysIst(closeMs, 3) : null);
       if (effectiveListingMs !== null) {
@@ -3351,6 +3350,16 @@ export function selectRelevantIpos(
         }
       }
       droppedByReason.tooOld += 1;
+      continue;
+    }
+
+    // 2. LIVE: bidding open today (requires at least openDate or closeDate)
+    if (status === "LIVE" && (openMs !== null || closeMs !== null)) {
+      liveBucket.push({
+        item,
+        sortPrimary: closeMs ?? Number.MAX_SAFE_INTEGER,
+        sortSecondary: openMs ?? Number.MAX_SAFE_INTEGER
+      });
       continue;
     }
 
@@ -3704,6 +3713,14 @@ export function finalizePriceBandItemForWrite(item: IpoBundleItem): IpoBundleIte
       priceLow: clean.priceHigh,
       priceBandIncomplete: true
     };
+  }
+  if (clean.priceHigh > 0 && clean.priceLow > 0 && clean.priceHigh > clean.priceLow) {
+    if (clean.priceBandIncomplete) {
+      const next = { ...clean };
+      delete next.priceBandIncomplete;
+      return next;
+    }
+    return clean;
   }
   return clean;
 }
@@ -4100,8 +4117,15 @@ export function mergeIpoCatalogWithStats(
     } else {
       target = createEmptyItem(baseName, group.normalizedKey, resolvedBoardType, nowMs);
       // Even when catalog fields from matchedExisting are stale (>24h / missing lastSeenAtMs),
-      // NEVER wipe stored non-null subscription values (e.g., closed IPOs dropped from IG sub table).
+      // NEVER wipe a stored real price band (priceLow < priceHigh) or stored non-null subscription values.
       if (matchedExisting) {
+        if (
+          matchedExisting.priceLow > 0 &&
+          matchedExisting.priceHigh > matchedExisting.priceLow
+        ) {
+          target.priceLow = matchedExisting.priceLow;
+          target.priceHigh = matchedExisting.priceHigh;
+        }
         const normalizedExisting = normalizeStoredSubscriptionFields(matchedExisting);
         if (hasAnySubscriptionMetric(normalizedExisting)) {
           target.qibSubX = normalizedExisting.qibSubX;
@@ -4220,7 +4244,9 @@ export function mergeIpoCatalogWithStats(
       } else {
         const storedHasRealBand =
           target.priceLow > 0 && target.priceHigh > target.priceLow;
-        if (!storedHasRealBand) {
+        if (storedHasRealBand) {
+          delete target.priceBandIncomplete;
+        } else {
           target.priceLow = 0;
           target.priceHigh = resolvedPrice.high;
           target.priceBandIncomplete = true;

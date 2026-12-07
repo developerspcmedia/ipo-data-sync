@@ -94,7 +94,7 @@ function makeExistingItem(overrides: Partial<IpoBundleItem> = {}): IpoBundleItem
     totalSubX: 7.8,
     subUpdatedAtMs: NOW_MS - 3_600_000,
     registrarName: "KFin Technologies",
-    registrarUrl: "https://kosmic.kfintech.com/ipostatus/",
+    registrarUrl: "https://ipostatus.kfintech.com/",
     sources: ["investorgain_catalog", "ipowatch_upcoming"],
     lastSeenAtMs: NOW_MS - 3_600_000,
     ...overrides
@@ -805,7 +805,7 @@ describe("Replacement-only array policy & 24h per-field merge window", () => {
       lotSize: 51,
       issueSizeCr: 2900,
       registrarName: "KFin Technologies",
-      registrarUrl: "https://kosmic.kfintech.com/ipostatus/",
+      registrarUrl: "https://ipostatus.kfintech.com/",
       qibSubX: 10.2,
       totalSubX: 7.8,
       lastSeenAtMs: NOW_MS

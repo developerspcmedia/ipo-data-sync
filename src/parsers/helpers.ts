@@ -50,7 +50,7 @@ export function parsePriceBand(
   const cleaned = stripHtml(raw)
     .replace(/[₹$€£,]/g, "")
     .replace(/rs\.?/gi, "")
-    .replace(/[–—]/g, "-")
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
     .trim();
 
   if (!cleaned || PLACEHOLDER_VALUE_REGEX.test(cleaned)) {
@@ -66,7 +66,7 @@ export function parsePriceBand(
       if (low === high) {
         return { priceHigh: high };
       }
-      return { priceLow: low, priceHigh: high };
+      return low < high ? { priceLow: low, priceHigh: high } : { priceLow: high, priceHigh: low };
     }
   }
 

@@ -62,16 +62,34 @@ class InMemoryOverrideStore implements SyncStore {
 }
 
 describe("Registrar map, detectRegistrar, and registrarFromUrl", () => {
-  it("contains all 7 Indian IPO registrars with exact portal URLs", () => {
+  it("contains all 9 Indian IPO registrars with exact portal URLs", () => {
     expect(REGISTRARS.map((r) => [r.name, r.portalUrl])).toEqual([
       ["Link Intime (MUFG)", "https://in.mpms.mufg.com/Initial_Offer/public-issues.html"],
-      ["KFin Technologies", "https://kosmic.kfintech.com/ipostatus/"],
-      ["Bigshare Services", "https://ipo.bigshareonline.com/IPO_Status.html"],
+      ["KFin Technologies", "https://ipostatus.kfintech.com/"],
+      ["Bigshare Services", "https://www.bigshareonline.com/ipo_Allotment.html"],
       ["Skyline Financial", "https://www.skylinerta.com/ipo.php"],
       ["Maashitla Securities", "https://maashitla.com/allotment-status/public-issues"],
       ["Cameo Corporate", "https://ipo.cameoindia.com/"],
-      ["Purva Sharegistry", "https://www.purvashare.com/investor-service/ipo-query"]
+      ["Purva Sharegistry", "https://www.purvashare.com/investor-service/ipo-query"],
+      ["MAS Services", "https://www.masserv.com/ipoallotment.asp"],
+      [
+        "Integrated Registry Management Services",
+        "https://www.integratedregistry.in/RegistrarsToSTA.aspx?OD=1"
+      ]
     ]);
+  });
+
+  it("ensures every portalUrl is https and its host is not chittorgarh, investorgain, or ipowatch", () => {
+    expect(REGISTRARS.length).toBeGreaterThan(0);
+    for (const entry of REGISTRARS) {
+      const parsed = new URL(entry.portalUrl);
+      expect(parsed.protocol).toBe("https:");
+      const host = parsed.hostname.toLowerCase();
+      expect(host).not.toContain("chittorgarh");
+      expect(host).not.toContain("investorgain");
+      expect(host).not.toContain("ipowatch");
+      expect(isBlockedRegistrarUrl(entry.portalUrl)).toBe(false);
+    }
   });
 
   it('detectRegistrar finds "Link Intime" and "MUFG" text case-insensitively on word boundaries', () => {
@@ -109,10 +127,10 @@ describe("Registrar map, detectRegistrar, and registrarFromUrl", () => {
     expect(
       registrarFromUrl("https://in.mpms.mufg.com/Initial_Offer/public-issues.html")?.name
     ).toBe("Link Intime (MUFG)");
-    expect(registrarFromUrl("https://kosmic.kfintech.com/ipostatus/?ipo=123")?.name).toBe(
+    expect(registrarFromUrl("https://ipostatus.kfintech.com/?ipo=123")?.name).toBe(
       "KFin Technologies"
     );
-    expect(registrarFromUrl("https://ipo.bigshareonline.com/IPO_Status.html")?.name).toBe(
+    expect(registrarFromUrl("https://www.bigshareonline.com/ipo_Allotment.html")?.name).toBe(
       "Bigshare Services"
     );
     expect(registrarFromUrl("https://www.skylinerta.com/ipo.php")?.name).toBe("Skyline Financial");
@@ -122,6 +140,13 @@ describe("Registrar map, detectRegistrar, and registrarFromUrl", () => {
     expect(registrarFromUrl("https://ipo.cameoindia.com/")?.name).toBe("Cameo Corporate");
     expect(registrarFromUrl("https://www.purvashare.com/investor-service/ipo-query")?.name).toBe(
       "Purva Sharegistry"
+    );
+    expect(registrarFromUrl("https://www.masserv.com/ipoallotment.asp")?.name).toBe("MAS Services");
+    expect(
+      registrarFromUrl("https://www.integratedregistry.in/RegistrarsToSTA.aspx?OD=1")?.name
+    ).toBe("Integrated Registry Management Services");
+    expect(detectRegistrar("Registrar: Integrated Registry Management Services Pvt Ltd")?.name).toBe(
+      "Integrated Registry Management Services"
     );
 
     // Non-matching host / aggregator URLs / invalid URLs return null
@@ -470,7 +495,7 @@ describe("Registrar merge, ipo_overrides precedence, blocked URLs, and registrar
       id: "Foodlink F&B Holdings",
       published: true,
       registrarName: "KFin Technologies",
-      registrarUrl: "https://kosmic.kfintech.com/ipostatus/"
+      registrarUrl: "https://ipostatus.kfintech.com/"
     };
 
     const canonicalized = canonicalizeOverridesOnLoad([humanKeyOverride]);
@@ -509,7 +534,7 @@ describe("Registrar merge, ipo_overrides precedence, blocked URLs, and registrar
 
     const overridden = applyRegistrarOverrides(directItems, [humanKeyOverride]);
     expect(overridden[0].registrarName).toBe("KFin Technologies");
-    expect(overridden[0].registrarUrl).toBe("https://kosmic.kfintech.com/ipostatus/");
+    expect(overridden[0].registrarUrl).toBe("https://ipostatus.kfintech.com/");
 
     // End-to-end through runSyncPipeline when override key is only the human name
     const store = new InMemoryOverrideStore();
@@ -520,6 +545,7 @@ describe("Registrar merge, ipo_overrides precedence, blocked URLs, and registrar
       store,
       runMode: "catalog",
       nowMs: NOW_MS,
+      registrarOverrides: {},
       log: (line) => logs.push(line),
       fetchSources: async () => [
         {
@@ -550,7 +576,7 @@ describe("Registrar merge, ipo_overrides precedence, blocked URLs, and registrar
     );
     expect(foodlink).toBeDefined();
     expect(foodlink?.registrarName).toBe("KFin Technologies");
-    expect(foodlink?.registrarUrl).toBe("https://kosmic.kfintech.com/ipostatus/");
+    expect(foodlink?.registrarUrl).toBe("https://ipostatus.kfintech.com/");
 
     const regSummary = logs
       .map((line) => {
@@ -583,7 +609,9 @@ describe("registrars/overrides.json file overrides", () => {
       "Skyline Financial",
       "Maashitla Securities",
       "Cameo Corporate",
-      "Purva Sharegistry"
+      "Purva Sharegistry",
+      "MAS Services",
+      "Integrated Registry Management Services"
     ]);
     expect(registrarByName("Link Intime (MUFG)")?.portalUrl).toBe(
       "https://in.mpms.mufg.com/Initial_Offer/public-issues.html"
@@ -694,7 +722,7 @@ describe("registrars/overrides.json file overrides", () => {
     const beatsText = ipos.find((i) => i.companyName.startsWith("Override Beats Text"))!;
     expect(beatsText).toBeDefined();
     expect(beatsText.registrarName).toBe("KFin Technologies");
-    expect(beatsText.registrarUrl).toBe("https://kosmic.kfintech.com/ipostatus/");
+    expect(beatsText.registrarUrl).toBe("https://ipostatus.kfintech.com/");
 
     // 3. Unknown registrar keys are skipped (never write non-map URLs)
     const badOverride = ipos.find((i) => i.companyName === "Bad Override Corp Limited")!;

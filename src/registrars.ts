@@ -17,12 +17,12 @@ export const REGISTRARS: readonly RegistrarEntry[] = [
   {
     name: "KFin Technologies",
     aliases: ["kfin technologies", "kfintech", "kfin", "kosmic.kfintech", "ris.kfintech"],
-    portalUrl: "https://kosmic.kfintech.com/ipostatus/"
+    portalUrl: "https://ipostatus.kfintech.com/"
   },
   {
     name: "Bigshare Services",
     aliases: ["bigshare services", "bigshare", "bigshareonline"],
-    portalUrl: "https://ipo.bigshareonline.com/IPO_Status.html"
+    portalUrl: "https://www.bigshareonline.com/ipo_Allotment.html"
   },
   {
     name: "Skyline Financial",
@@ -44,10 +44,15 @@ export const REGISTRARS: readonly RegistrarEntry[] = [
     aliases: ["purva sharegistry", "purvashare"],
     portalUrl: "https://www.purvashare.com/investor-service/ipo-query"
   },
-  { 
+  {
     name: "MAS Services",
     aliases: ["mas services", "masserv", "mas services limited"],
-   portalUrl: "https://www.masserv.com/opt.asp" 
+    portalUrl: "https://www.masserv.com/ipoallotment.asp"
+  },
+  {
+    name: "Integrated Registry Management Services",
+    aliases: ["integrated registry", "integrated registry management"],
+    portalUrl: "https://www.integratedregistry.in/RegistrarsToSTA.aspx?OD=1"
   }
 ];
 

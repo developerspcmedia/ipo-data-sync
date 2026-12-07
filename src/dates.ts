@@ -656,9 +656,10 @@ export function addWorkingDaysIst(istStartMs: number, workingDays: number): numb
 export const LISTING_PRICE_REFRESH_DAYS = 3;
 
 /**
- * Determines whether an IPO is already listed.
- * If listingDate is present, listed when today (IST) >= listingDate.
- * If listingDate is missing, uses closeDate + 3 working days (IST) and requires today > expectedListing.
+ * Determines whether an IPO is already listed by its listingDate (IST), not by status string.
+ * - If listingDate is present: listed when listingDate is before today (IST), OR listingDate
+ *   is today (IST) at/after 10:00 IST.
+ * - If listingDate is missing: uses closeDate + 3 working days (IST) and requires today > expectedListing.
  */
 export function isIpoListed(
   item: Pick<IpoBundleItem, "closeDate" | "listingDate">,
@@ -667,7 +668,12 @@ export function isIpoListed(
   const today = startOfIstDayMs(nowMs);
   const listingMs = parseFlexibleDateMs(item.listingDate, nowMs);
   if (listingMs !== null) {
-    return today >= listingMs;
+    if (listingMs < today) return true;
+    if (listingMs === today) {
+      const parts = toIstParts(nowMs);
+      return parts.hour >= 10;
+    }
+    return false;
   }
   const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
   if (closeMs !== null) {

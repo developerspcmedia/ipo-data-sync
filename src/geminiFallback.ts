@@ -184,8 +184,10 @@ export class GeminiFallbackExtractor {
     const candidates: RawIpoRecord[] = parsed.data.items.map((item) => {
       const rawLow = item.priceLow ?? undefined;
       const rawHigh = item.priceHigh ?? undefined;
-      const priceLow =
-        rawLow !== undefined && rawHigh !== undefined && rawLow === rawHigh ? undefined : rawLow;
+      const hasRealBand =
+        rawLow !== undefined && rawHigh !== undefined && rawLow > 0 && rawHigh > rawLow;
+      const priceLow = hasRealBand ? rawLow : undefined;
+      const priceHigh = hasRealBand ? rawHigh : rawHigh ?? (rawLow && rawLow > 0 ? rawLow : undefined);
       return {
         companyName: cleanCompanyName(item.companyName),
         boardType: item.boardType ?? detectBoardType(item.companyName, "", defaultBoardType),
@@ -197,7 +199,7 @@ export class GeminiFallbackExtractor {
         allotmentDate: normalizeDateString(item.allotmentDate ?? undefined, nowMs),
         listingDate: normalizeDateString(item.listingDate ?? undefined, nowMs),
         priceLow,
-        priceHigh: rawHigh,
+        priceHigh,
         lotSize: item.lotSize ?? undefined,
         issueSizeCr: item.issueSizeCr ?? undefined,
         registrarName: item.registrarName?.trim() || undefined

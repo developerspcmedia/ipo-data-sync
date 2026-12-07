@@ -95,6 +95,12 @@ export interface IpoOverrideRecord {
   published?: boolean;
   registrarName?: string;
   registrarUrl?: string;
+  pricing?: {
+    priceLow?: number;
+    priceHigh?: number;
+  };
+  priceLow?: number;
+  priceHigh?: number;
 }
 
 export interface DroppedByReason {
@@ -361,6 +367,14 @@ export interface BandRestoredNotice {
   companyName: string;
   wrongBand: string;
   restoredBand: string;
+}
+
+export interface OverridePriceAppliedNotice {
+  id: string;
+  companyName: string;
+  priceLow: number;
+  priceHigh: number;
+  overrideId?: string;
 }
 
 export interface SubscriptionDebugRow {

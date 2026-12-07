@@ -376,6 +376,19 @@ describe("NSE host configuration, per-host cookie jar, cross-host redirect & blo
       if (url.includes("ipowatch.in/upcoming-ipo-list/")) {
         return makeResponse(200, ipoWatchHtml, { "content-type": "text/html" });
       }
+      if (url.includes("ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/")) {
+        return makeResponse(
+          200,
+          `
+            <table><thead><tr><th>IPO</th><th>GMP</th></tr></thead><tbody><tr><td>Ignored</td><td>10</td></tr></tbody></table>
+            <table>
+              <thead><tr><th>Company</th><th>List Date</th><th>Issue Price</th><th>List Price</th></tr></thead>
+              <tbody><tr><td>Foodlink F&amp;B Holdings</td><td>03 Dec 2026</td><td>₹191</td><td>₹192</td></tr></tbody>
+            </table>
+          `,
+          { "content-type": "text/html" }
+        );
+      }
       return makeResponse(404, "not found");
     });
 
@@ -434,14 +447,15 @@ describe("NSE host configuration, per-host cookie jar, cross-host redirect & blo
     expect(summary.sourcesOk).toEqual([
       "investorgain_catalog",
       "investorgain_subscription",
+      "ipowatch_listed",
       "ipowatch_upcoming"
     ]);
     expect(summary.sourcesFailed).toEqual([]);
     expect(summary.sourceErrors.nse_current).toBe("blocked (HTTP 403)");
     expect(summary.sourceErrors.nse_subscription).toBe("blocked (HTTP 403)");
-    expect(store.bundle?.ipos).toHaveLength(1);
-    expect(store.bundle?.ipos[0].companyName).toBe("Alpha Tech");
-    expect(store.bundle?.ipos[0].totalSubX).toBe(2.5);
+    const alpha = store.bundle?.ipos.find((i) => i.companyName === "Alpha Tech");
+    expect(alpha).toBeDefined();
+    expect(alpha?.totalSubX).toBe(2.5);
   });
 
   it("emits ONE nse_blocked event on HTTP 429 on first API call and skips subsequent NSE requests", async () => {

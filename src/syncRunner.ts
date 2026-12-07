@@ -11,6 +11,7 @@ import {
 } from "./dates.js";
 import type { SyncStore } from "./firestore.js";
 import {
+  applyPriceOverridesWithStats,
   applyRegistrarOverridesWithStats,
   assertNoDuplicatesBeforeWrite,
   canonicalizeOverridesOnLoad,
@@ -419,11 +420,23 @@ export async function runSyncPipeline(
       const hasCurrentReal = item.priceLow > 0 && item.priceHigh > item.priceLow;
       return !hasCurrentReal && lastRealPriceLow > 0 && lastRealPriceHigh > lastRealPriceLow;
     });
+    const previewPriceOverride = applyPriceOverridesWithStats(baseList, overrides);
+    const hasOverridePriceChange = previewPriceOverride.items.some((next, idx) => {
+      const prev = baseList[idx];
+      return (
+        next.priceLow !== prev.priceLow ||
+        next.priceHigh !== prev.priceHigh ||
+        Boolean(next.priceBandIncomplete) !== Boolean(prev.priceBandIncomplete) ||
+        (next.lastRealPriceLow ?? 0) !== (prev.lastRealPriceLow ?? 0) ||
+        (next.lastRealPriceHigh ?? 0) !== (prev.lastRealPriceHigh ?? 0)
+      );
+    });
     const needsCleanupWrite =
       existingHadLegacyGmpFields ||
       baseCleanup.junkPurged > 0 ||
       baseCleanup.duplicatesMerged > 0 ||
-      hasRestorablePriceBand;
+      hasRestorablePriceBand ||
+      hasOverridePriceChange;
 
     if (existingBundle && needsCleanupWrite && baseList.length > 0) {
       log(
@@ -434,14 +447,27 @@ export async function runSyncPipeline(
         })
       );
       const cleanupRestored: BandRestoredNotice[] = [];
-      const cleanedIpos = finalizePriceBandsForWrite(baseList, (notice) =>
+      const cleanedBands = finalizePriceBandsForWrite(baseList, (notice) =>
         cleanupRestored.push(notice)
       );
+      const cleanupPriceOverrides = applyPriceOverridesWithStats(cleanedBands, overrides);
+      const cleanedIpos = cleanupPriceOverrides.items;
       for (const restored of cleanupRestored) {
         log(
           JSON.stringify({
             event: "bandRestoredFromHistory",
             ...restored
+          })
+        );
+      }
+      for (const applied of cleanupPriceOverrides.applied) {
+        log(
+          JSON.stringify({
+            event: "overridePriceApplied",
+            id: applied.id,
+            companyName: applied.companyName,
+            priceLow: applied.priceLow,
+            priceHigh: applied.priceHigh
           })
         );
       }
@@ -705,10 +731,15 @@ export async function runSyncPipeline(
         maxIposListed
       );
   // Final write step ONLY: strip any legacy GMP fields, restore/normalize price bands,
-  // and enforce registrar invariants (with registrars/overrides.json and ipo_overrides always winning)
+  // apply published admin price overrides (ipo_overrides), and enforce registrar invariants
+  // (with registrars/overrides.json and ipo_overrides always winning)
   const finalizeBandRestored: BandRestoredNotice[] = [];
+  const finalizedBands = finalizePriceBandsForWrite(mergeResult.ipos, (notice) =>
+    finalizeBandRestored.push(notice)
+  );
+  const priceOverrideResult = applyPriceOverridesWithStats(finalizedBands, overrides);
   const registrarResult = applyRegistrarOverridesWithStats(
-    finalizePriceBandsForWrite(mergeResult.ipos, (notice) => finalizeBandRestored.push(notice)),
+    priceOverrideResult.items,
     overrides,
     fileRegistrarOverrides
   );
@@ -805,6 +836,19 @@ export async function runSyncPipeline(
       JSON.stringify({
         event: "bandRestoredFromHistory",
         ...restored
+      })
+    );
+  }
+
+  // Log explicit overridePriceApplied events for published ipo_overrides price bands applied this run
+  for (const applied of priceOverrideResult.applied) {
+    log(
+      JSON.stringify({
+        event: "overridePriceApplied",
+        id: applied.id,
+        companyName: applied.companyName,
+        priceLow: applied.priceLow,
+        priceHigh: applied.priceHigh
       })
     );
   }
@@ -958,6 +1002,15 @@ export async function runSyncPipeline(
       event: "carriedByListingWindow",
       count: mergeResult.carriedByListingWindow.length,
       ids: mergeResult.carriedByListingWindow
+    })
+  );
+
+  // ONE listedFromIpowatch event per run: ids of recently listed IPOs restored/sourced from IPOWatch listed table
+  log(
+    JSON.stringify({
+      event: "listedFromIpowatch",
+      count: mergeResult.listedFromIpowatch.length,
+      ids: mergeResult.listedFromIpowatch
     })
   );
 

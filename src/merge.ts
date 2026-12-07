@@ -50,6 +50,7 @@ import type {
   MergeConflict,
   NseSetRejectedNotice,
   NseSubscriptionSnapshot,
+  OverridePriceAppliedNotice,
   PriceBandIncompleteNotice,
   RawIpoRecord,
   RawSubscriptionRecord,
@@ -2884,14 +2885,21 @@ interface OverrideLookup {
   publishedList: IpoOverrideRecord[];
 }
 
-function buildOverrideLookup(overrides: readonly IpoOverrideRecord[]): OverrideLookup {
+function buildOverrideLookup(
+  overrides: readonly IpoOverrideRecord[],
+  options: { requireExplicitPublished?: boolean } = {}
+): OverrideLookup {
   const byExactId = new Map<string, IpoOverrideRecord>();
   const byCanonicalKey = new Map<string, IpoOverrideRecord>();
   const byCompactCanonicalKey = new Map<string, IpoOverrideRecord>();
   const publishedList: IpoOverrideRecord[] = [];
 
   for (const ov of canonicalizeOverridesOnLoad(overrides)) {
-    if (ov.published === false) continue;
+    if (options.requireExplicitPublished) {
+      if (ov.published !== true) continue;
+    } else if (ov.published === false) {
+      continue;
+    }
     publishedList.push(ov);
 
     const exactIds = [ov.targetIpoId, ov.id];
@@ -2902,7 +2910,15 @@ function buildOverrideLookup(overrides: readonly IpoOverrideRecord[]): OverrideL
       }
     }
 
-    const nameKeys = [ov.canonicalKey, ov.companyName, ov.normalizedKey, ov.targetIpoId, ov.id];
+    const nameKeys = [
+      ov.canonicalKey,
+      ov.companyName,
+      ov.normalizedKey,
+      ov.targetIpoId?.replace(/-(?:mainboard|sme)$/i, ""),
+      ov.id?.replace(/-(?:mainboard|sme)$/i, ""),
+      ov.targetIpoId,
+      ov.id
+    ];
     for (const rawKey of nameKeys) {
       const trimmed = rawKey?.trim();
       if (!trimmed) continue;
@@ -3041,6 +3057,113 @@ export function applyRegistrarOverrides(
   fileOverrides?: LoadedRegistrarOverrides
 ): IpoBundleItem[] {
   return applyRegistrarOverridesWithStats(items, overrides, fileOverrides).items;
+}
+
+function parsePositiveOverridePrice(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? raw : undefined;
+  }
+  if (typeof raw === "string") {
+    const cleaned = raw.replace(/[₹,\s]/g, "").trim();
+    if (!cleaned) return undefined;
+    const parsed = Number.parseFloat(cleaned);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+export interface ApplyPriceOverridesResult {
+  items: IpoBundleItem[];
+  applied: OverridePriceAppliedNotice[];
+}
+
+/**
+ * Applies published admin price band overrides (`ipo_overrides` with `published == true`
+ * and `pricing.priceLow` / `pricing.priceHigh`) to the selected IPO list:
+ * - Both `priceLow` and `priceHigh` set: sets both, clears `priceBandIncomplete`, sets
+ *   `lastRealPriceLow`/`lastRealPriceHigh`, and records `overridePriceApplied`.
+ * - Only `priceLow` set: sets `priceLow`, keeps stored `priceHigh`, and clears
+ *   `priceBandIncomplete` / updates `lastRealPriceLow`/`lastRealPriceHigh` when `priceHigh > priceLow`.
+ */
+export function applyPriceOverridesWithStats(
+  items: IpoBundleItem[],
+  overrides: readonly IpoOverrideRecord[] = []
+): ApplyPriceOverridesResult {
+  const pricingOverrides = overrides.filter((ov) => {
+    if (ov.published !== true) return false;
+    const low = parsePositiveOverridePrice(ov.pricing?.priceLow ?? ov.priceLow);
+    const high = parsePositiveOverridePrice(ov.pricing?.priceHigh ?? ov.priceHigh);
+    return low !== undefined || high !== undefined;
+  });
+
+  if (pricingOverrides.length === 0) {
+    return { items, applied: [] };
+  }
+
+  const lookup = buildOverrideLookup(pricingOverrides, { requireExplicitPublished: true });
+  const applied: OverridePriceAppliedNotice[] = [];
+
+  const updated = items.map((item) => {
+    const matched = findMatchingOverride(item, lookup);
+    if (!matched) return item;
+
+    const ovLow = parsePositiveOverridePrice(matched.pricing?.priceLow ?? matched.priceLow);
+    const ovHigh = parsePositiveOverridePrice(matched.pricing?.priceHigh ?? matched.priceHigh);
+
+    if (ovLow !== undefined && ovHigh !== undefined) {
+      if (ovHigh < ovLow) return item;
+      const next: IpoBundleItem = {
+        ...item,
+        priceLow: ovLow,
+        priceHigh: ovHigh,
+        lastRealPriceLow: ovLow,
+        lastRealPriceHigh: ovHigh
+      };
+      delete next.priceBandIncomplete;
+      applied.push({
+        id: next.id,
+        companyName: next.companyName,
+        priceLow: ovLow,
+        priceHigh: ovHigh,
+        overrideId: matched.id
+      });
+      return next;
+    }
+
+    if (ovLow !== undefined && ovHigh === undefined) {
+      const effectiveHigh = item.priceHigh > 0 ? item.priceHigh : ovLow;
+      if (effectiveHigh < ovLow) return item;
+      const next: IpoBundleItem = {
+        ...item,
+        priceLow: ovLow,
+        priceHigh: effectiveHigh
+      };
+      if (effectiveHigh > ovLow) {
+        next.lastRealPriceLow = ovLow;
+        next.lastRealPriceHigh = effectiveHigh;
+        delete next.priceBandIncomplete;
+      }
+      applied.push({
+        id: next.id,
+        companyName: next.companyName,
+        priceLow: ovLow,
+        priceHigh: effectiveHigh,
+        overrideId: matched.id
+      });
+      return next;
+    }
+
+    return item;
+  });
+
+  return { items: updated, applied };
+}
+
+export function applyPriceOverrides(
+  items: IpoBundleItem[],
+  overrides: readonly IpoOverrideRecord[] = []
+): IpoBundleItem[] {
+  return applyPriceOverridesWithStats(items, overrides).items;
 }
 
 function deduplicateBundleItems(
@@ -3526,11 +3649,13 @@ export function patchCatalogWithIncrementalUpdates(
   boardTypeConflicts: BoardTypeConflict[];
   priceBandIncomplete: PriceBandIncompleteNotice[];
   bandRestoredFromHistory: BandRestoredNotice[];
+  overridePriceApplied: OverridePriceAppliedNotice[];
   subscriptionInconsistencies: SubscriptionInconsistencyNotice[];
   nseSetsRejected: NseSetRejectedNotice[];
   subscriptionKeptStored: SubscriptionKeptStoredNotice[];
   subscriptionNseIgnored: SubscriptionNseIgnoredNotice[];
   carriedByListingWindow: string[];
+  listedFromIpowatch: string[];
   subscriptionRowsMatched: number;
   duplicatesMerged: number;
 } {
@@ -3658,11 +3783,13 @@ export function patchCatalogWithIncrementalUpdates(
     boardTypeConflicts: [],
     priceBandIncomplete: [],
     bandRestoredFromHistory: [],
+    overridePriceApplied: [],
     subscriptionInconsistencies,
     nseSetsRejected,
     subscriptionKeptStored,
     subscriptionNseIgnored,
     carriedByListingWindow: [],
+    listedFromIpowatch: [],
     subscriptionRowsMatched,
     duplicatesMerged
   };
@@ -3866,11 +3993,13 @@ export function mergeIpoCatalogWithStats(
   boardTypeConflicts: BoardTypeConflict[];
   priceBandIncomplete: PriceBandIncompleteNotice[];
   bandRestoredFromHistory: BandRestoredNotice[];
+  overridePriceApplied: OverridePriceAppliedNotice[];
   subscriptionInconsistencies: SubscriptionInconsistencyNotice[];
   nseSetsRejected: NseSetRejectedNotice[];
   subscriptionKeptStored: SubscriptionKeptStoredNotice[];
   subscriptionNseIgnored: SubscriptionNseIgnoredNotice[];
   carriedByListingWindow: string[];
+  listedFromIpowatch: string[];
   subscriptionRowsMatched: number;
   duplicatesMerged: number;
 } {
@@ -4114,7 +4243,7 @@ export function mergeIpoCatalogWithStats(
       resolvedLot,
       resolvedPrice?.high
     );
-    const resolvedBoardType = boardResolution.boardType;
+    let resolvedBoardType = boardResolution.boardType;
 
     // 3) Match existing stored item (prefer investorgainId, then exact name+boardType, fallback to name-only)
     const groupIgId = group.records
@@ -4144,10 +4273,23 @@ export function mergeIpoCatalogWithStats(
         )
       );
 
-    // Per-field fallback from existing item is allowed ONLY if lastSeenAtMs is within 24 hours
-    const freshExisting = canMergeFromExisting(matchedExisting, nowMs)
-      ? matchedExisting
-      : undefined;
+    // If all incoming records only have weak_hint boardType confidence (e.g., ipowatch_listed),
+    // preserve the stored boardType so a previously known SME IPO is not flipped to MAINBOARD.
+    if (
+      matchedExisting &&
+      group.records.length > 0 &&
+      group.records.every((r) => (r.boardTypeConfidence ?? "weak_hint") === "weak_hint")
+    ) {
+      resolvedBoardType = matchedExisting.boardType;
+    }
+
+    // Per-field fallback from existing item is allowed if lastSeenAtMs is within 24 hours,
+    // OR if the stored item is a listed IPO within the 14-day window being refreshed by a listed source.
+    const freshExisting =
+      matchedExisting &&
+      (canMergeFromExisting(matchedExisting, nowMs) || isIpoListed(matchedExisting, nowMs))
+        ? matchedExisting
+        : undefined;
 
     const baseName =
       group.records.length > 0
@@ -4565,10 +4707,19 @@ export function mergeIpoCatalogWithStats(
     maxIposListed
   );
 
-  const selectedIpos = applyRegistrarOverrides(selection.ipos, overrides);
+  const priceOverrideResult = applyPriceOverridesWithStats(selection.ipos, overrides);
+  const selectedIpos = applyRegistrarOverrides(priceOverrideResult.items, overrides);
   const carriedByListingWindow = selectedIpos
     .filter((item) => rawCarriedByListingWindowIds.has(item.id))
     .map((item) => item.id);
+  const hasIncomingIpoWatchListed = newIpoRecords.some(
+    (r) => sanitizeSourceName(r.source) === "ipowatch_listed"
+  );
+  const listedFromIpowatch = hasIncomingIpoWatchListed
+    ? selectedIpos
+        .filter((item) => isIpoListed(item, nowMs) && item.sources.includes("ipowatch_listed"))
+        .map((item) => item.id)
+    : [];
 
   // Compute source breakdown: newlySelected vs carriedOverUnchanged vs updated vs dropped
   let newlySelected = 0;
@@ -4607,11 +4758,13 @@ export function mergeIpoCatalogWithStats(
     boardTypeConflicts,
     priceBandIncomplete,
     bandRestoredFromHistory,
+    overridePriceApplied: priceOverrideResult.applied,
     subscriptionInconsistencies,
     nseSetsRejected,
     subscriptionKeptStored,
     subscriptionNseIgnored,
     carriedByListingWindow,
+    listedFromIpowatch,
     subscriptionRowsMatched,
     duplicatesMerged
   };

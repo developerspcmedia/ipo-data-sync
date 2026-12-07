@@ -3181,7 +3181,7 @@ describe("Board type trust, real price band, total issue size, and stale-value c
     });
   });
 
-  it("fetchAllEnabledSources skips disabled sources and never fetches ipowatch_gmp", async () => {
+  it("fetchAllEnabledSources skips disabled sources, includes ipowatch_listed, and never emits ipowatch_gmp", async () => {
     const fetchedUrls: string[] = [];
     const stubClient = {
       fetchText: async (url: string) => {
@@ -3204,7 +3204,7 @@ describe("Board type trust, real price band, total issue size, and stale-value c
 
     const sourceNames = results.map((r) => r.sourceName);
     expect(sourceNames).not.toContain("ipowatch_gmp");
-    expect(sourceNames).not.toContain("ipowatch_listed");
+    expect(sourceNames).toContain("ipowatch_listed");
     expect(sourceNames).not.toContain("investorgain_gmp");
     expect(sourceNames).not.toContain("investorgain_listed");
     expect(sourceNames).not.toContain("investorgain_prev_month");
@@ -3212,7 +3212,9 @@ describe("Board type trust, real price band, total issue size, and stale-value c
     expect(sourceNames).toContain("investorgain_catalog");
     expect(sourceNames).toContain("ipowatch_upcoming");
     expect(sourceNames).toContain("investorgain_subscription");
-    expect(fetchedUrls.some((u) => u.includes("grey-market-premium"))).toBe(false);
+    expect(
+      fetchedUrls.some((u) => u === "https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/")
+    ).toBe(true);
     expect(fetchedUrls.some((u) => u.includes("webnodejs.investorgain.com"))).toBe(false);
     expect(fetchedUrls.some((u) => u.includes("ipo-upcoming"))).toBe(false);
   });

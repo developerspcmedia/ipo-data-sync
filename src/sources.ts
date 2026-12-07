@@ -11,6 +11,7 @@ import {
   parseInvestorGainCatalogHtml,
   parseInvestorGainDetailDailySubscriptionHtml,
   parseInvestorGainSubscriptionHtmlWithDebug,
+  parseIpoWatchListedHtml,
   parseIpoWatchUpcomingHtml
 } from "./parsers/htmlTables.js";
 import {
@@ -49,6 +50,8 @@ export interface SyncPhases {
 }
 
 export const IPOWATCH_UPCOMING_URL = "https://ipowatch.in/upcoming-ipo-list/";
+export const IPOWATCH_LISTED_URL =
+  "https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/";
 export const IPOWATCH_UPCOMING_TIMEOUT_MS = 15_000;
 export const IPOWATCH_UPCOMING_MAX_RETRIES = 1;
 export const INVESTORGAIN_BASE_URL = "https://www.investorgain.com";
@@ -176,6 +179,55 @@ function buildIpoWatchUpcomingTask(
         ipoRecords: validIpos,
         subscriptionRecords: validSubs,
         usedGeminiFallback
+      };
+    }
+  };
+}
+
+function buildIpoWatchListedTask(client: PoliteHttpClient, nowMs: number): SourceTask {
+  const sourceName = "ipowatch_listed";
+  return {
+    sourceName,
+    kind: "catalog",
+    run: async (): Promise<SourceFetchResult> => {
+      const res = await client.fetchText(IPOWATCH_LISTED_URL, {
+        timeoutMs: IPOWATCH_UPCOMING_TIMEOUT_MS,
+        maxRetries: IPOWATCH_UPCOMING_MAX_RETRIES
+      });
+      if (!res.ok || !res.body.trim()) {
+        return {
+          sourceName,
+          kind: "catalog",
+          ok: false,
+          httpStatus: res.status,
+          ipoRecords: [],
+          subscriptionRecords: [],
+          error: res.error ?? `Empty response (HTTP ${res.status})`
+        };
+      }
+
+      const parsed = parseIpoWatchListedHtml(res.body, sourceName, nowMs);
+      const validIpos = filterValidIpoRecords(parsed.ipoRecords, nowMs).valid;
+
+      if (validIpos.length === 0) {
+        return {
+          sourceName,
+          kind: "catalog",
+          ok: false,
+          httpStatus: res.status,
+          ipoRecords: [],
+          subscriptionRecords: [],
+          error: "Parsed 0 valid listed IPO rows"
+        };
+      }
+
+      return {
+        sourceName,
+        kind: "catalog",
+        ok: true,
+        httpStatus: res.status,
+        ipoRecords: validIpos,
+        subscriptionRecords: []
       };
     }
   };
@@ -759,12 +811,13 @@ export async function fetchAllEnabledSources(
 
   if (phases.runCatalog) {
     // Always-failing sources are disabled and listed once under DISABLED_SOURCES.
-    // IPOWatch GMP source is removed completely.
     tasks.push(
       // InvestorGain page 331 read strictly for dates, lot, price, issue size, and official listing price (GMP column ignored)
       buildInvestorGainCatalogHtmlTask(client, gemini, nowMs, log),
       // IPOWatch upcoming (Table 0 Mainboard + Table 1 SME)
       buildIpoWatchUpcomingTask(client, gemini, nowMs),
+      // IPOWatch listed IPOs (Table 1 only: Company, List Date, Issue Price, List Price; no GMP)
+      buildIpoWatchListedTask(client, nowMs),
       // NSE current (after warmup with Referer .../all-upcoming-issues-ipo)
       buildNseTask(client, "nse_current", "catalog", NSE_CURRENT_PATH, nowMs, log)
     );

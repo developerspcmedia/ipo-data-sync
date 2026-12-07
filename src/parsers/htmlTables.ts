@@ -561,6 +561,172 @@ export function parseIpoWatchUpcomingHtml(
   return { ipoRecords, subscriptionRecords };
 }
 
+function parseSingleListedPrice(raw: string): number | undefined {
+  const cleaned = raw
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/₹|Rs\.?/gi, " ")
+    .replace(/,/g, "")
+    .trim();
+  if (!cleaned || /^([\-–—]+|na|n\/a|tba|nil|none)$/i.test(cleaned)) {
+    return undefined;
+  }
+  const match = cleaned.match(/(\d+(?:\.\d+)?)/);
+  if (!match) return undefined;
+  const val = Number.parseFloat(match[1]);
+  return Number.isFinite(val) && val > 0 ? val : undefined;
+}
+
+/**
+ * IPOWatch Listed IPOs table (table index 1) from:
+ *   https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/
+ * Columns read: ONLY Company | List Date | Issue Price | List Price.
+ * Completely ignores table index 0 and all GMP / gain / return columns.
+ * Keeps every listing within the last 14 days (IST).
+ */
+export function parseIpoWatchListedHtml(
+  html: string,
+  sourceName: string = "ipowatch_listed",
+  nowMs: number = Date.now()
+): { ipoRecords: RawIpoRecord[]; subscriptionRecords: RawSubscriptionRecord[] } {
+  if (!html.trim()) return { ipoRecords: [], subscriptionRecords: [] };
+  const $ = cheerio.load(html);
+
+  const $table = $("table").eq(1);
+  if ($table.length === 0) {
+    return { ipoRecords: [], subscriptionRecords: [] };
+  }
+
+  const structure = extractTableStructure($, $table);
+  if (!structure) {
+    return { ipoRecords: [], subscriptionRecords: [] };
+  }
+
+  const { headers, bodyRows } = structure;
+  const normHeaders = headers.map(normalizeHeader);
+
+  const colCompany = normHeaders.findIndex(
+    (h) =>
+      !h.includes("gmp") &&
+      (h.includes("company") || h === "ipo" || h === "ipo name" || h === "name")
+  );
+  const colListDate = normHeaders.findIndex(
+    (h) =>
+      h.includes("list date") ||
+      h.includes("listing date") ||
+      h.includes("listed on") ||
+      h === "date"
+  );
+  const colIssuePrice = normHeaders.findIndex(
+    (h) =>
+      !h.includes("gmp") &&
+      !h.includes("list") &&
+      !h.includes("est") &&
+      (h.includes("issue price") || h.includes("ipo price") || h === "price" || h.includes("price"))
+  );
+  const colListPrice = normHeaders.findIndex(
+    (h) =>
+      !h.includes("gmp") &&
+      !h.includes("gain") &&
+      (h.includes("list price") ||
+        h.includes("listing price") ||
+        h.includes("listed price") ||
+        h.includes("listed at") ||
+        h === "listing")
+  );
+
+  if (colCompany === -1 || colListDate === -1) {
+    return { ipoRecords: [], subscriptionRecords: [] };
+  }
+
+  const todayIst = startOfIstDayMs(nowMs);
+  const ipoRecords: RawIpoRecord[] = [];
+
+  for (const rowEl of bodyRows) {
+    const cells = $(rowEl).find("td").toArray();
+    if (cells.length < 2 || colCompany >= cells.length || colListDate >= cells.length) continue;
+
+    const rawName = $(cells[colCompany]).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    if (!rawName || normalizeHeader(rawName) === "company" || normalizeHeader(rawName) === "ipo") {
+      continue;
+    }
+    const strippedBadgeName = rawName
+      .replace(/\s*\((?:NSE\s+SME|BSE\s+SME|SME|IPO|Mainboard)\)\s*$/i, "")
+      .replace(/\s+(?:NSE\s+SME|BSE\s+SME|SME|IPO|Mainboard)\s*$/i, "")
+      .trim();
+    const companyName = cleanCompanyName(strippedBadgeName || rawName);
+    if (isPlaceholderCompanyName(companyName) || isWithdrawnOrCancelled(rawName)) {
+      continue;
+    }
+
+    const listDateCell = $(cells[colListDate])
+      .text()
+      .replace(/\u00a0/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const listDateMs = parseFlexibleDateMs(listDateCell, nowMs);
+    const listingDate = normalizeDateString(listDateCell, nowMs);
+    if (listDateMs === null || !listingDate) continue;
+
+    const daysSinceListing = Math.round((todayIst - listDateMs) / DAY_MS);
+    if (daysSinceListing < 0 || daysSinceListing > RECENT_LISTING_FILTER_DAYS) {
+      continue;
+    }
+
+    let priceLow: number | undefined;
+    let priceHigh: number | undefined;
+    if (colIssuePrice !== -1 && colIssuePrice < cells.length) {
+      const issuePriceCell = $(cells[colIssuePrice])
+        .text()
+        .replace(/\u00a0/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const parsedBand = parsePriceBand(issuePriceCell);
+      if (
+        parsedBand.priceLow !== undefined &&
+        parsedBand.priceHigh !== undefined &&
+        parsedBand.priceHigh > parsedBand.priceLow
+      ) {
+        priceLow = parsedBand.priceLow;
+        priceHigh = parsedBand.priceHigh;
+      } else {
+        // Single issue price fills priceHigh only (never sets priceLow = priceHigh)
+        priceHigh = parseSingleListedPrice(issuePriceCell) ?? parsedBand.priceHigh;
+      }
+    }
+
+    let listingPrice: number | undefined;
+    if (colListPrice !== -1 && colListPrice < cells.length) {
+      const listPriceCell = $(cells[colListPrice])
+        .text()
+        .replace(/\u00a0/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      listingPrice = parseSingleListedPrice(listPriceCell);
+    }
+
+    const explicitBoard = detectExplicitBoardType(rawName);
+    const smeExchange = detectSmeExchange(rawName);
+    const boardType: BoardType = explicitBoard ?? "MAINBOARD";
+    const boardTypeConfidence: BoardTypeConfidence = explicitBoard ? "explicit" : "weak_hint";
+
+    ipoRecords.push({
+      companyName,
+      boardType,
+      ...(smeExchange ? { smeExchange } : {}),
+      boardTypeConfidence,
+      source: sourceName,
+      isAuthoritative: false,
+      statusHint: "CLOSED",
+      listingDate,
+      ...(priceLow !== undefined ? { priceLow } : {}),
+      ...(priceHigh !== undefined ? { priceHigh } : {}),
+      ...(listingPrice !== undefined ? { listingPrice } : {})
+    });
+  }
+
+  return { ipoRecords, subscriptionRecords: [] };
+}
+
 /**
  * InvestorGain Catalog HTML table (report 331):
  *   https://www.investorgain.com/report/live-ipo-gmp/331/

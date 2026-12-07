@@ -90,10 +90,23 @@ export class FirebaseAdminStore implements SyncStore {
     const snap = await this.db.collection(OVERRIDES_COLLECTION).get();
     if (snap.empty) return [];
 
+    const parsePositiveNumber = (raw: unknown): number | undefined => {
+      if (typeof raw === "number") {
+        return Number.isFinite(raw) && raw > 0 ? raw : undefined;
+      }
+      if (typeof raw === "string") {
+        const cleaned = raw.replace(/[₹,\s]/g, "").trim();
+        if (!cleaned) return undefined;
+        const parsed = Number.parseFloat(cleaned);
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+      }
+      return undefined;
+    };
+
     const overrides: IpoOverrideRecord[] = [];
     for (const doc of snap.docs) {
       const data = doc.data();
-      if (!data || data.published === false) continue;
+      if (!data || data.published !== true) continue;
 
       const registrarMap =
         data.registrar && typeof data.registrar === "object"
@@ -113,16 +126,41 @@ export class FirebaseAdminStore implements SyncStore {
             : "";
       const registrarName = registrarNameRaw.trim();
       const registrarUrl = registrarUrlRaw.trim();
-      if (!registrarName && !registrarUrl) continue;
+
+      const pricingMap =
+        data.pricing && typeof data.pricing === "object"
+          ? (data.pricing as Record<string, unknown>)
+          : undefined;
+      const priceLow =
+        parsePositiveNumber(pricingMap?.priceLow) ??
+        parsePositiveNumber(data["pricing.priceLow"]) ??
+        parsePositiveNumber(data.priceLow);
+      const priceHigh =
+        parsePositiveNumber(pricingMap?.priceHigh) ??
+        parsePositiveNumber(data["pricing.priceHigh"]) ??
+        parsePositiveNumber(data.priceHigh);
+      const hasPricing = priceLow !== undefined || priceHigh !== undefined;
+
+      if (!registrarName && !registrarUrl && !hasPricing) continue;
 
       const targetIpoId =
-        typeof data.targetIpoId === "string" ? data.targetIpoId.trim() || undefined : undefined;
+        typeof data.targetIpoId === "string"
+          ? data.targetIpoId.trim() || undefined
+          : typeof data.ipoId === "string"
+            ? data.ipoId.trim() || undefined
+            : undefined;
       const normalizedKey =
         typeof data.normalizedKey === "string" ? data.normalizedKey.trim() || undefined : undefined;
       const companyName =
-        typeof data.companyName === "string" ? data.companyName.trim() || undefined : undefined;
+        typeof data.companyName === "string"
+          ? data.companyName.trim() || undefined
+          : typeof data.name === "string"
+            ? data.name.trim() || undefined
+            : undefined;
       const rawKeyForCanonical = companyName || normalizedKey || targetIpoId || doc.id;
-      const canonicalKey = canonicalComparisonName(rawKeyForCanonical) || undefined;
+      const canonicalKey =
+        canonicalComparisonName(rawKeyForCanonical.replace(/-(?:mainboard|sme)$/i, "")) ||
+        undefined;
 
       overrides.push({
         id: doc.id,
@@ -130,9 +168,19 @@ export class FirebaseAdminStore implements SyncStore {
         ...(targetIpoId ? { targetIpoId } : {}),
         ...(normalizedKey ? { normalizedKey } : {}),
         ...(companyName ? { companyName } : {}),
-        published: data.published !== false,
+        published: true,
         ...(registrarName ? { registrarName } : {}),
-        ...(registrarUrl ? { registrarUrl } : {})
+        ...(registrarUrl ? { registrarUrl } : {}),
+        ...(hasPricing
+          ? {
+              pricing: {
+                ...(priceLow !== undefined ? { priceLow } : {}),
+                ...(priceHigh !== undefined ? { priceHigh } : {})
+              },
+              ...(priceLow !== undefined ? { priceLow } : {}),
+              ...(priceHigh !== undefined ? { priceHigh } : {})
+            }
+          : {})
       });
     }
     return overrides;

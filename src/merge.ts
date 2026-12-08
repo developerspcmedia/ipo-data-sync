@@ -35,6 +35,7 @@ import {
   type LoadedRegistrarOverrides,
   type RegistrarEntry
 } from "./registrars.js";
+import { sanitizeSebiDocumentUrl } from "./sebiDocuments.js";
 import type {
   BandRestoredNotice,
   BoardType,
@@ -1087,7 +1088,12 @@ function createEmptyItem(
     registrarName: "",
     registrarUrl: "",
     sources: [],
-    lastSeenAtMs: nowMs
+    lastSeenAtMs: nowMs,
+    drhpUrl: "",
+    rhpUrl: "",
+    prospectusUrl: "",
+    documentsSource: "",
+    documentsUpdatedAtMs: null
   };
 }
 
@@ -2793,6 +2799,29 @@ export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleIt
     ).sort(),
     lastSeenAtMs: Math.max(primary.lastSeenAtMs ?? 0, secondary.lastSeenAtMs ?? 0) || undefined
   });
+  if (merged.boardType === "MAINBOARD") {
+    const mergedDrhp =
+      sanitizeSebiDocumentUrl(primary.drhpUrl) || sanitizeSebiDocumentUrl(secondary.drhpUrl);
+    const mergedRhp =
+      sanitizeSebiDocumentUrl(primary.rhpUrl) || sanitizeSebiDocumentUrl(secondary.rhpUrl);
+    const mergedProspectus =
+      sanitizeSebiDocumentUrl(primary.prospectusUrl) ||
+      sanitizeSebiDocumentUrl(secondary.prospectusUrl);
+    const hasAnyDoc = Boolean(mergedDrhp || mergedRhp || mergedProspectus);
+    const mergedDocsUpdatedAt =
+      Math.max(primary.documentsUpdatedAtMs ?? 0, secondary.documentsUpdatedAtMs ?? 0) || null;
+    merged.drhpUrl = mergedDrhp;
+    merged.rhpUrl = mergedRhp;
+    merged.prospectusUrl = mergedProspectus;
+    merged.documentsSource = hasAnyDoc ? "SEBI" : "";
+    merged.documentsUpdatedAtMs = hasAnyDoc ? mergedDocsUpdatedAt : null;
+  } else {
+    merged.drhpUrl = "";
+    merged.rhpUrl = "";
+    merged.prospectusUrl = "";
+    merged.documentsSource = "";
+    merged.documentsUpdatedAtMs = null;
+  }
   if (!mergedHasAnySubMetric) {
     delete merged.subTotalSource;
     delete merged.subscriptionSource;
@@ -3976,6 +4005,10 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
         nseSymbol: item.nseSymbol ?? "",
         investorgainId: item.investorgainId ?? "",
         subscriptionPagePath: item.subscriptionPagePath ?? "",
+        drhpUrl: item.drhpUrl ?? "",
+        rhpUrl: item.rhpUrl ?? "",
+        prospectusUrl: item.prospectusUrl ?? "",
+        documentsSource: item.documentsSource ?? "",
         sources: [...item.sources].map(sanitizeSourceName).sort()
       };
     });
@@ -4440,6 +4473,23 @@ export function mergeIpoCatalogWithStats(
           }
           if (normalizedExisting.subFrozen) {
             target.subFrozen = true;
+          }
+        }
+        // NEVER wipe stored valid SEBI offer document URLs for MAINBOARD items when catalog entry is stale
+        if (resolvedBoardType === "MAINBOARD") {
+          const existingDrhp = sanitizeSebiDocumentUrl(matchedExisting.drhpUrl);
+          const existingRhp = sanitizeSebiDocumentUrl(matchedExisting.rhpUrl);
+          const existingProspectus = sanitizeSebiDocumentUrl(matchedExisting.prospectusUrl);
+          if (existingDrhp || existingRhp || existingProspectus) {
+            target.drhpUrl = existingDrhp;
+            target.rhpUrl = existingRhp;
+            target.prospectusUrl = existingProspectus;
+            target.documentsSource = "SEBI";
+            target.documentsUpdatedAtMs =
+              typeof matchedExisting.documentsUpdatedAtMs === "number" &&
+              Number.isFinite(matchedExisting.documentsUpdatedAtMs)
+                ? matchedExisting.documentsUpdatedAtMs
+                : null;
           }
         }
       }

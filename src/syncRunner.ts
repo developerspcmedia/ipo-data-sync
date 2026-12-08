@@ -33,7 +33,6 @@ import {
   trimBundleToByteLimit
 } from "./merge.js";
 import { areSameCompany } from "./normalize.js";
-import { buildPublicDataPayload, writePublicDataJson } from "./publicSite.js";
 import {
   isLoadedRegistrarOverrides,
   loadRegistrarOverridesFromFile,
@@ -41,6 +40,10 @@ import {
   type LoadedRegistrarOverrides,
   type RawRegistrarOverridesFile
 } from "./registrars.js";
+import {
+  applyOfferDocumentsToBundle,
+  SEBI_MAX_NOT_MATCHED_LOG
+} from "./sebiDocuments.js";
 import {
   DISABLED_SOURCES,
   getRememberedNseSmeSeries,
@@ -56,6 +59,7 @@ import type {
   RawIpoRecord,
   RawSubscriptionRecord,
   RunMode,
+  SebiOfferDocumentFetchResult,
   SelectionStats,
   SourceFetchResult
 } from "./types.js";
@@ -285,6 +289,7 @@ export interface RunSyncDependencies {
     phases: SyncPhases,
     context?: FetchSourcesContext
   ) => Promise<SourceFetchResult[]>;
+  fetchOfferDocuments?: () => Promise<SebiOfferDocumentFetchResult>;
   getGeminiCallsUsed?: () => number;
   runMode?: RunMode;
   isManualDispatch?: boolean;
@@ -295,7 +300,6 @@ export interface RunSyncDependencies {
   maxIposListed?: number;
   registrarOverrides?: RawRegistrarOverridesFile | LoadedRegistrarOverrides;
   registrarOverridesPath?: string;
-  publicDataPath?: string | null;
   log?: (line: string) => void;
 }
 
@@ -323,28 +327,6 @@ export async function runSyncPipeline(
   );
   const maxIposListed = parseMaxIposListed(deps.maxIposListed ?? process.env.MAX_IPOS_LISTED);
   const log = deps.log ?? console.log;
-
-  const publishPublicData = (
-    iposToPublish: readonly IpoBundleItem[],
-    sourcesUsed: readonly string[],
-    lastSuccessAt: string
-  ): void => {
-    if (!deps.publicDataPath) return;
-    const payload = buildPublicDataPayload({
-      ipos: iposToPublish,
-      sourcesUsed,
-      nowMs,
-      lastSuccessAt
-    });
-    const written = writePublicDataJson(deps.publicDataPath, payload);
-    log(
-      JSON.stringify({
-        event: "public_data_written",
-        count: payload.ipos.length,
-        bytes: written.bytes
-      })
-    );
-  };
 
   // 1. Always load existing ipo_live_bundle/current ipos array as the base list regardless of phases
   const [existingBundle, existingMeta, rawOverrides] = await Promise.all([
@@ -511,7 +493,6 @@ export async function runSyncPipeline(
         lastBundleHash: nextHash,
         geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0
       });
-      publishPublicData(cleanedDoc.ipos, sanitizedPrevOk, cleanedDoc.lastSuccessAt);
       return {
         runMode,
         phases,
@@ -532,11 +513,6 @@ export async function runSyncPipeline(
       };
     }
 
-    publishPublicData(
-      applyPriceOverridesWithStats(finalizePriceBandsForWrite(baseList), overrides).items,
-      existingBundle?.sourcesOk ?? [],
-      existingBundle?.lastSuccessAt ?? new Date(nowMs).toISOString()
-    );
     return {
       runMode,
       phases,
@@ -682,12 +658,6 @@ export async function runSyncPipeline(
       geminiCallsUsed
     });
 
-    publishPublicData(
-      applyPriceOverridesWithStats(finalizePriceBandsForWrite(baseList), overrides).items,
-      existingBundle?.sourcesOk ?? [],
-      existingBundle?.lastSuccessAt ?? new Date(nowMs).toISOString()
-    );
-
     return {
       runMode,
       phases,
@@ -755,7 +725,27 @@ export async function runSyncPipeline(
     subRecords: allSubRecords,
     nowMs
   });
-  const finalizedIpos = issueSizeReconciled.items;
+  let fetchedOfferDocs: SebiOfferDocumentFetchResult | null = null;
+  if (phases.runCatalog && deps.fetchOfferDocuments) {
+    try {
+      fetchedOfferDocs = await deps.fetchOfferDocuments();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log(
+        JSON.stringify({
+          event: "sebi_documents_fetch_error",
+          error: message.slice(0, 200)
+        })
+      );
+    }
+  }
+  const offerDocsResult = applyOfferDocumentsToBundle(
+    issueSizeReconciled.items,
+    fetchedOfferDocs?.documents ?? [],
+    nowMs,
+    log
+  );
+  const finalizedIpos = offerDocsResult.items;
   const finalIssueSizeChanged = issueSizeReconciled.issueSizeChanged;
   const finalKeptStoredValue = [
     ...mergeResult.keptStoredValue,
@@ -1060,6 +1050,16 @@ export async function runSyncPipeline(
     })
   );
 
+  // ONE offer_documents_summary event per run: found counts per type, matchedIds, and notMatchedTitles (max 20)
+  log(
+    JSON.stringify({
+      event: "offer_documents_summary",
+      found: fetchedOfferDocs?.foundCounts ?? offerDocsResult.foundCounts,
+      matchedIds: offerDocsResult.matchedIds,
+      notMatchedTitles: offerDocsResult.notMatchedTitles.slice(0, SEBI_MAX_NOT_MATCHED_LOG)
+    })
+  );
+
   const candidateDoc: Omit<IpoLiveBundleDoc, "updatedAt"> = {
     version: 1,
     lastSuccessAt: new Date(nowMs).toISOString(),
@@ -1109,12 +1109,6 @@ export async function runSyncPipeline(
       ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
       geminiCallsUsed
     });
-
-    publishPublicData(
-      finalizePriceBandsForWrite(baseList),
-      existingBundle?.sourcesOk ?? [],
-      existingBundle?.lastSuccessAt ?? new Date(nowMs).toISOString()
-    );
 
     return {
       runMode,
@@ -1218,12 +1212,6 @@ export async function runSyncPipeline(
       geminiCallsUsed
     });
 
-    publishPublicData(
-      trimmedDoc.ipos,
-      sourcesOk,
-      existingBundle?.lastSuccessAt ?? trimmedDoc.lastSuccessAt
-    );
-
     return {
       runMode,
       phases,
@@ -1261,8 +1249,6 @@ export async function runSyncPipeline(
     ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
     geminiCallsUsed
   });
-
-  publishPublicData(trimmedDoc.ipos, sourcesOk, trimmedDoc.lastSuccessAt);
 
   return {
     runMode,

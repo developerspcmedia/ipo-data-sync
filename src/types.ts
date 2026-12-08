@@ -84,6 +84,37 @@ export interface IpoBundleItem {
   dailySubscriptions?: DailySubscriptionEntry[];
   lastSeenAtMs?: number;
   priceBandIncomplete?: boolean;
+  drhpUrl?: string;
+  rhpUrl?: string;
+  prospectusUrl?: string;
+  documentsSource?: string;
+  documentsUpdatedAtMs?: number | null;
+}
+
+export type OfferDocumentField = "drhpUrl" | "rhpUrl" | "prospectusUrl";
+
+export type SebiListType = "draft" | "rhp" | "final";
+
+export interface SebiOfferDocumentRecord {
+  listType: SebiListType;
+  documentType: OfferDocumentField;
+  title: string;
+  companyName: string;
+  canonicalKey: string;
+  url: string;
+}
+
+export interface OfferDocumentsFoundCounts {
+  drhp: number;
+  rhp: number;
+  prospectus: number;
+}
+
+export interface SebiOfferDocumentFetchResult {
+  documents: SebiOfferDocumentRecord[];
+  foundCounts: OfferDocumentsFoundCounts;
+  listsOk: SebiListType[];
+  listsFailed: Array<{ listType: SebiListType; error: string }>;
 }
 
 export interface IpoOverrideRecord {

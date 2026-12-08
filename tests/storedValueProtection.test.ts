@@ -414,7 +414,6 @@ describe("Junk-only purge rule and listed IPO protection", () => {
       runMode: "catalog",
       nowMs: DEC_06_2026_NOON_IST,
       log: (line) => logs.push(line),
-      publicDataPath: null,
       fetchSources: async (): Promise<SourceFetchResult[]> => [
         {
           sourceName: "ipowatch_listed",
@@ -514,7 +513,6 @@ describe("issueSizeCr change logging and source disagreement conflicts", () => {
       runMode: "catalog",
       nowMs: DEC_06_2026_NOON_IST,
       log: (line) => logs.push(line),
-      publicDataPath: null,
       fetchSources: async (): Promise<SourceFetchResult[]> => [
         {
           sourceName: "nse_current",
@@ -563,7 +561,6 @@ describe("issueSizeCr change logging and source disagreement conflicts", () => {
       runMode: "catalog",
       nowMs: DEC_06_2026_NOON_IST,
       log: (line) => logs.push(line),
-      publicDataPath: null,
       fetchSources: async (): Promise<SourceFetchResult[]> => [
         {
           sourceName: "investorgain_catalog",
@@ -665,7 +662,6 @@ describe("Clearing priceBandIncomplete on admin override and restored real band"
       runMode: "catalog",
       nowMs: DEC_06_2026_NOON_IST,
       log: (line) => logs.push(line),
-      publicDataPath: null,
       fetchSources: async (): Promise<SourceFetchResult[]> => [
         {
           sourceName: "investorgain_catalog",
@@ -760,7 +756,6 @@ describe("Clearing priceBandIncomplete on admin override and restored real band"
       runMode: "all",
       nowMs: lateNightIst,
       log: () => {},
-      publicDataPath: null,
       fetchSources: async () => []
     });
 
@@ -795,7 +790,6 @@ describe("Clearing priceBandIncomplete on admin override and restored real band"
       runMode: "catalog",
       nowMs: DEC_06_2026_NOON_IST,
       log: (line) => logs.push(line),
-      publicDataPath: null,
       fetchSources: async (): Promise<SourceFetchResult[]> => [
         {
           sourceName: "investorgain_catalog",

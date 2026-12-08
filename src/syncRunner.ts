@@ -41,6 +41,14 @@ import {
   type RawRegistrarOverridesFile
 } from "./registrars.js";
 import {
+  applyDocumentOverridesToBundle,
+  isLoadedDocumentOverrides,
+  loadDocumentOverridesFromFile,
+  parseDocumentOverrides,
+  type LoadedDocumentOverrides,
+  type RawDocumentOverridesFile
+} from "./documentOverrides.js";
+import {
   applyOfferDocumentsToBundle,
   SEBI_MAX_NOT_MATCHED_LOG
 } from "./sebiDocuments.js";
@@ -300,6 +308,8 @@ export interface RunSyncDependencies {
   maxIposListed?: number;
   registrarOverrides?: RawRegistrarOverridesFile | LoadedRegistrarOverrides;
   registrarOverridesPath?: string;
+  documentOverrides?: RawDocumentOverridesFile | LoadedDocumentOverrides;
+  documentOverridesPath?: string;
   log?: (line: string) => void;
 }
 
@@ -745,7 +755,30 @@ export async function runSyncPipeline(
     nowMs,
     log
   );
-  const finalizedIpos = offerDocsResult.items;
+  let docOverridesResult = {
+    items: offerDocsResult.items,
+    appliedIds: [] as string[],
+    appliedEntries: [] as Array<{
+      id: string;
+      companyName: string;
+      documentTypes: string[];
+      documentsSource: string;
+    }>
+  };
+  if (phases.runCatalog) {
+    const loadedDocumentOverrides: LoadedDocumentOverrides =
+      deps.documentOverrides !== undefined
+        ? isLoadedDocumentOverrides(deps.documentOverrides)
+          ? deps.documentOverrides
+          : parseDocumentOverrides(deps.documentOverrides, log)
+        : loadDocumentOverridesFromFile(deps.documentOverridesPath, log);
+    docOverridesResult = applyDocumentOverridesToBundle(
+      offerDocsResult.items,
+      loadedDocumentOverrides,
+      nowMs
+    );
+  }
+  const finalizedIpos = docOverridesResult.items;
   const finalIssueSizeChanged = issueSizeReconciled.issueSizeChanged;
   const finalKeptStoredValue = [
     ...mergeResult.keptStoredValue,
@@ -1059,6 +1092,18 @@ export async function runSyncPipeline(
       notMatchedTitles: offerDocsResult.notMatchedTitles.slice(0, SEBI_MAX_NOT_MATCHED_LOG)
     })
   );
+
+  // ONE document_overrides_applied event per catalog run with the ids and document types applied
+  if (phases.runCatalog) {
+    log(
+      JSON.stringify({
+        event: "document_overrides_applied",
+        count: docOverridesResult.appliedIds.length,
+        ids: docOverridesResult.appliedIds,
+        applied: docOverridesResult.appliedEntries
+      })
+    );
+  }
 
   const candidateDoc: Omit<IpoLiveBundleDoc, "updatedAt"> = {
     version: 1,

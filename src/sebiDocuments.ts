@@ -1,4 +1,8 @@
 import * as cheerio from "cheerio";
+import {
+  deriveOfferDocumentSourceFromUrls,
+  sanitizeAllowedOfferDocumentUrl
+} from "./documentOverrides.js";
 import type { HttpFetchOptions, HttpResponseResult } from "./http.js";
 import { canonicalComparisonTokens } from "./normalize.js";
 import type {
@@ -39,6 +43,9 @@ export interface SebiTextFetcher {
 
 const REJECTED_TITLE_MODIFIER_REGEX =
   /\b(?:addendum|corrigendum|notice|price[\s-]+band)\b/i;
+
+const DOC_TYPE_ONLY_REGEX =
+  /^(?:(?:draft\s+red\s+herring|red\s+herring|draft\s+abridged|abridged|final|shelf|tranche|updated|pre-?filed|confidential)\s+)*(?:drhp|rhp|prospectus)$/i;
 
 const GENERIC_SEBI_HEADINGS = new Set<string>([
   "sebi",
@@ -104,6 +111,7 @@ export function classifySebiDocumentTitle(
   const title = rawTitle
     .replace(/\u00a0/g, " ")
     .replace(/&amp;/gi, "&")
+    .replace(/_/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -134,16 +142,18 @@ export function classifySebiDocumentTitle(
 }
 
 /**
- * Extracts the issuer company name from a SEBI filing title by stripping document type
- * suffixes/prefixes (e.g., "- Prospectus", "- RHP", "- DRHP", "- Red Herring Prospectus",
- * "- Draft Red Herring Prospectus").
+ * Extracts the issuer company name from a SEBI filing title:
+ * 1. Takes the text before the first " - " or " – " (en dash) to handle repeated SEBI titles such as
+ *    "TMC TRANSFORMERS (INDIA) LIMITED - RHP TMC TRANSFORMERS (INDIA) LIMITED - Abridged Prospectus".
+ * 2. Removes any trailing document suffixes ("- DRHP", "- RHP", "– RHP", "- Prospectus",
+ *    "- Abridged Prospectus", "- Draft Abridged Prospectus", etc.).
+ * 3. Removes a trailing "_" + digits suffix if present.
  */
 export function extractCompanyNameFromSebiTitle(rawTitle: string): string {
   let s = rawTitle
     .replace(/\u00a0/g, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&nbsp;/gi, " ")
-    .replace(/[–—]/g, "-")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -153,37 +163,70 @@ export function extractCompanyNameFromSebiTitle(rawTitle: string): string {
   // Strip leading document-type prefix such as "DRHP - Company Ltd" or "Prospectus of Company Ltd"
   s = s
     .replace(
-      /^(?:draft\s+red\s+herring\s+prospectus|red\s+herring\s+prospectus|draft\s+red\s+herring|red\s+herring|final\s+prospectus|prospectus|drhp|rhp)\s*(?:[-:|]|\bof\b|\bfor\b)\s+/i,
+      /^(?:draft\s+red\s+herring\s+prospectus|red\s+herring\s+prospectus|draft\s+abridged\s+prospectus|abridged\s+prospectus|draft\s+red\s+herring|red\s+herring|final\s+prospectus|prospectus|drhp|rhp)\s*(?:[-–—:|]|\bof\b|\bfor\b)\s+/i,
       ""
     )
     .trim();
 
-  // Strip trailing separator + document descriptor (e.g. "- Prospectus", "- RHP", "- Draft Red Herring Prospectus")
-  s = s
-    .replace(
-      /\s*[-:|]\s*(?:(?:draft\s+red\s+herring|red\s+herring|final|abridged|shelf|tranche|updated|pre-?filed|confidential)\s+)*(?:drhp|rhp|prospectus)(?:\s*\([^)]*\))?(?:\s*[-:|].*)?$/i,
-      ""
-    )
-    .trim();
+  // 1. Take text before the first " - " or " – " (or em dash " — "), or before a dash directly
+  // preceding a document suffix (e.g. "Maharashtra State Electricity Distribution Company Limited- DRHP ...")
+  const spacedDashMatch = s.match(/^(.*?)\s+[-–—]\s+/);
+  const docDashMatch = s.match(
+    /^(.*?)\s*[-–—]\s*(?:(?:draft\s+red\s+herring|red\s+herring|draft\s+abridged|abridged|final|shelf|tranche|updated|pre-?filed|confidential)\s+)*(?:drhp|rhp|prospectus)\b/i
+  );
+  const candidates: string[] = [];
+  if (spacedDashMatch) {
+    const before = spacedDashMatch[1].trim();
+    if (before && !DOC_TYPE_ONLY_REGEX.test(before)) {
+      candidates.push(before);
+    }
+  }
+  if (docDashMatch) {
+    const before = docDashMatch[1].trim();
+    if (before && !DOC_TYPE_ONLY_REGEX.test(before)) {
+      candidates.push(before);
+    }
+  }
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => a.length - b.length);
+    s = candidates[0];
+  }
 
-  // Strip trailing parenthetical document label such as "(RHP)" or "(DRHP)"
-  s = s
-    .replace(
-      /\s*\(\s*(?:draft\s+red\s+herring\s+prospectus|red\s+herring\s+prospectus|final\s+prospectus|prospectus|drhp|rhp)\s*\)\s*$/i,
-      ""
-    )
-    .trim();
+  // Strip trailing "_" + digits (e.g., "_12345") before and after suffix stripping
+  s = s.replace(/_+\d+\s*$/, "").trim();
 
-  // Strip trailing unseparated document descriptor (e.g. "Foo Limited Red Herring Prospectus")
-  s = s
-    .replace(
-      /\s+(?:draft\s+red\s+herring\s+prospectus|red\s+herring\s+prospectus|draft\s+red\s+herring|red\s+herring|final\s+prospectus|prospectus|drhp|rhp)\s*$/i,
-      ""
-    )
-    .trim();
+  // 2. Remove any trailing document suffixes (handles "– RHP", "- Prospectus", "- Abridged Prospectus",
+  // "- Draft Abridged Prospectus", etc., with or without leading space before the dash)
+  for (let pass = 0; pass < 3; pass++) {
+    const prev = s;
+
+    s = s
+      .replace(
+        /\s*[-–—:|]\s*(?:(?:draft\s+red\s+herring|red\s+herring|draft\s+abridged|abridged|final|shelf|tranche|updated|pre-?filed|confidential)\s+)*(?:drhp|rhp|prospectus)(?:\s*\([^)]*\))?(?:\s*[-–—:|].*)?$/i,
+        ""
+      )
+      .trim();
+
+    s = s
+      .replace(
+        /\s*\(\s*(?:draft\s+red\s+herring\s+prospectus|red\s+herring\s+prospectus|draft\s+abridged\s+prospectus|abridged\s+prospectus|final\s+prospectus|prospectus|drhp|rhp)\s*\)\s*$/i,
+        ""
+      )
+      .trim();
+
+    s = s
+      .replace(
+        /\s+(?:draft\s+red\s+herring\s+prospectus|red\s+herring\s+prospectus|draft\s+abridged\s+prospectus|abridged\s+prospectus|draft\s+red\s+herring|red\s+herring|final\s+prospectus|prospectus|drhp|rhp)\s*$/i,
+        ""
+      )
+      .trim();
+
+    s = s.replace(/_+\d+\s*$/, "").trim();
+    if (s === prev) break;
+  }
 
   // Strip stray trailing punctuation
-  s = s.replace(/[\-:|•,]+$/g, "").trim();
+  s = s.replace(/[\-–—:|•,_]+$/g, "").trim();
   return s;
 }
 
@@ -489,30 +532,26 @@ export function applyOfferDocumentsToBundle(
     else if (doc.documentType === "prospectusUrl") foundCounts.prospectus += 1;
   }
 
-  // Clone items and normalize existing offer document fields first
+  // Clone items and normalize/preserve existing allowlisted offer document URLs (SEBI/NSE/BSE)
   const nextItems: IpoBundleItem[] = items.map((item) => {
-    if (item.boardType !== "MAINBOARD") {
-      return {
-        ...item,
-        drhpUrl: "",
-        rhpUrl: "",
-        prospectusUrl: "",
-        documentsSource: "",
-        documentsUpdatedAtMs: null
-      };
-    }
-
-    const existingDrhp = sanitizeSebiDocumentUrl(item.drhpUrl);
-    const existingRhp = sanitizeSebiDocumentUrl(item.rhpUrl);
-    const existingProspectus = sanitizeSebiDocumentUrl(item.prospectusUrl);
+    const existingDrhp = sanitizeAllowedOfferDocumentUrl(item.drhpUrl);
+    const existingRhp = sanitizeAllowedOfferDocumentUrl(item.rhpUrl);
+    const existingProspectus = sanitizeAllowedOfferDocumentUrl(item.prospectusUrl);
     const hasExistingValid = Boolean(existingDrhp || existingRhp || existingProspectus);
+    const existingSource = hasExistingValid
+      ? deriveOfferDocumentSourceFromUrls({
+          drhpUrl: existingDrhp,
+          rhpUrl: existingRhp,
+          prospectusUrl: existingProspectus
+        })
+      : "";
 
     return {
       ...item,
       drhpUrl: existingDrhp,
       rhpUrl: existingRhp,
       prospectusUrl: existingProspectus,
-      documentsSource: hasExistingValid ? "SEBI" : "",
+      documentsSource: existingSource,
       documentsUpdatedAtMs: hasExistingValid
         ? typeof item.documentsUpdatedAtMs === "number" &&
           Number.isFinite(item.documentsUpdatedAtMs)

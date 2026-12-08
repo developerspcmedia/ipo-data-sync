@@ -1,4 +1,12 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import {
+  applyDocumentOverridesToBundle,
+  loadDocumentOverridesFromFile,
+  validateOfferDocumentUrl
+} from "../src/documentOverrides.js";
 import type { SyncStore } from "../src/firestore.js";
 import type { HttpFetchOptions, HttpResponseResult } from "../src/http.js";
 import {
@@ -138,6 +146,10 @@ describe("SEBI offer document classification & URL validation", () => {
     ).toBeNull();
 
     expect(
+      classifySebiDocumentTitle("draft", "Chartered Speed Limited_Addendum to the DRHP")
+    ).toBeNull();
+
+    expect(
       classifySebiDocumentTitle("rhp", "Acme Solar Limited - Notice to Investors - RHP")
     ).toBeNull();
 
@@ -185,6 +197,48 @@ describe("SEBI offer document classification & URL validation", () => {
     expect(canonicalOfferDocKey("Shree Balajee Tapes and Packaging")).not.toBe(
       canonicalOfferDocKey("Shree Balajee")
     );
+  });
+
+  it("extracts company names before the first dash/en-dash and strips abridged suffixes and trailing _digits", () => {
+    expect(
+      extractCompanyNameFromSebiTitle(
+        "TMC TRANSFORMERS (INDIA) LIMITED - RHP TMC TRANSFORMERS (INDIA) LIMITED - Abridged Prospectus"
+      )
+    ).toBe("TMC TRANSFORMERS (INDIA) LIMITED");
+
+    expect(
+      extractCompanyNameFromSebiTitle(
+        "Encube Ethicals Limited - RHP Encube Ethicals Limited - Abridged Prospectus"
+      )
+    ).toBe("Encube Ethicals Limited");
+
+    expect(
+      extractCompanyNameFromSebiTitle(
+        "TMC TRANSFORMERS (INDIA) LIMITED – RHP TMC TRANSFORMERS (INDIA) LIMITED – Draft Abridged Prospectus"
+      )
+    ).toBe("TMC TRANSFORMERS (INDIA) LIMITED");
+
+    expect(extractCompanyNameFromSebiTitle("Monomark Engineering (India) Limited– RHP")).toBe(
+      "Monomark Engineering (India) Limited"
+    );
+
+    expect(extractCompanyNameFromSebiTitle("Acme Solar Limited- Draft Abridged Prospectus_2026")).toBe(
+      "Acme Solar Limited"
+    );
+
+    expect(extractCompanyNameFromSebiTitle("Acme Solar Limited_98765")).toBe("Acme Solar Limited");
+
+    expect(
+      extractCompanyNameFromSebiTitle(
+        "Gujarat Victory Forgings Limited – RHP Gujarat Victory Forgings Limited – Abridged Prospectus"
+      )
+    ).toBe("Gujarat Victory Forgings Limited");
+
+    expect(
+      extractCompanyNameFromSebiTitle(
+        "Maharashtra State Electricity Distribution Company Limited- DRHP Maharashtra State Electricity Distribution Company Limited- Draft Abridged Prospectus"
+      )
+    ).toBe("Maharashtra State Electricity Distribution Company Limited");
   });
 });
 
@@ -270,6 +324,69 @@ describe("SEBI offer document matching & bundle application", () => {
     ).toBe(true);
   });
 
+  it("matches repeated SEBI titles for TMC Transformers and Encube Ethicals while still rejecting partial matches", () => {
+    const items = [
+      makeItem({
+        id: "tmc-transformers-mainboard",
+        companyName: "TMC Transformers (India) Limited",
+        boardType: "MAINBOARD"
+      }),
+      makeItem({
+        id: "encube-ethicals-mainboard",
+        companyName: "Encube Ethicals",
+        boardType: "MAINBOARD"
+      }),
+      makeItem({
+        id: "shree-balajee-mainboard",
+        companyName: "Shree Balajee",
+        boardType: "MAINBOARD"
+      })
+    ];
+
+    const docs: SebiOfferDocumentRecord[] = [
+      makeDoc(
+        "rhp",
+        "TMC TRANSFORMERS (INDIA) LIMITED - RHP TMC TRANSFORMERS (INDIA) LIMITED - Abridged Prospectus",
+        "https://www.sebi.gov.in/filings/public-issues/dec-2026/tmc-transformers-rhp_4001.html"
+      ),
+      makeDoc(
+        "rhp",
+        "Encube Ethicals Limited - RHP Encube Ethicals Limited - Abridged Prospectus",
+        "https://www.sebi.gov.in/filings/public-issues/dec-2026/encube-ethicals-rhp_4002.html"
+      ),
+      makeDoc(
+        "rhp",
+        "Shree Balajee Tapes and Packaging - RHP Shree Balajee Tapes and Packaging - Abridged Prospectus",
+        "https://www.sebi.gov.in/filings/public-issues/dec-2026/shree-balajee-tapes_4003.html"
+      )
+    ];
+
+    const result = applyOfferDocumentsToBundle(items, docs, NOW_MS);
+
+    const tmc = result.items.find((i) => i.id === "tmc-transformers-mainboard")!;
+    expect(tmc.rhpUrl).toBe(
+      "https://www.sebi.gov.in/filings/public-issues/dec-2026/tmc-transformers-rhp_4001.html"
+    );
+    expect(tmc.documentsSource).toBe("SEBI");
+
+    const encube = result.items.find((i) => i.id === "encube-ethicals-mainboard")!;
+    expect(encube.rhpUrl).toBe(
+      "https://www.sebi.gov.in/filings/public-issues/dec-2026/encube-ethicals-rhp_4002.html"
+    );
+    expect(encube.documentsSource).toBe("SEBI");
+
+    const shreeBalajee = result.items.find((i) => i.id === "shree-balajee-mainboard")!;
+    expect(shreeBalajee.rhpUrl).toBe("");
+    expect(shreeBalajee.documentsSource).toBe("");
+    expect(result.matchedIds).toEqual([
+      "tmc-transformers-mainboard",
+      "encube-ethicals-mainboard"
+    ]);
+    expect(result.notMatchedTitles).toEqual([
+      "Shree Balajee Tapes and Packaging - RHP Shree Balajee Tapes and Packaging - Abridged Prospectus"
+    ]);
+  });
+
   it("skips ambiguous documents matching two items and logs documentAmbiguous", () => {
     const items = [
       makeItem({
@@ -311,14 +428,12 @@ describe("SEBI offer document matching & bundle application", () => {
     ).toBe(true);
   });
 
-  it("does NOT use SEBI for SME IPOs and leaves documentsSource empty", () => {
+  it("does NOT use SEBI scan for SME IPOs and leaves documentsSource empty", () => {
     const items = [
       makeItem({
         id: "yogiraj-tech-sme",
         companyName: "Yogiraj Tech",
-        boardType: "SME",
-        drhpUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/stale_999.html",
-        documentsSource: "SEBI"
+        boardType: "SME"
       })
     ];
 
@@ -663,3 +778,339 @@ describe("runSyncPipeline SEBI offer documents integration", () => {
     expect(summaryLogsRun2).toHaveLength(1);
   });
 });
+
+describe("documents/overrides.json validation, loading, and catalog pipeline wiring", () => {
+  it("validates allowed hosts (SEBI, NSE, BSE) and rejects http, userinfo, custom ports, and disallowed hosts", () => {
+    expect(
+      validateOfferDocumentUrl("https://nsearchives.nseindia.com/corporate/ixbrl/MATANGI_DRHP.pdf")
+    ).toEqual({
+      ok: true,
+      url: "https://nsearchives.nseindia.com/corporate/ixbrl/MATANGI_DRHP.pdf",
+      source: "NSE"
+    });
+    expect(
+      validateOfferDocumentUrl("https://www.nseindia.com/content/equities/rhp.pdf")
+    ).toEqual({
+      ok: true,
+      url: "https://www.nseindia.com/content/equities/rhp.pdf",
+      source: "NSE"
+    });
+    expect(
+      validateOfferDocumentUrl("https://www.nseindia.in/content/equities/rhp.pdf")
+    ).toEqual({
+      ok: true,
+      url: "https://www.nseindia.in/content/equities/rhp.pdf",
+      source: "NSE"
+    });
+    expect(
+      validateOfferDocumentUrl("https://www.bseindia.com/corporates/download/1234/rhp.pdf")
+    ).toEqual({
+      ok: true,
+      url: "https://www.bseindia.com/corporates/download/1234/rhp.pdf",
+      source: "BSE"
+    });
+    expect(
+      validateOfferDocumentUrl("https://bseindia.com/corporates/download/1234/rhp.pdf")
+    ).toEqual({
+      ok: true,
+      url: "https://bseindia.com/corporates/download/1234/rhp.pdf",
+      source: "BSE"
+    });
+    expect(
+      validateOfferDocumentUrl("https://www.sebi.gov.in/filings/public-issues/dec-2026/monomark.html")
+    ).toEqual({
+      ok: true,
+      url: "https://www.sebi.gov.in/filings/public-issues/dec-2026/monomark.html",
+      source: "SEBI"
+    });
+
+    expect(
+      validateOfferDocumentUrl("http://nsearchives.nseindia.com/corporate/MATANGI_DRHP.pdf")
+    ).toEqual({ ok: false, reason: "non_https" });
+
+    expect(
+      validateOfferDocumentUrl("https://user:pass@www.sebi.gov.in/filings/doc.html")
+    ).toEqual({ ok: false, reason: "userinfo_not_allowed" });
+
+    expect(
+      validateOfferDocumentUrl("https://www.sebi.gov.in:8443/filings/doc.html")
+    ).toEqual({ ok: false, reason: "custom_port_not_allowed" });
+
+    expect(
+      validateOfferDocumentUrl("https://www.sebi.gov.in:443/filings/doc.html")
+    ).toEqual({ ok: false, reason: "custom_port_not_allowed" });
+
+    expect(
+      validateOfferDocumentUrl("https://evil.example.com/filings/doc.pdf")
+    ).toEqual({ ok: false, reason: "disallowed_host" });
+  });
+
+  it("reads documents/overrides.json from disk, applies Matangi drhpUrl (NSE host), lets overrides win over SEBI scan, and logs ONE document_overrides_applied event", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "doc-overrides-ok-"));
+    const overrideFile = path.join(tmpDir, "overrides.json");
+    try {
+      fs.writeFileSync(
+        overrideFile,
+        JSON.stringify({
+          "Matangi Industries Limited": {
+            drhpUrl: "https://nsearchives.nseindia.com/corporate/MATANGI_DRHP.pdf"
+          },
+          "Monomark Engineering (India) Limited": {
+            rhpUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/monomark-override-rhp.html"
+          },
+          "Mehta Hitech Industries": {
+            rhpUrl: "https://www.bseindia.com/corporates/download/mehta-hitech-rhp.pdf"
+          }
+        }),
+        "utf8"
+      );
+
+      const store = createMemoryStore(null);
+      const logs: string[] = [];
+
+      const fetchSources = async (): Promise<SourceFetchResult[]> => [
+        {
+          sourceName: "investorgain",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Matangi Industries",
+              boardType: "SME",
+              source: "investorgain",
+              openDate: "06 Dec 2026",
+              closeDate: "09 Dec 2026",
+              allotmentDate: "10 Dec 2026",
+              listingDate: "12 Dec 2026",
+              priceLow: 163,
+              priceHigh: 172,
+              lotSize: 800,
+              issueSizeCr: 45
+            },
+            {
+              companyName: "Monomark Engineering",
+              boardType: "MAINBOARD",
+              source: "investorgain",
+              openDate: "06 Dec 2026",
+              closeDate: "09 Dec 2026",
+              allotmentDate: "10 Dec 2026",
+              listingDate: "12 Dec 2026",
+              priceLow: 60,
+              priceHigh: 65,
+              lotSize: 200,
+              issueSizeCr: 300
+            },
+            {
+              companyName: "Mehta Hitech Industries",
+              boardType: "MAINBOARD",
+              source: "investorgain",
+              openDate: "06 Dec 2026",
+              closeDate: "09 Dec 2026",
+              allotmentDate: "10 Dec 2026",
+              listingDate: "12 Dec 2026",
+              priceLow: 110,
+              priceHigh: 120,
+              lotSize: 120,
+              issueSizeCr: 220
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ];
+
+      // SEBI scan returns a different RHP URL for Monomark — override must win!
+      const sebiMonomark = makeDoc(
+        "rhp",
+        "Monomark Engineering (India) Limited - RHP",
+        "https://www.sebi.gov.in/filings/public-issues/dec-2026/monomark-scan-rhp.html"
+      );
+
+      await runSyncPipeline({
+        store,
+        runMode: "catalog",
+        nowMs: NOW_MS,
+        fetchSources,
+        fetchOfferDocuments: async () => ({
+          documents: [sebiMonomark],
+          foundCounts: { drhp: 0, rhp: 1, prospectus: 0 },
+          listsOk: ["draft", "rhp", "final"],
+          listsFailed: []
+        }),
+        documentOverridesPath: overrideFile,
+        log: (line) => logs.push(line)
+      });
+
+      const matangi = store.savedBundle!.ipos.find((i) => i.companyName === "Matangi Industries")!;
+      expect(matangi.drhpUrl).toBe("https://nsearchives.nseindia.com/corporate/MATANGI_DRHP.pdf");
+      expect(matangi.documentsSource).toBe("NSE");
+
+      const monomark = store.savedBundle!.ipos.find((i) => i.companyName === "Monomark Engineering")!;
+      expect(monomark.rhpUrl).toBe(
+        "https://www.sebi.gov.in/filings/public-issues/dec-2026/monomark-override-rhp.html"
+      );
+      expect(monomark.documentsSource).toBe("SEBI");
+
+      const mehta = store.savedBundle!.ipos.find(
+        (i) => i.companyName === "Mehta Hitech Industries"
+      )!;
+      expect(mehta.rhpUrl).toBe(
+        "https://www.bseindia.com/corporates/download/mehta-hitech-rhp.pdf"
+      );
+      expect(mehta.documentsSource).toBe("BSE");
+
+      const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+      const overrideEvents = parsedLogs.filter((e) => e.event === "document_overrides_applied");
+      expect(overrideEvents).toHaveLength(1);
+      expect(overrideEvents[0].count).toBe(3);
+      expect(overrideEvents[0].ids).toEqual(
+        expect.arrayContaining([matangi.id, monomark.id, mehta.id])
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a plain http URL in the override file and logs documentUrlRejected", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "doc-overrides-http-"));
+    const overrideFile = path.join(tmpDir, "overrides.json");
+    try {
+      fs.writeFileSync(
+        overrideFile,
+        JSON.stringify({
+          "Matangi Industries": {
+            drhpUrl: "http://nsearchives.nseindia.com/corporate/MATANGI_DRHP.pdf"
+          }
+        }),
+        "utf8"
+      );
+
+      const logs: string[] = [];
+      const loaded = loadDocumentOverridesFromFile(overrideFile, (line) => logs.push(line));
+      expect(loaded.available).toBe(true);
+      expect(loaded.byCanonicalKey.size).toBe(0);
+      expect(loaded.rejectedUrls).toHaveLength(1);
+      expect(loaded.rejectedUrls[0].reason).toBe("non_https");
+
+      const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(
+        parsedLogs.some(
+          (e) =>
+            e.event === "documentUrlRejected" &&
+            e.url === "http://nsearchives.nseindia.com/corporate/MATANGI_DRHP.pdf" &&
+            e.reason === "non_https"
+        )
+      ).toBe(true);
+
+      const applied = applyDocumentOverridesToBundle(
+        [makeItem({ id: "matangi-sme", companyName: "Matangi Industries", boardType: "SME" })],
+        loaded,
+        NOW_MS
+      );
+      expect(applied.appliedIds).toEqual([]);
+      expect(applied.items[0].drhpUrl ?? "").toBe("");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("logs documentOverridesUnavailable on invalid JSON file and continues the sync run without failing", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "doc-overrides-bad-"));
+    const badFile = path.join(tmpDir, "overrides.json");
+    try {
+      fs.writeFileSync(badFile, "{ invalid json !!!", "utf8");
+
+      const store = createMemoryStore(null);
+      const logs: string[] = [];
+
+      const summary = await runSyncPipeline({
+        store,
+        runMode: "catalog",
+        nowMs: NOW_MS,
+        fetchSources: async () => [
+          {
+            sourceName: "investorgain",
+            kind: "catalog",
+            ok: true,
+            ipoRecords: [
+              {
+                companyName: "Monomark Engineering",
+                boardType: "MAINBOARD",
+                source: "investorgain",
+                openDate: "06 Dec 2026",
+                closeDate: "09 Dec 2026",
+                allotmentDate: "10 Dec 2026",
+                listingDate: "12 Dec 2026",
+                priceLow: 60,
+                priceHigh: 65,
+                lotSize: 200,
+                issueSizeCr: 300
+              }
+            ],
+            subscriptionRecords: []
+          }
+        ],
+        fetchOfferDocuments: async () => ({
+          documents: [],
+          foundCounts: { drhp: 0, rhp: 0, prospectus: 0 },
+          listsOk: ["draft", "rhp", "final"],
+          listsFailed: []
+        }),
+        documentOverridesPath: badFile,
+        log: (line) => logs.push(line)
+      });
+
+      expect(summary.wroteBundle).toBe(true);
+      expect(summary.ipoCount).toBe(1);
+
+      const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(
+        parsedLogs.some(
+          (e) =>
+            e.event === "documentOverridesUnavailable" &&
+            typeof e.reason === "string" &&
+            e.reason.includes("invalid_json")
+        )
+      ).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("matches Gujarat Victory and Maharashtra State Electricity repeated SEBI titles via exact canonical name", () => {
+    const items = [
+      makeItem({
+        id: "gujarat-victory-mainboard",
+        companyName: "Gujarat Victory Forging",
+        boardType: "MAINBOARD"
+      }),
+      makeItem({
+        id: "msedcl-mainboard",
+        companyName: "Maharashtra State Electricity Distribution Company",
+        boardType: "MAINBOARD"
+      })
+    ];
+
+    const docs: SebiOfferDocumentRecord[] = [
+      makeDoc(
+        "rhp",
+        "Gujarat Victory Forgings Limited – RHP Gujarat Victory Forgings Limited – Abridged Prospectus",
+        "https://www.sebi.gov.in/filings/public-issues/dec-2026/gujarat-victory_5001.html"
+      ),
+      makeDoc(
+        "draft",
+        "Maharashtra State Electricity Distribution Company Limited- DRHP Maharashtra State Electricity Distribution Company Limited- Draft Abridged Prospectus",
+        "https://www.sebi.gov.in/filings/public-issues/dec-2026/msedcl_5002.html"
+      )
+    ];
+
+    const result = applyOfferDocumentsToBundle(items, docs, NOW_MS);
+    expect(result.items[0].rhpUrl).toBe(
+      "https://www.sebi.gov.in/filings/public-issues/dec-2026/gujarat-victory_5001.html"
+    );
+    expect(result.items[1].drhpUrl).toBe(
+      "https://www.sebi.gov.in/filings/public-issues/dec-2026/msedcl_5002.html"
+    );
+    expect(result.matchedIds).toEqual(["gujarat-victory-mainboard", "msedcl-mainboard"]);
+  });
+});
+

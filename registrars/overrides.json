@@ -1,6 +1,4 @@
 {
-  "Monomark Engineering": { "registrar": "Bigshare Services" },
-  "Swara Baby Products": { "registrar": "Link Intime (MUFG)" },
   "Encube Ethicals Limited": { "registrar": "Link Intime (MUFG)" },
   "Vishwas Refoils & Consumer": { "registrar": "Link Intime (MUFG)" },
   "Veritas Finance": { "registrar": "KFin Technologies" },
@@ -8,5 +6,6 @@
   "Integris Medtech Limited": { "registrar": "KFin Technologies" },
   "Shree Balajee Tapes and Packaging Limited": { "registrar": "MAS Services" },
   "TMC Transformers (India) Limited": { "registrar": "Link Intime (MUFG)" },
-  "Travelstack Tech Limited": { "registrar": "Link Intime (MUFG)" }
+  "Travelstack Tech Limited": { "registrar": "Link Intime (MUFG)" },
+  "Social Worth Technologies": { "registrar": "Link Intime (MUFG)" }
 }

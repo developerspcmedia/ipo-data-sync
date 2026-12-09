@@ -52,6 +52,10 @@ import {
   applyOfferDocumentsToBundle,
   SEBI_MAX_NOT_MATCHED_LOG
 } from "./sebiDocuments.js";
+import type {
+  ProspectusEnrichmentResult,
+  ProspectusTextSummaryStats
+} from "./prospectusSummary.js";
 import {
   DISABLED_SOURCES,
   getRememberedNseSmeSeries,
@@ -298,6 +302,7 @@ export interface RunSyncDependencies {
     context?: FetchSourcesContext
   ) => Promise<SourceFetchResult[]>;
   fetchOfferDocuments?: () => Promise<SebiOfferDocumentFetchResult>;
+  enrichProspectusSummaries?: (items: IpoBundleItem[]) => Promise<ProspectusEnrichmentResult>;
   getGeminiCallsUsed?: () => number;
   runMode?: RunMode;
   isManualDispatch?: boolean;
@@ -642,7 +647,7 @@ export async function runSyncPipeline(
     );
   }
 
-  const geminiCallsUsed = deps.getGeminiCallsUsed?.() ?? 0;
+  let geminiCallsUsed = deps.getGeminiCallsUsed?.() ?? 0;
 
   // If every source fails, write NOTHING to ipo_live_bundle/current.
   // Only update sourcesFailed, sourceErrors, and lastError in ipo_live_meta/sync.
@@ -778,7 +783,28 @@ export async function runSyncPipeline(
       nowMs
     );
   }
-  const finalizedIpos = docOverridesResult.items;
+  let prospectusSummaryStats: ProspectusTextSummaryStats = {
+    idsProcessed: [],
+    pagesFound: [],
+    geminiCallsUsed: 0,
+    rejected: []
+  };
+  let enrichedIpos = docOverridesResult.items;
+  if (phases.runCatalog && deps.enrichProspectusSummaries) {
+    try {
+      const prospectusResult = await deps.enrichProspectusSummaries(docOverridesResult.items);
+      enrichedIpos = prospectusResult.items;
+      prospectusSummaryStats = prospectusResult.summary;
+      geminiCallsUsed += prospectusSummaryStats.geminiCallsUsed;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      prospectusSummaryStats = {
+        ...prospectusSummaryStats,
+        rejected: [{ id: "_pipeline", reason: message.slice(0, 200) }]
+      };
+    }
+  }
+  const finalizedIpos = enrichedIpos;
   const finalIssueSizeChanged = issueSizeReconciled.issueSizeChanged;
   const finalKeptStoredValue = [
     ...mergeResult.keptStoredValue,
@@ -1104,6 +1130,17 @@ export async function runSyncPipeline(
       })
     );
   }
+
+  // ONE prospectus_text_summary event per run
+  log(
+    JSON.stringify({
+      event: "prospectus_text_summary",
+      idsProcessed: prospectusSummaryStats.idsProcessed,
+      pagesFound: prospectusSummaryStats.pagesFound,
+      geminiCallsUsed: prospectusSummaryStats.geminiCallsUsed,
+      rejected: prospectusSummaryStats.rejected
+    })
+  );
 
   const candidateDoc: Omit<IpoLiveBundleDoc, "updatedAt"> = {
     version: 1,

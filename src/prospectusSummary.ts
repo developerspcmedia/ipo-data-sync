@@ -1,0 +1,1178 @@
+import * as cheerio from "cheerio";
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { z } from "zod";
+import { DEFAULT_GEMINI_MODEL } from "./geminiFallback.js";
+import type { PoliteHttpClient } from "./http.js";
+import type {
+  IpoBundleItem,
+  ProspectusBusinessOverview,
+  ProspectusDocumentSource,
+  ProspectusObjectOfIssue
+} from "./types.js";
+
+export const PROSPECTUS_PDF_TIMEOUT_MS = 30_000;
+export const PROSPECTUS_PDF_MAX_BYTES = 15 * 1024 * 1024; // 15 MB strict cap
+export const MAX_PROSPECTUS_GEMINI_INPUT_CHARS = 6_000;
+export const MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN = 3;
+export const MAX_BUSINESS_OVERVIEW_CHARS = 300;
+export const MAX_OBJECT_TEXT_CHARS = 120;
+
+const MAX_SEBI_REDIRECTS = 3;
+const MAX_SECTION_PAGES = 4;
+const MAX_SINGLE_SECTION_CHARS = 3_600;
+
+export const PROSPECTUS_BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const ALLOWED_SEBI_HOSTS = new Set(["sebi.gov.in", "www.sebi.gov.in"]);
+
+export interface PdfPageChunk {
+  pageNumber: number;
+  text: string;
+}
+
+export interface FoundProspectusSection {
+  heading: string;
+  pageRef: number;
+  text: string;
+}
+
+export interface FoundProspectusSections {
+  businessOverview: FoundProspectusSection | null;
+  objectsOfIssue: FoundProspectusSection | null;
+  combinedText: string;
+}
+
+export interface ProspectusPagesFoundEntry {
+  id: string;
+  businessOverviewPageRef: number | null;
+  objectsOfIssuePageRef: number | null;
+}
+
+export interface ProspectusRejectedEntry {
+  id: string;
+  reason: string;
+}
+
+export interface ProspectusTextSummaryStats {
+  idsProcessed: string[];
+  pagesFound: ProspectusPagesFoundEntry[];
+  geminiCallsUsed: number;
+  rejected: ProspectusRejectedEntry[];
+}
+
+export interface ProspectusEnrichmentResult {
+  items: IpoBundleItem[];
+  summary: ProspectusTextSummaryStats;
+}
+
+export type PdfDownloadResult =
+  | { ok: true; bytes: Uint8Array }
+  | { ok: false; reason: string };
+
+export interface DetailPageFetchResult {
+  ok: boolean;
+  body: string;
+  error?: string;
+}
+
+export interface ProspectusGeminiInput {
+  companyName: string;
+  sectionText: string;
+  businessOverviewPageRef: number | null;
+  objectsOfIssuePageRef: number | null;
+}
+
+export interface EnrichProspectusOptions {
+  httpClient?: PoliteHttpClient;
+  fetchDetailPage?: (url: string) => Promise<DetailPageFetchResult>;
+  downloadPdf?: (pdfUrl: string) => Promise<PdfDownloadResult>;
+  extractPdfPages?: (pdfBytes: Uint8Array) => Promise<PdfPageChunk[]>;
+  summarizeSections?: (input: ProspectusGeminiInput) => Promise<unknown | null>;
+  isGeminiAvailable?: () => boolean;
+  maxGeminiCalls?: number;
+  apiKey?: string;
+  model?: string;
+  pdfCache?: Map<string, PdfPageChunk[]>;
+}
+
+export const ProspectusGeminiOutputSchema = z.object({
+  businessOverview: z.string().nullable(),
+  pageRef: z.number().int().positive().nullable(),
+  objects: z.array(
+    z.object({
+      text: z.string(),
+      amountCr: z.number().finite().nullable()
+    })
+  )
+});
+
+export type ProspectusGeminiOutput = z.infer<typeof ProspectusGeminiOutputSchema>;
+
+export const FORBIDDEN_SUMMARY_TERMS: ReadonlyArray<{ label: string; regex: RegExp }> = [
+  { label: "buy", regex: /\bbuy\b/i },
+  { label: "subscribe", regex: /\bsubscribe\b/i },
+  { label: "avoid", regex: /\bavoid\b/i },
+  { label: "undervalued", regex: /\bundervalued\b/i },
+  { label: "overvalued", regex: /\bovervalued\b/i },
+  { label: "good", regex: /\bgood\b/i },
+  { label: "rating", regex: /\brating\b/i },
+  { label: "price target", regex: /\bprice\s+target\b/i },
+  { label: "recommend", regex: /\brecommend(?:ation|ed|s|ing)?\b/i },
+  { label: "predict", regex: /\bpredict(?:ion|ed|s|ing)?\b/i },
+  { label: "multibagger", regex: /\bmultibagger\b/i }
+];
+
+const PROSPECTUS_RESPONSE_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    businessOverview: { type: "STRING", nullable: true },
+    pageRef: { type: "INTEGER", nullable: true },
+    objects: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          text: { type: "STRING" },
+          amountCr: { type: "NUMBER", nullable: true }
+        },
+        required: ["text", "amountCr"]
+      }
+    }
+  },
+  required: ["businessOverview", "pageRef", "objects"]
+};
+
+function sanitizeSecret(raw: string, secret: string): string {
+  if (!secret) return raw;
+  return raw.split(secret).join("[REDACTED]");
+}
+
+/**
+ * Validates that a URL is strictly HTTPS on sebi.gov.in (or www.sebi.gov.in),
+ * with no user info and no custom port. Optionally requires a `.pdf` pathname.
+ */
+export function validateSebiUrl(
+  rawUrl: string | undefined | null,
+  options: { requirePdf?: boolean } = {}
+): { ok: true; url: string } | { ok: false; reason: string } {
+  const trimmed = (rawUrl ?? "").trim();
+  if (!trimmed) {
+    return { ok: false, reason: "empty_url" };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: "invalid_url" };
+  }
+
+  if (parsed.protocol !== "https:") {
+    return { ok: false, reason: "non_https" };
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return { ok: false, reason: "userinfo_not_allowed" };
+  }
+  if (parsed.port !== "") {
+    return { ok: false, reason: "custom_port_not_allowed" };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_SEBI_HOSTS.has(host)) {
+    return { ok: false, reason: "disallowed_host" };
+  }
+  if (options.requirePdf && !parsed.pathname.toLowerCase().endsWith(".pdf")) {
+    return { ok: false, reason: "not_pdf_url" };
+  }
+
+  return { ok: true, url: parsed.toString() };
+}
+
+export function isValidSebiPdfUrl(rawUrl: string | undefined | null): boolean {
+  return validateSebiUrl(rawUrl, { requirePdf: true }).ok;
+}
+
+function resolveMaybeSebiPdfUrl(rawHref: string | undefined, baseUrl: string): string | null {
+  const trimmed = (rawHref ?? "").trim();
+  if (!trimmed) return null;
+
+  try {
+    const resolved = new URL(trimmed, baseUrl);
+    // SEBI PDF viewer iframes frequently use `?file=https://www.sebi.gov.in/sebi_data/...pdf`
+    const embeddedFile = resolved.searchParams.get("file");
+    if (embeddedFile) {
+      const inner = new URL(embeddedFile.trim(), resolved.toString());
+      const checkInner = validateSebiUrl(inner.toString(), { requirePdf: true });
+      if (checkInner.ok) return checkInner.url;
+    }
+
+    const directCheck = validateSebiUrl(resolved.toString(), { requirePdf: true });
+    return directCheck.ok ? directCheck.url : null;
+  } catch {
+    return null;
+  }
+}
+
+function scoreSebiPdfCandidate(label: string, url: string): number | null {
+  const combined = `${label} ${decodeURIComponent(url.split("/").pop() ?? "")}`.toLowerCase();
+  if (/\b(addendum|corrigendum|price\s*band|notice|errata)\b/.test(combined)) {
+    return null;
+  }
+  if (/\babridged\s+prospectus\b/.test(combined)) {
+    return 0;
+  }
+  if (/\b(red\s+herring\s+prospectus|prospectus|rhp)\b/.test(combined)) {
+    return 1;
+  }
+  return 2;
+}
+
+/**
+ * Extracts ranked `sebi.gov.in` PDF links from a SEBI RHP/Prospectus detail page HTML.
+ * Prefers "Abridged Prospectus" or "Prospectus" links and ignores non-SEBI links or addenda.
+ */
+export function extractSebiPdfLinksFromDetailHtml(html: string, baseUrl: string): string[] {
+  if (!html.trim()) return [];
+  const $ = cheerio.load(html);
+  const scored = new Map<string, number>();
+
+  const consider = (rawHref: string | undefined, label: string): void => {
+    const pdfUrl = resolveMaybeSebiPdfUrl(rawHref, baseUrl);
+    if (!pdfUrl) return;
+    const score = scoreSebiPdfCandidate(label, pdfUrl);
+    if (score === null) return;
+    const prev = scored.get(pdfUrl);
+    if (prev === undefined || score < prev) {
+      scored.set(pdfUrl, score);
+    }
+  };
+
+  $("a[href]").each((_, el) => {
+    const href = $(el).attr("href");
+    const text = $(el).text().replace(/\s+/g, " ").trim();
+    const title = $(el).attr("title") ?? "";
+    consider(href, `${text} ${title}`);
+  });
+
+  $("iframe[src], embed[src], object[data]").each((_, el) => {
+    const src = $(el).attr("src") ?? $(el).attr("data");
+    const title = $(el).attr("title") ?? $(el).attr("name") ?? "";
+    consider(src, title);
+  });
+
+  // Fallback regex for inline SEBI viewer URLs inside scripts/attributes
+  const inlineMatches = html.matchAll(
+    /https:\/\/(?:www\.)?sebi\.gov\.in\/[^\s"'<>()]+?\.pdf(?:\?[^\s"'<>()]*)?/gi
+  );
+  for (const match of inlineMatches) {
+    consider(match[0], "");
+  }
+
+  return Array.from(scored.entries())
+    .sort((a, b) => (a[1] !== b[1] ? a[1] - b[1] : a[0].localeCompare(b[0])))
+    .map(([url]) => url);
+}
+
+export function findSebiPdfUrlFromDetailHtml(html: string, baseUrl: string): string | null {
+  return extractSebiPdfLinksFromDetailHtml(html, baseUrl)[0] ?? null;
+}
+
+function hasPdfMagicHeader(bytes: Uint8Array): boolean {
+  const probeLimit = Math.min(bytes.byteLength, 1024);
+  const probeText = Buffer.from(bytes.subarray(0, probeLimit)).toString("latin1");
+  return probeText.includes("%PDF-");
+}
+
+/**
+ * Downloads a SEBI PDF strictly in memory with a browser User-Agent, 30s timeout,
+ * and strict 15 MB size limit (checked both via Content-Length and while streaming).
+ * Never writes anything to disk.
+ */
+export async function downloadSebiPdfInMemory(
+  pdfUrl: string,
+  options: {
+    timeoutMs?: number;
+    maxBytes?: number;
+    fetchImpl?: typeof fetch;
+  } = {}
+): Promise<PdfDownloadResult> {
+  const timeoutMs = options.timeoutMs ?? PROSPECTUS_PDF_TIMEOUT_MS;
+  const maxBytes = options.maxBytes ?? PROSPECTUS_PDF_MAX_BYTES;
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  let currentUrl = pdfUrl;
+  const initialCheck = validateSebiUrl(currentUrl, { requirePdf: true });
+  if (!initialCheck.ok) {
+    return { ok: false, reason: `invalid_pdf_url:${initialCheck.reason}` };
+  }
+  currentUrl = initialCheck.url;
+
+  try {
+    let res: Response | null = null;
+    for (let hop = 0; hop <= MAX_SEBI_REDIRECTS; hop++) {
+      const attempt = await fetchImpl(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          "User-Agent": PROSPECTUS_BROWSER_USER_AGENT,
+          Accept: "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8"
+        }
+      });
+
+      if (
+        attempt.status === 301 ||
+        attempt.status === 302 ||
+        attempt.status === 307 ||
+        attempt.status === 308
+      ) {
+        const location = attempt.headers.get("location");
+        if (!location || hop === MAX_SEBI_REDIRECTS) {
+          return { ok: false, reason: `pdf_redirect_error:${attempt.status}` };
+        }
+        const nextUrl = new URL(location, currentUrl).toString();
+        const nextCheck = validateSebiUrl(nextUrl, { requirePdf: true });
+        if (!nextCheck.ok) {
+          return { ok: false, reason: `pdf_redirect_disallowed:${nextCheck.reason}` };
+        }
+        currentUrl = nextCheck.url;
+        continue;
+      }
+
+      res = attempt;
+      break;
+    }
+
+    if (!res) {
+      return { ok: false, reason: "pdf_no_response" };
+    }
+    if (!res.ok) {
+      return { ok: false, reason: `pdf_http_${res.status}` };
+    }
+
+    const contentLengthHeader = res.headers.get("content-length");
+    if (contentLengthHeader) {
+      const declaredBytes = Number.parseInt(contentLengthHeader.trim(), 10);
+      if (Number.isFinite(declaredBytes)) {
+        if (declaredBytes <= 0) {
+          await res.body?.cancel().catch(() => {});
+          return { ok: false, reason: "pdf_empty" };
+        }
+        if (declaredBytes > maxBytes) {
+          await res.body?.cancel().catch(() => {});
+          return { ok: false, reason: "pdf_size_exceeds_limit" };
+        }
+      }
+    }
+
+    let bytes: Uint8Array;
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, reason: "pdf_size_exceeds_limit" };
+        }
+        chunks.push(value);
+      }
+
+      if (totalBytes === 0) {
+        return { ok: false, reason: "pdf_empty" };
+      }
+
+      bytes = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    } else {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.byteLength === 0) {
+        return { ok: false, reason: "pdf_empty" };
+      }
+      if (buf.byteLength > maxBytes) {
+        return { ok: false, reason: "pdf_size_exceeds_limit" };
+      }
+      bytes = buf;
+    }
+
+    if (!hasPdfMagicHeader(bytes)) {
+      return { ok: false, reason: "pdf_invalid_signature" };
+    }
+
+    return { ok: true, bytes };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: `pdf_download_error:${msg.slice(0, 120)}` };
+  }
+}
+
+/**
+ * Extracts per-page text chunks with 1-based page numbers from in-memory PDF bytes
+ * using pure-Node `pdfjs-dist` (no system packages, no disk writes).
+ */
+export async function extractPdfTextPages(pdfBytes: Uint8Array): Promise<PdfPageChunk[]> {
+  // Pass a copy so pdfjs worker/buffer transfer cannot detach caller's view
+  const dataCopy = new Uint8Array(pdfBytes.byteLength);
+  dataCopy.set(pdfBytes);
+
+  const loadingTask = getDocument({
+    data: dataCopy,
+    useWorkerFetch: false,
+    isEvalSupported: false,
+    useSystemFonts: true,
+    disableFontFace: true,
+    verbosity: 0
+  });
+
+  const pdf = await loadingTask.promise;
+  try {
+    const pages: PdfPageChunk[] = [];
+    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+      const page = await pdf.getPage(pageNumber);
+      try {
+        const textContent = await page.getTextContent();
+        const lines: string[] = [];
+        let currentLine = "";
+        let lastY: number | null = null;
+
+        for (const rawItem of textContent.items) {
+          if (!("str" in rawItem)) continue;
+          const str = rawItem.str;
+          const y =
+            Array.isArray(rawItem.transform) && typeof rawItem.transform[5] === "number"
+              ? rawItem.transform[5]
+              : null;
+
+          if (lastY !== null && y !== null && Math.abs(y - lastY) > 2 && currentLine.trim()) {
+            lines.push(currentLine.replace(/\s+/g, " ").trim());
+            currentLine = "";
+          }
+
+          if (str) {
+            currentLine += currentLine && !currentLine.endsWith(" ") && !str.startsWith(" ")
+              ? ` ${str}`
+              : str;
+          }
+
+          if (rawItem.hasEOL) {
+            if (currentLine.trim()) {
+              lines.push(currentLine.replace(/\s+/g, " ").trim());
+            }
+            currentLine = "";
+            lastY = null;
+          } else if (y !== null) {
+            lastY = y;
+          }
+        }
+
+        if (currentLine.trim()) {
+          lines.push(currentLine.replace(/\s+/g, " ").trim());
+        }
+
+        pages.push({
+          pageNumber,
+          text: lines.join("\n")
+        });
+      } finally {
+        page.cleanup();
+      }
+    }
+    return pages;
+  } finally {
+    await pdf.destroy();
+  }
+}
+
+interface HeadingPattern {
+  label: string;
+  regex: RegExp;
+  priority: number;
+}
+
+const BUSINESS_OVERVIEW_HEADING_PATTERNS: readonly HeadingPattern[] = [
+  { label: "Our Business", regex: /^our\s+business$/i, priority: 1 },
+  { label: "Business Overview", regex: /^business\s+overview$/i, priority: 1 },
+  { label: "Our Company", regex: /^our\s+company$/i, priority: 1 },
+  { label: "Overview", regex: /^overview$/i, priority: 2 }
+];
+
+const OBJECTS_HEADING_PATTERNS: readonly HeadingPattern[] = [
+  { label: "Objects of the Offer for Sale", regex: /^objects\s+of\s+the\s+offer\s+for\s+sale$/i, priority: 1 },
+  { label: "Objects of the Issue", regex: /^objects\s+of\s+the\s+issue$/i, priority: 1 },
+  { label: "Objects of the Offer", regex: /^objects\s+of\s+the\s+offer$/i, priority: 1 }
+];
+
+const EXCLUDED_OVERVIEW_PREFIX_REGEX =
+  /\b(industry|market|offer|issue|financial|regulatory|risk|promoter|legal)\s+overview\b/i;
+
+const MAJOR_STOP_HEADING_REGEX =
+  /^(?:(?:section|chapter|part)\s+[ivxlcdm0-9]+\s*[-–—:]\s*)?(?:risk\s+factors|industry\s+overview|key\s+regulations|history\s+and\s+certain\s+corporate\s+matters|our\s+management|our\s+promoters|dividend\s+policy|financial\s+information|financial\s+statements|restated\s+financial|basis\s+for\s+(?:the\s+)?(?:issue|offer)\s+price|statement\s+of\s+(?:possible\s+)?(?:special\s+)?tax\s+benefits|capital\s+structure|legal\s+and\s+other\s+information|terms\s+of\s+the\s+(?:issue|offer)|offer\s+structure|issue\s+structure)\b/i;
+
+function normalizeHeadingCandidate(line: string): string {
+  let cleaned = line
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // Strip leading section/chapter numbering such as "SECTION IV – ", "CHAPTER 2: ", "2.1 ", "IV. "
+  cleaned = cleaned.replace(
+    /^(?:section|chapter|part)\s+[ivxlcdm0-9]+[a-z]?\s*(?:[-–—:.]\s*)+/i,
+    ""
+  );
+  cleaned = cleaned.replace(/^(?:\d+(?:\.\d+)*|[ivxlcdm]+|[a-z])(?:\)|\.|\s*[-–—:])\s+/i, "");
+  // Strip trailing punctuation like ":" or "–"
+  cleaned = cleaned.replace(/\s*[:\-–—]+\s*$/, "").trim();
+  return cleaned;
+}
+
+function isLikelyTocPage(pageText: string): boolean {
+  const lower = pageText.toLowerCase();
+  if (/\btable\s+of\s+contents\b/.test(lower) || /^\s*contents\s*$/m.test(lower)) {
+    return true;
+  }
+  const lines = pageText.split(/\r?\n/);
+  let dottedOrPageEndCount = 0;
+  for (const line of lines) {
+    if (/\.{3,}|…/.test(line) || /\s{2,}\d{1,4}\s*$/.test(line)) {
+      dottedOrPageEndCount += 1;
+    }
+  }
+  return dottedOrPageEndCount >= 5;
+}
+
+function isLikelyTocLine(rawLine: string, pageIsToc: boolean): boolean {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return true;
+  // Dotted leader followed by page number: "OUR BUSINESS ........... 142"
+  if (/\.{3,}|…/.test(trimmed)) return true;
+  // Trailing standalone page number after spaces/tabs: "OUR BUSINESS    142"
+  if (/\s{2,}\d{1,4}\s*$/.test(trimmed)) return true;
+  if (pageIsToc && /\s+\d{1,4}\s*$/.test(trimmed)) return true;
+  return false;
+}
+
+function matchHeadingLine(
+  rawLine: string,
+  patterns: readonly HeadingPattern[],
+  excludeNonBusinessOverview: boolean
+): HeadingPattern | null {
+  const trimmed = rawLine.replace(/\s+/g, " ").trim();
+  if (!trimmed || trimmed.length > 100) return null;
+  if (excludeNonBusinessOverview && EXCLUDED_OVERVIEW_PREFIX_REGEX.test(trimmed)) {
+    return null;
+  }
+
+  const normalized = normalizeHeadingCandidate(trimmed);
+  if (!normalized) return null;
+
+  // Exact heading match (e.g. "Our Business", "SECTION IV - OUR BUSINESS", "2. Objects of the Offer")
+  for (const pattern of patterns) {
+    if (pattern.regex.test(normalized)) {
+      return pattern;
+    }
+  }
+
+  // Also allow headings followed by a subtitle separator, e.g. "Our Business – Summary"
+  // or "SECTION IV: ABOUT OUR COMPANY - OUR BUSINESS"
+  const segments = normalized
+    .split(/\s*[-–—:]\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length >= 2 && segments.length <= 3) {
+    for (const seg of segments) {
+      if (excludeNonBusinessOverview && EXCLUDED_OVERVIEW_PREFIX_REGEX.test(seg)) {
+        continue;
+      }
+      for (const pattern of patterns) {
+        if (pattern.regex.test(seg)) {
+          return pattern;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function collectSectionTextFromPosition(
+  pages: readonly PdfPageChunk[],
+  startPageIndex: number,
+  startLineIndex: number,
+  otherSectionPatterns: readonly HeadingPattern[]
+): string {
+  const collected: string[] = [];
+  let charCount = 0;
+  const endPageIndex = Math.min(pages.length - 1, startPageIndex + MAX_SECTION_PAGES - 1);
+
+  for (let pIdx = startPageIndex; pIdx <= endPageIndex; pIdx++) {
+    const page = pages[pIdx];
+    const lines = page.text.split(/\r?\n/);
+    const firstLine = pIdx === startPageIndex ? startLineIndex : 0;
+
+    for (let lIdx = firstLine; lIdx < lines.length; lIdx++) {
+      const line = lines[lIdx].replace(/\s+/g, " ").trim();
+      if (!line) continue;
+
+      // Stop if another major section starts after the heading line
+      if (!(pIdx === startPageIndex && lIdx === startLineIndex)) {
+        if (matchHeadingLine(line, otherSectionPatterns, false)) {
+          return collected.join("\n").trim();
+        }
+        const normalized = normalizeHeadingCandidate(line);
+        if (
+          normalized.length <= 80 &&
+          MAJOR_STOP_HEADING_REGEX.test(normalized) &&
+          charCount >= 120
+        ) {
+          return collected.join("\n").trim();
+        }
+      }
+
+      if (charCount + line.length + 1 > MAX_SINGLE_SECTION_CHARS) {
+        const remaining = MAX_SINGLE_SECTION_CHARS - charCount;
+        if (remaining > 40) {
+          collected.push(line.slice(0, remaining).trim());
+        }
+        return collected.join("\n").trim();
+      }
+
+      collected.push(line);
+      charCount += line.length + 1;
+    }
+  }
+
+  return collected.join("\n").trim();
+}
+
+function findBestSection(
+  pages: readonly PdfPageChunk[],
+  patterns: readonly HeadingPattern[],
+  otherSectionPatterns: readonly HeadingPattern[],
+  excludeNonBusinessOverview: boolean
+): FoundProspectusSection | null {
+  let bestMatch: {
+    pattern: HeadingPattern;
+    pageIndex: number;
+    lineIndex: number;
+    pageNumber: number;
+  } | null = null;
+
+  for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+    const page = pages[pIdx];
+    const pageIsToc = isLikelyTocPage(page.text);
+    const lines = page.text.split(/\r?\n/);
+
+    for (let lIdx = 0; lIdx < lines.length; lIdx++) {
+      const rawLine = lines[lIdx];
+      if (isLikelyTocLine(rawLine, pageIsToc)) continue;
+
+      const matched = matchHeadingLine(rawLine, patterns, excludeNonBusinessOverview);
+      if (!matched) continue;
+
+      if (!bestMatch || matched.priority < bestMatch.pattern.priority) {
+        bestMatch = {
+          pattern: matched,
+          pageIndex: pIdx,
+          lineIndex: lIdx,
+          pageNumber: page.pageNumber
+        };
+        // Stop early on first highest-priority match
+        if (bestMatch.pattern.priority === 1) {
+          break;
+        }
+      }
+    }
+
+    if (bestMatch && bestMatch.pattern.priority === 1) {
+      break;
+    }
+  }
+
+  if (!bestMatch) return null;
+
+  const text = collectSectionTextFromPosition(
+    pages,
+    bestMatch.pageIndex,
+    bestMatch.lineIndex,
+    otherSectionPatterns
+  );
+  if (!text) return null;
+
+  return {
+    heading: bestMatch.pattern.label,
+    pageRef: bestMatch.pageNumber,
+    text
+  };
+}
+
+/**
+ * Searches extracted PDF pages (case-insensitive) for:
+ * - Business Overview ("Our Business", "Business Overview", "Overview", "Our Company")
+ * - Objects of the Issue ("Objects of the Issue", "Objects of the Offer", "Objects of the Offer for Sale")
+ * Preserves exact 1-based page numbers and builds combined section text capped at 6000 chars.
+ */
+export function findProspectusSections(
+  pages: readonly PdfPageChunk[],
+  maxCombinedChars: number = MAX_PROSPECTUS_GEMINI_INPUT_CHARS
+): FoundProspectusSections {
+  const businessOverview = findBestSection(
+    pages,
+    BUSINESS_OVERVIEW_HEADING_PATTERNS,
+    OBJECTS_HEADING_PATTERNS,
+    true
+  );
+  const objectsOfIssue = findBestSection(
+    pages,
+    OBJECTS_HEADING_PATTERNS,
+    BUSINESS_OVERVIEW_HEADING_PATTERNS,
+    false
+  );
+
+  const parts: string[] = [];
+  if (businessOverview && objectsOfIssue) {
+    const bizHeader = `[BUSINESS OVERVIEW | Page ${businessOverview.pageRef} | Heading: ${businessOverview.heading}]\n`;
+    const objHeader = `[OBJECTS OF THE ISSUE | Page ${objectsOfIssue.pageRef} | Heading: ${objectsOfIssue.heading}]\n`;
+    const overhead = bizHeader.length + objHeader.length + 2;
+    const available = Math.max(0, maxCombinedChars - overhead);
+    const bizBudget = Math.floor(available / 2);
+    const objBudget = available - bizBudget;
+
+    parts.push(`${bizHeader}${businessOverview.text.slice(0, bizBudget).trim()}`);
+    parts.push(`${objHeader}${objectsOfIssue.text.slice(0, objBudget).trim()}`);
+  } else if (businessOverview) {
+    const header = `[BUSINESS OVERVIEW | Page ${businessOverview.pageRef} | Heading: ${businessOverview.heading}]\n`;
+    const budget = Math.max(0, maxCombinedChars - header.length);
+    parts.push(`${header}${businessOverview.text.slice(0, budget).trim()}`);
+  } else if (objectsOfIssue) {
+    const header = `[OBJECTS OF THE ISSUE | Page ${objectsOfIssue.pageRef} | Heading: ${objectsOfIssue.heading}]\n`;
+    const budget = Math.max(0, maxCombinedChars - header.length);
+    parts.push(`${header}${objectsOfIssue.text.slice(0, budget).trim()}`);
+  }
+
+  const combinedText = parts.join("\n\n").slice(0, maxCombinedChars);
+  return {
+    businessOverview,
+    objectsOfIssue,
+    combinedText
+  };
+}
+
+export function findForbiddenSummaryTerm(text: string): string | null {
+  for (const term of FORBIDDEN_SUMMARY_TERMS) {
+    if (term.regex.test(text)) {
+      return term.label;
+    }
+  }
+  return null;
+}
+
+export type ValidateSummaryResult =
+  | {
+      ok: true;
+      businessOverview: ProspectusBusinessOverview | null;
+      objectsOfIssue: ProspectusObjectOfIssue[];
+    }
+  | {
+      ok: false;
+      reason: string;
+    };
+
+/**
+ * Validates Gemini summary JSON using Zod and strict neutrality / length guards.
+ * Drops the summary if any opinion/recommendation word appears or length limits are exceeded.
+ */
+export function validateProspectusSummaryOutput(
+  raw: unknown,
+  context: {
+    businessOverviewPageRef: number | null;
+    objectsOfIssuePageRef: number | null;
+    source: ProspectusDocumentSource;
+    documentUrl: string;
+  }
+): ValidateSummaryResult {
+  const parsed = ProspectusGeminiOutputSchema.safeParse(raw);
+  if (!parsed.success) {
+    return { ok: false, reason: "invalid_json_schema" };
+  }
+
+  const data = parsed.data;
+  let validatedOverview: ProspectusBusinessOverview | null = null;
+
+  if (data.businessOverview !== null) {
+    const trimmed = data.businessOverview.replace(/\s+/g, " ").trim();
+    if (trimmed.length > 0) {
+      if (trimmed.length > MAX_BUSINESS_OVERVIEW_CHARS) {
+        return { ok: false, reason: "business_overview_exceeds_300_chars" };
+      }
+      const forbidden = findForbiddenSummaryTerm(trimmed);
+      if (forbidden) {
+        return { ok: false, reason: `forbidden_word:${forbidden}` };
+      }
+
+      const resolvedPageRef = data.pageRef ?? context.businessOverviewPageRef;
+      if (resolvedPageRef !== null && Number.isInteger(resolvedPageRef) && resolvedPageRef > 0) {
+        validatedOverview = {
+          text: trimmed,
+          pageRef: resolvedPageRef,
+          source: context.source,
+          documentUrl: context.documentUrl
+        };
+      }
+    }
+  }
+
+  const validatedObjects: ProspectusObjectOfIssue[] = [];
+  const defaultObjectsPageRef =
+    context.objectsOfIssuePageRef ?? data.pageRef ?? context.businessOverviewPageRef;
+
+  for (const rawObj of data.objects) {
+    const trimmedText = rawObj.text.replace(/\s+/g, " ").trim();
+    if (!trimmedText) continue;
+
+    if (trimmedText.length > MAX_OBJECT_TEXT_CHARS) {
+      return { ok: false, reason: "object_text_exceeds_120_chars" };
+    }
+    const forbidden = findForbiddenSummaryTerm(trimmedText);
+    if (forbidden) {
+      return { ok: false, reason: `forbidden_word:${forbidden}` };
+    }
+    if (rawObj.amountCr !== null && rawObj.amountCr < 0) {
+      return { ok: false, reason: "negative_object_amount" };
+    }
+    if (
+      defaultObjectsPageRef !== null &&
+      Number.isInteger(defaultObjectsPageRef) &&
+      defaultObjectsPageRef > 0
+    ) {
+      validatedObjects.push({
+        text: trimmedText,
+        amountCr: rawObj.amountCr !== null ? Math.round(rawObj.amountCr * 100) / 100 : null,
+        pageRef: defaultObjectsPageRef
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    businessOverview: validatedOverview,
+    objectsOfIssue: validatedObjects
+  };
+}
+
+export function buildProspectusSummaryPrompt(input: ProspectusGeminiInput): string {
+  const safeText = input.sectionText.slice(0, MAX_PROSPECTUS_GEMINI_INPUT_CHARS);
+  return [
+    `You are summarising official SEBI IPO prospectus text for "${input.companyName}".`,
+    "Rules:",
+    "1. Summarise ONLY what the provided text explicitly states.",
+    "2. Use plain English and a strictly neutral, factual tone.",
+    '3. Do NOT include any recommendation, rating, price target, "undervalued", "good", "buy", "subscribe", "avoid", or predictions.',
+    `4. "businessOverview": concise factual summary of what the company does (maximum ${MAX_BUSINESS_OVERVIEW_CHARS} characters), or null if the text is unclear or does not describe the business.`,
+    '5. "pageRef": the integer page number of the Business Overview section from the provided header, or null if businessOverview is null.',
+    `6. "objects": array of objects of the issue/offer stated in the text. Each item has "text" (maximum ${MAX_OBJECT_TEXT_CHARS} characters, factual) and "amountCr" (number in INR Crore, or null if not stated). Return an empty array [] if unclear or not present.`,
+    "7. Return strictly valid JSON matching the schema.",
+    "",
+    "Prospectus excerpt:",
+    safeText
+  ].join("\n");
+}
+
+async function callGeminiProspectusSummary(
+  input: ProspectusGeminiInput,
+  apiKey: string,
+  model: string
+): Promise<unknown | null> {
+  if (!apiKey) return null;
+
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const prompt = buildProspectusSummaryPrompt(input);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      signal: AbortSignal.timeout(20_000),
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey
+      },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0,
+          responseMimeType: "application/json",
+          responseSchema: PROSPECTUS_RESPONSE_SCHEMA
+        }
+      })
+    });
+
+    if (!res.ok) {
+      return null;
+    }
+
+    const payload = (await res.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string }> };
+      }>;
+    };
+    const text = payload.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!text) return null;
+    return JSON.parse(text);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[prospectus-summary] Gemini error: ${sanitizeSecret(msg, apiKey)}`);
+    return null;
+  }
+}
+
+function selectSebiDocumentForMainboardItem(
+  item: IpoBundleItem
+): { documentUrl: string; source: ProspectusDocumentSource } | null {
+  if (item.boardType !== "MAINBOARD") return null;
+
+  const prospectusCheck = validateSebiUrl(item.prospectusUrl);
+  if (prospectusCheck.ok) {
+    return { documentUrl: prospectusCheck.url, source: "Prospectus" };
+  }
+
+  const rhpCheck = validateSebiUrl(item.rhpUrl);
+  if (rhpCheck.ok) {
+    return { documentUrl: rhpCheck.url, source: "RHP" };
+  }
+
+  return null;
+}
+
+function hasValidStoredOverviewForUrl(item: IpoBundleItem, documentUrl: string): boolean {
+  const existing = item.businessOverview;
+  return Boolean(
+    existing &&
+      existing.documentUrl === documentUrl &&
+      typeof existing.text === "string" &&
+      existing.text.trim().length > 0 &&
+      Number.isInteger(existing.pageRef) &&
+      existing.pageRef > 0
+  );
+}
+
+/**
+ * Extracts Business Overview and Objects of the Issue from SEBI RHP/Prospectus PDFs
+ * strictly in memory for eligible MAINBOARD items, summarises with Gemini (max 3 calls/run),
+ * validates strictly with Zod + forbidden-word rules, and writes only valid values without
+ * ever overwriting a good stored value with null or modifying `documentsSource`.
+ */
+export async function enrichBundleWithProspectusSummaries(
+  items: readonly IpoBundleItem[],
+  options: EnrichProspectusOptions = {}
+): Promise<ProspectusEnrichmentResult> {
+  const maxGeminiCalls = options.maxGeminiCalls ?? MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN;
+  const apiKey = (options.apiKey ?? process.env.GEMINI_API_KEY ?? "").trim();
+  const model =
+    (options.model ?? process.env.GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL).trim() ||
+    DEFAULT_GEMINI_MODEL;
+  const pdfCache = options.pdfCache ?? new Map<string, PdfPageChunk[]>();
+
+  const fetchDetailPage: (url: string) => Promise<DetailPageFetchResult> =
+    options.fetchDetailPage ??
+    (async (url: string) => {
+      if (options.httpClient) {
+        const res = await options.httpClient.fetchText(url, {
+          timeoutMs: PROSPECTUS_PDF_TIMEOUT_MS,
+          maxRetries: 1
+        });
+        return { ok: res.ok, body: res.body, error: res.error };
+      }
+      try {
+        const res = await fetch(url, {
+          method: "GET",
+          redirect: "follow",
+          signal: AbortSignal.timeout(PROSPECTUS_PDF_TIMEOUT_MS),
+          headers: {
+            "User-Agent": PROSPECTUS_BROWSER_USER_AGENT,
+            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8"
+          }
+        });
+        const body = await res.text();
+        return {
+          ok: res.ok,
+          body,
+          ...(res.ok ? {} : { error: `HTTP ${res.status}` })
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, body: "", error: msg };
+      }
+    });
+
+  const downloadPdf = options.downloadPdf ?? ((pdfUrl: string) => downloadSebiPdfInMemory(pdfUrl));
+  const extractPdfPages = options.extractPdfPages ?? extractPdfTextPages;
+  const isGeminiReady =
+    options.isGeminiAvailable ?? (() => Boolean(options.summarizeSections || apiKey.length > 0));
+  const summarizeSections =
+    options.summarizeSections ??
+    ((input: ProspectusGeminiInput) => callGeminiProspectusSummary(input, apiKey, model));
+
+  const idsProcessed: string[] = [];
+  const pagesFound: ProspectusPagesFoundEntry[] = [];
+  const rejected: ProspectusRejectedEntry[] = [];
+  let geminiCallsUsed = 0;
+
+  const updatedItems: IpoBundleItem[] = [];
+
+  for (const item of items) {
+    const selected = selectSebiDocumentForMainboardItem(item);
+    if (!selected) {
+      updatedItems.push(item);
+      continue;
+    }
+
+    // Re-parse only when the document URL changes
+    if (hasValidStoredOverviewForUrl(item, selected.documentUrl)) {
+      updatedItems.push(item);
+      continue;
+    }
+
+    if (geminiCallsUsed >= maxGeminiCalls) {
+      updatedItems.push(item);
+      continue;
+    }
+
+    if (!isGeminiReady()) {
+      updatedItems.push(item);
+      continue;
+    }
+
+    idsProcessed.push(item.id);
+
+    // Resolve SEBI PDF link(s)
+    let pdfCandidates: string[] = [];
+    if (isValidSebiPdfUrl(selected.documentUrl)) {
+      pdfCandidates = [selected.documentUrl];
+    } else {
+      const detailRes = await fetchDetailPage(selected.documentUrl);
+      if (!detailRes.ok || !detailRes.body) {
+        rejected.push({
+          id: item.id,
+          reason: `detail_page_fetch_failed:${detailRes.error ?? "empty_body"}`
+        });
+        updatedItems.push(item);
+        continue;
+      }
+      pdfCandidates = extractSebiPdfLinksFromDetailHtml(detailRes.body, selected.documentUrl);
+      if (pdfCandidates.length === 0) {
+        rejected.push({ id: item.id, reason: "no_sebi_pdf_link" });
+        updatedItems.push(item);
+        continue;
+      }
+    }
+
+    // Download & extract text (in-memory only, cached per run by PDF URL)
+    let pages: PdfPageChunk[] | null = null;
+    let lastPdfError = "pdf_download_failed";
+
+    for (const pdfUrl of pdfCandidates) {
+      const cached = pdfCache.get(pdfUrl);
+      if (cached) {
+        pages = cached;
+        break;
+      }
+
+      const downloaded = await downloadPdf(pdfUrl);
+      if (!downloaded.ok) {
+        lastPdfError = downloaded.reason;
+        continue;
+      }
+
+      try {
+        const extracted = await extractPdfPages(downloaded.bytes);
+        pdfCache.set(pdfUrl, extracted);
+        pages = extracted;
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastPdfError = `pdf_extract_error:${msg.slice(0, 100)}`;
+      }
+    }
+
+    if (!pages || pages.length === 0) {
+      rejected.push({ id: item.id, reason: lastPdfError });
+      updatedItems.push(item);
+      continue;
+    }
+
+    const sections = findProspectusSections(pages, MAX_PROSPECTUS_GEMINI_INPUT_CHARS);
+    const businessPageRef = sections.businessOverview?.pageRef ?? null;
+    const objectsPageRef = sections.objectsOfIssue?.pageRef ?? null;
+
+    if (businessPageRef !== null || objectsPageRef !== null) {
+      pagesFound.push({
+        id: item.id,
+        businessOverviewPageRef: businessPageRef,
+        objectsOfIssuePageRef: objectsPageRef
+      });
+    }
+
+    if (!sections.combinedText.trim()) {
+      rejected.push({ id: item.id, reason: "sections_not_found" });
+      updatedItems.push(item);
+      continue;
+    }
+
+    geminiCallsUsed += 1;
+    const rawOutput = await summarizeSections({
+      companyName: item.companyName,
+      sectionText: sections.combinedText,
+      businessOverviewPageRef: businessPageRef,
+      objectsOfIssuePageRef: objectsPageRef
+    });
+
+    if (rawOutput === null || rawOutput === undefined) {
+      rejected.push({ id: item.id, reason: "gemini_empty_response" });
+      updatedItems.push(item);
+      continue;
+    }
+
+    const validation = validateProspectusSummaryOutput(rawOutput, {
+      businessOverviewPageRef: businessPageRef,
+      objectsOfIssuePageRef: objectsPageRef,
+      source: selected.source,
+      documentUrl: selected.documentUrl
+    });
+
+    if (!validation.ok) {
+      rejected.push({ id: item.id, reason: validation.reason });
+      updatedItems.push(item);
+      continue;
+    }
+
+    // Never overwrite a good stored value with null/empty; never alter documentsSource
+    const nextItem: IpoBundleItem = { ...item };
+    if (validation.businessOverview !== null) {
+      nextItem.businessOverview = validation.businessOverview;
+    }
+    if (validation.objectsOfIssue.length > 0) {
+      nextItem.objectsOfIssue = validation.objectsOfIssue;
+    }
+    updatedItems.push(nextItem);
+  }
+
+  return {
+    items: updatedItems,
+    summary: {
+      idsProcessed,
+      pagesFound,
+      geminiCallsUsed,
+      rejected
+    }
+  };
+}

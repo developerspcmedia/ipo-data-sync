@@ -2825,6 +2825,16 @@ export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleIt
       })
     : "";
   merged.documentsUpdatedAtMs = hasAnyDoc ? mergedDocsUpdatedAt : null;
+  if (primary.businessOverview?.text?.trim()) {
+    merged.businessOverview = primary.businessOverview;
+  } else if (secondary.businessOverview?.text?.trim()) {
+    merged.businessOverview = secondary.businessOverview;
+  }
+  if (primary.objectsOfIssue && primary.objectsOfIssue.length > 0) {
+    merged.objectsOfIssue = primary.objectsOfIssue;
+  } else if (secondary.objectsOfIssue && secondary.objectsOfIssue.length > 0) {
+    merged.objectsOfIssue = secondary.objectsOfIssue;
+  }
   if (!mergedHasAnySubMetric) {
     delete merged.subTotalSource;
     delete merged.subscriptionSource;
@@ -4012,6 +4022,8 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
         rhpUrl: item.rhpUrl ?? "",
         prospectusUrl: item.prospectusUrl ?? "",
         documentsSource: item.documentsSource ?? "",
+        businessOverview: item.businessOverview ?? null,
+        objectsOfIssue: item.objectsOfIssue ?? [],
         sources: [...item.sources].map(sanitizeSourceName).sort()
       };
     });
@@ -4496,6 +4508,12 @@ export function mergeIpoCatalogWithStats(
             Number.isFinite(matchedExisting.documentsUpdatedAtMs)
               ? matchedExisting.documentsUpdatedAtMs
               : null;
+        }
+        if (matchedExisting.businessOverview?.text?.trim()) {
+          target.businessOverview = matchedExisting.businessOverview;
+        }
+        if (matchedExisting.objectsOfIssue && matchedExisting.objectsOfIssue.length > 0) {
+          target.objectsOfIssue = matchedExisting.objectsOfIssue;
         }
       }
     }

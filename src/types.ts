@@ -89,6 +89,23 @@ export interface IpoBundleItem {
   prospectusUrl?: string;
   documentsSource?: string;
   documentsUpdatedAtMs?: number | null;
+  businessOverview?: ProspectusBusinessOverview;
+  objectsOfIssue?: ProspectusObjectOfIssue[];
+}
+
+export type ProspectusDocumentSource = "RHP" | "Prospectus";
+
+export interface ProspectusBusinessOverview {
+  text: string;
+  pageRef: number;
+  source: ProspectusDocumentSource;
+  documentUrl: string;
+}
+
+export interface ProspectusObjectOfIssue {
+  text: string;
+  amountCr: number | null;
+  pageRef: number;
 }
 
 export type OfferDocumentField = "drhpUrl" | "rhpUrl" | "prospectusUrl";

@@ -151,6 +151,11 @@ export interface IpoOverrideRecord {
   priceHigh?: number;
 }
 
+export interface DroppedNonIpoNotice {
+  id: string;
+  companyName: string;
+}
+
 export interface DroppedByReason {
   tooOld: number;
   tooFarFuture: number;

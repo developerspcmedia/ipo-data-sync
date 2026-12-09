@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  cleanAndDedupeBaseList,
+  isNonIpoNseCurrentOnlyEntry,
+  mergeIpoCatalogWithStats,
+  selectRelevantIpos
+} from "../src/merge.js";
+import {
   downloadSebiPdfInMemory,
   enrichBundleWithProspectusSummaries,
   extractPdfTextPages,
@@ -9,6 +15,8 @@ import {
   MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN,
   MAX_PROSPECTUS_GEMINI_INPUT_CHARS,
   PROSPECTUS_PDF_MAX_BYTES,
+  PROSPECTUS_PDF_RETRY_DELAY_MS,
+  PROSPECTUS_PDF_TIMEOUT_MS,
   validateProspectusSummaryOutput,
   type PdfPageChunk
 } from "../src/prospectusSummary.js";
@@ -590,5 +598,301 @@ describe("prospectusSummary", () => {
       { text: "New winding plant", amountCr: 180, pageRef: 22 }
     ]);
     expect(writtenItem.documentsSource).toBe("SEBI");
+  });
+
+  it("retries a PDF download once after 5s on timeout, logs pdf_download_retry with id, and writes the summary on second-attempt success", async () => {
+    expect(PROSPECTUS_PDF_TIMEOUT_MS).toBe(60_000);
+    expect(PROSPECTUS_PDF_RETRY_DELAY_MS).toBe(5_000);
+    expect(PROSPECTUS_PDF_MAX_BYTES).toBe(15 * 1024 * 1024);
+
+    const item = makeBundleItem({
+      id: "monomark-engineering-mainboard",
+      companyName: "Monomark Engineering India Limited",
+      rhpUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/monomark-rhp.html",
+      documentsSource: "SEBI"
+    });
+
+    const validPdfBytes = buildMinimalPdfBytes([
+      ["OUR BUSINESS", "Monomark manufactures industrial marking systems in Gujarat."],
+      ["OBJECTS OF THE ISSUE", "1. Working capital requirements: Rs. 45 Crore"]
+    ]);
+
+    let pdfFetchCalls = 0;
+    const sleepSpy = vi.fn(async (_ms: number) => {});
+    const logs: string[] = [];
+
+    const res = await enrichBundleWithProspectusSummaries([item], {
+      log: (line) => logs.push(line),
+      pdfSleepFn: sleepSpy,
+      fetchDetailPage: async () => ({
+        ok: true,
+        body: `<a href="https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/monomark_abridged.pdf">Abridged Prospectus</a>`
+      }),
+      pdfFetchImpl: (async () => {
+        pdfFetchCalls += 1;
+        if (pdfFetchCalls === 1) {
+          const timeoutErr = new Error("The operation was aborted due to timeout");
+          timeoutErr.name = "TimeoutError";
+          throw timeoutErr;
+        }
+        return new Response(validPdfBytes, {
+          status: 200,
+          headers: { "content-type": "application/pdf" }
+        });
+      }) as typeof fetch,
+      summarizeSections: async () => ({
+        businessOverview: "Monomark manufactures industrial marking systems in Gujarat.",
+        pageRef: 1,
+        objects: [{ text: "Working capital requirements", amountCr: 45 }]
+      })
+    });
+
+    expect(pdfFetchCalls).toBe(2);
+    expect(sleepSpy).toHaveBeenCalledTimes(1);
+    expect(sleepSpy).toHaveBeenCalledWith(5_000);
+
+    const retryLogs = logs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === "pdf_download_retry");
+    expect(retryLogs).toHaveLength(1);
+    expect(retryLogs[0].id).toBe("monomark-engineering-mainboard");
+
+    expect(res.items[0].businessOverview).toEqual({
+      text: "Monomark manufactures industrial marking systems in Gujarat.",
+      pageRef: 1,
+      source: "RHP",
+      documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/monomark-rhp.html"
+    });
+    expect(res.items[0].objectsOfIssue).toEqual([
+      { text: "Working capital requirements", amountCr: 45, pageRef: 2 }
+    ]);
+    expect(res.summary.rejected).toEqual([]);
+  });
+
+  it("retries at most once on repeated PDF timeout and does not retry HTTP 404 or >15 MB errors", async () => {
+    let timeoutAttempts = 0;
+    const sleepSpy = vi.fn(async (_ms: number) => {});
+    const retryLogs: string[] = [];
+
+    const timedOut = await downloadSebiPdfInMemory(
+      "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/swara.pdf",
+      {
+        itemId: "swara-baby-products-mainboard",
+        log: (line) => retryLogs.push(line),
+        sleepFn: sleepSpy,
+        fetchImpl: (async () => {
+          timeoutAttempts += 1;
+          const err = new Error("The operation timed out");
+          err.name = "TimeoutError";
+          throw err;
+        }) as typeof fetch
+      }
+    );
+
+    expect(timedOut.ok).toBe(false);
+    expect(timeoutAttempts).toBe(2);
+    expect(sleepSpy).toHaveBeenCalledTimes(1);
+    expect(retryLogs).toHaveLength(1);
+    expect(JSON.parse(retryLogs[0]).event).toBe("pdf_download_retry");
+    expect(JSON.parse(retryLogs[0]).id).toBe("swara-baby-products-mainboard");
+
+    let http404Attempts = 0;
+    const notFound = await downloadSebiPdfInMemory(
+      "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/missing.pdf",
+      {
+        sleepFn: sleepSpy,
+        fetchImpl: (async () => {
+          http404Attempts += 1;
+          return new Response("Not Found", { status: 404 });
+        }) as typeof fetch
+      }
+    );
+    expect(notFound).toEqual({ ok: false, reason: "pdf_http_404" });
+    expect(http404Attempts).toBe(1);
+  });
+});
+
+describe("non-IPO nse_current exclusion", () => {
+  it("drops an NSE-only (nse_current) item with lotSize 0 and no openDate/allotmentDate, and logs droppedNonIpo", async () => {
+    const nowMs = Date.UTC(2026, 11, 8, 6, 0, 0);
+
+    const adaniNonIpo = makeBundleItem({
+      id: "adani-enterprises-mainboard",
+      companyName: "Adani Enterprises Limited",
+      normalizedKey: "adani enterprises",
+      lotSize: 0,
+      openDate: "",
+      closeDate: "",
+      allotmentDate: "",
+      listingDate: "",
+      priceLow: 1000,
+      priceHigh: 1000,
+      lastRealPriceLow: 0,
+      lastRealPriceHigh: 0,
+      sources: ["nse_current"]
+    });
+
+    const validIpo = makeBundleItem({
+      id: "encube-ethicals-mainboard",
+      companyName: "Encube Ethicals Limited",
+      normalizedKey: "encube ethicals",
+      lotSize: 30,
+      openDate: "15 Dec 2026",
+      closeDate: "17 Dec 2026",
+      allotmentDate: "18 Dec 2026",
+      listingDate: "22 Dec 2026",
+      sources: ["nse_current"]
+    });
+
+    expect(isNonIpoNseCurrentOnlyEntry(adaniNonIpo)).toBe(true);
+    expect(isNonIpoNseCurrentOnlyEntry(validIpo)).toBe(false);
+
+    const selected = selectRelevantIpos([adaniNonIpo, validIpo], nowMs);
+    expect(selected.ipos.map((i) => i.id)).toEqual(["encube-ethicals-mainboard"]);
+    expect(selected.droppedNonIpo).toEqual([
+      { id: "adani-enterprises-mainboard", companyName: "Adani Enterprises Limited" }
+    ]);
+
+    // Also purged from existing base list cleanly
+    const cleaned = cleanAndDedupeBaseList([adaniNonIpo, validIpo], nowMs);
+    expect(cleaned.cleaned.map((i) => i.id)).toEqual(["encube-ethicals-mainboard"]);
+    expect(cleaned.droppedNonIpo).toEqual([
+      { id: "adani-enterprises-mainboard", companyName: "Adani Enterprises Limited" }
+    ]);
+
+    // End-to-end via runSyncPipeline logs droppedNonIpo with id and companyName
+    const logs: string[] = [];
+    let writtenBundle: Omit<IpoLiveBundleDoc, "updatedAt"> | null = null;
+    await runSyncPipeline({
+      runMode: "catalog",
+      nowMs,
+      log: (line) => logs.push(line),
+      documentOverrides: {},
+      registrarOverrides: {},
+      store: {
+        readBundle: async () => null,
+        readMeta: async () => null,
+        writeBundle: async (doc) => {
+          writtenBundle = doc;
+        },
+        writeMeta: async () => {}
+      },
+      fetchSources: async () => [
+        {
+          sourceName: "nse_current",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Adani Enterprises Limited",
+              boardType: "MAINBOARD",
+              priceLow: 1000,
+              priceHigh: 1000,
+              lotSize: 0,
+              source: "nse_current",
+              isAuthoritative: true
+            },
+            {
+              companyName: "Encube Ethicals Limited",
+              boardType: "MAINBOARD",
+              openDate: "15 Dec 2026",
+              closeDate: "17 Dec 2026",
+              allotmentDate: "18 Dec 2026",
+              listingDate: "22 Dec 2026",
+              priceLow: 400,
+              priceHigh: 420,
+              lotSize: 35,
+              issueSizeCr: 800,
+              source: "nse_current",
+              isAuthoritative: true
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    const droppedLogs = logs
+      .map((line) => {
+        try {
+          return JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .filter((entry): entry is Record<string, unknown> => entry?.event === "droppedNonIpo");
+
+    expect(droppedLogs).toEqual([
+      {
+        event: "droppedNonIpo",
+        id: "adani-enterprises-mainboard",
+        companyName: "Adani Enterprises Limited"
+      }
+    ]);
+    expect(writtenBundle!.ipos.map((i) => i.companyName)).toEqual(["Encube Ethicals Limited"]);
+  });
+
+  it("does NOT drop an item with investorgain as a source even when lotSize is 0 and open/allotment dates are missing", () => {
+    const nowMs = Date.UTC(2026, 11, 8, 6, 0, 0);
+
+    const igOnlyLotZero = makeBundleItem({
+      id: "alpha-ig-mainboard",
+      companyName: "Alpha Industrial Limited",
+      normalizedKey: "alpha industrial",
+      lotSize: 0,
+      openDate: "",
+      closeDate: "",
+      allotmentDate: "",
+      listingDate: "",
+      priceLow: 120,
+      priceHigh: 130,
+      lastRealPriceLow: 120,
+      lastRealPriceHigh: 130,
+      sources: ["investorgain_catalog"]
+    });
+
+    const nseAndIgLotZero = makeBundleItem({
+      id: "beta-both-mainboard",
+      companyName: "Beta Components Limited",
+      normalizedKey: "beta components",
+      lotSize: 0,
+      openDate: "",
+      closeDate: "",
+      allotmentDate: "",
+      listingDate: "",
+      priceLow: 200,
+      priceHigh: 210,
+      lastRealPriceLow: 200,
+      lastRealPriceHigh: 210,
+      sources: ["nse_current", "investorgain_catalog"]
+    });
+
+    expect(isNonIpoNseCurrentOnlyEntry(igOnlyLotZero)).toBe(false);
+    expect(isNonIpoNseCurrentOnlyEntry(nseAndIgLotZero)).toBe(false);
+
+    const selected = selectRelevantIpos([igOnlyLotZero, nseAndIgLotZero], nowMs);
+    expect(selected.ipos.map((i) => i.id).sort()).toEqual([
+      "alpha-ig-mainboard",
+      "beta-both-mainboard"
+    ]);
+    expect(selected.droppedNonIpo).toEqual([]);
+
+    const merged = mergeIpoCatalogWithStats(
+      [],
+      [
+        {
+          companyName: "Alpha Industrial Limited",
+          boardType: "MAINBOARD",
+          priceLow: 120,
+          priceHigh: 130,
+          lotSize: 0,
+          source: "investorgain_catalog"
+        }
+      ],
+      [],
+      nowMs
+    );
+    expect(merged.ipos.map((i) => i.companyName)).toEqual(["Alpha Industrial Limited"]);
+    expect(merged.droppedNonIpo).toEqual([]);
   });
 });

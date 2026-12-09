@@ -45,6 +45,7 @@ import type {
   BoardTypeConflict,
   DailySubscriptionEntry,
   DroppedByReason,
+  DroppedNonIpoNotice,
   FieldCoverageCounts,
   IpoBundleItem,
   IpoLiveBundleDoc,
@@ -3230,6 +3231,32 @@ function deduplicateBundleItems(
 }
 
 /**
+ * Identifies non-IPO exchange listings (e.g. NCDs/debentures/OFS) that appear ONLY in
+ * `nse_current` (no InvestorGain, IPOWatch, or other source) with no lotSize (0/missing),
+ * no openDate, and no allotmentDate.
+ */
+export function isNonIpoNseCurrentOnlyEntry(
+  item: Pick<IpoBundleItem, "sources" | "lotSize" | "openDate" | "allotmentDate">
+): boolean {
+  const normalizedSources = Array.from(
+    new Set(
+      (item.sources ?? [])
+        .map((s) => sanitizeSourceName(s).trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+  if (normalizedSources.length !== 1 || normalizedSources[0] !== "nse_current") {
+    return false;
+  }
+  const hasLotSize =
+    typeof item.lotSize === "number" && Number.isFinite(item.lotSize) && item.lotSize > 0;
+  const hasOpenDate = typeof item.openDate === "string" && item.openDate.trim().length > 0;
+  const hasAllotmentDate =
+    typeof item.allotmentDate === "string" && item.allotmentDate.trim().length > 0;
+  return !hasLotSize && !hasOpenDate && !hasAllotmentDate;
+}
+
+/**
  * Purges junk items and collapses canonical duplicates on the stored base list.
  * Runs at the start of EVERY run mode (catalog, subscription, all) before any other step.
  */
@@ -3239,14 +3266,22 @@ export function cleanAndDedupeBaseList(
 ): {
   cleaned: IpoBundleItem[];
   purgedIds: string[];
+  droppedNonIpo: DroppedNonIpoNotice[];
   junkPurged: number;
   duplicatesMerged: number;
 } {
   const purgedIds: string[] = [];
+  const droppedNonIpo: DroppedNonIpoNotice[] = [];
   const kept: IpoBundleItem[] = [];
 
   for (const rawItem of items) {
     const stripped = normalizeStoredSubscriptionFields(rawItem);
+    if (isNonIpoNseCurrentOnlyEntry(stripped)) {
+      const id = stripped.id || makeIpoId(stripped.normalizedKey || normalizeCompanyKey(stripped.companyName), stripped.boardType);
+      purgedIds.push(id || stripped.companyName);
+      droppedNonIpo.push({ id, companyName: stripped.companyName });
+      continue;
+    }
     if (isJunkStoredItem(stripped, nowMs)) {
       purgedIds.push(stripped.id || stripped.companyName);
       continue;
@@ -3258,6 +3293,7 @@ export function cleanAndDedupeBaseList(
   return {
     cleaned,
     purgedIds,
+    droppedNonIpo,
     junkPurged: purgedIds.length,
     duplicatesMerged
   };
@@ -3452,7 +3488,7 @@ export function selectRelevantIpos(
   maxIposActive: number = parseMaxIposActive(),
   preDropped?: Partial<DroppedByReason>,
   maxIposListed: number = parseMaxIposListed()
-): { ipos: IpoBundleItem[]; stats: SelectionStats } {
+): { ipos: IpoBundleItem[]; stats: SelectionStats; droppedNonIpo: DroppedNonIpoNotice[] } {
   const effectiveActiveCap = parseMaxIposActive(maxIposActive);
   const effectiveListedCap = parseMaxIposListed(maxIposListed);
   const droppedByReason: DroppedByReason = {
@@ -3467,6 +3503,7 @@ export function selectRelevantIpos(
     overUndatedCap: preDropped?.overUndatedCap ?? 0,
     noCatalogMatch: preDropped?.noCatalogMatch ?? 0
   };
+  const droppedNonIpo: DroppedNonIpoNotice[] = [];
 
   const today = startOfIstDayMs(nowMs);
   const deduped = deduplicateBundleItems(candidates, nowMs);
@@ -3495,6 +3532,12 @@ export function selectRelevantIpos(
       continue;
     }
 
+    const itemId = rawItem.id || makeIpoId(normalizedKey, rawItem.boardType);
+    if (isNonIpoNseCurrentOnlyEntry(rawItem)) {
+      droppedNonIpo.push({ id: itemId, companyName: cleanedName });
+      continue;
+    }
+
     const openMs = parseFlexibleDateMs(rawItem.openDate, nowMs);
     const closeMs = parseFlexibleDateMs(rawItem.closeDate, nowMs);
     const listingMs = parseFlexibleDateMs(rawItem.listingDate, nowMs);
@@ -3503,7 +3546,7 @@ export function selectRelevantIpos(
       ...rawItem,
       companyName: cleanedName,
       normalizedKey,
-      id: rawItem.id || makeIpoId(normalizedKey, rawItem.boardType),
+      id: itemId,
       status
     };
 
@@ -3678,7 +3721,7 @@ export function selectRelevantIpos(
       listedCount: selectedListed.length
     }
   );
-  return { ipos: selected, stats };
+  return { ipos: selected, stats, droppedNonIpo };
 }
 
 /**
@@ -3714,6 +3757,7 @@ export function patchCatalogWithIncrementalUpdates(
   subscriptionNseIgnored: SubscriptionNseIgnoredNotice[];
   carriedByListingWindow: string[];
   listedFromIpowatch: string[];
+  droppedNonIpo: DroppedNonIpoNotice[];
   subscriptionRowsMatched: number;
   duplicatesMerged: number;
 } {
@@ -3850,6 +3894,7 @@ export function patchCatalogWithIncrementalUpdates(
     subscriptionNseIgnored,
     carriedByListingWindow: [],
     listedFromIpowatch: [],
+    droppedNonIpo: [],
     subscriptionRowsMatched,
     duplicatesMerged
   };
@@ -4068,6 +4113,7 @@ export function mergeIpoCatalogWithStats(
   subscriptionNseIgnored: SubscriptionNseIgnoredNotice[];
   carriedByListingWindow: string[];
   listedFromIpowatch: string[];
+  droppedNonIpo: DroppedNonIpoNotice[];
   subscriptionRowsMatched: number;
   duplicatesMerged: number;
 } {
@@ -5092,6 +5138,7 @@ export function mergeIpoCatalogWithStats(
     subscriptionNseIgnored,
     carriedByListingWindow,
     listedFromIpowatch,
+    droppedNonIpo: selection.droppedNonIpo,
     subscriptionRowsMatched,
     duplicatesMerged
   };

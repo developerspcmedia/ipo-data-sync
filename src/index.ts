@@ -51,8 +51,8 @@ async function main(): Promise<void> {
         context?.dailySubTargets ?? []
       ),
     fetchOfferDocuments: () => fetchSebiOfferDocuments(httpClient, console.log),
-    enrichProspectusSummaries: (items) =>
-      enrichBundleWithProspectusSummaries(items, { httpClient }),
+    enrichProspectusSummaries: (items, log) =>
+      enrichBundleWithProspectusSummaries(items, { httpClient, log: log ?? console.log }),
     getGeminiCallsUsed: () => gemini.getCallsUsed()
   });
 

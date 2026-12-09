@@ -10,7 +10,9 @@ import type {
   ProspectusObjectOfIssue
 } from "./types.js";
 
-export const PROSPECTUS_PDF_TIMEOUT_MS = 30_000;
+export const PROSPECTUS_PDF_TIMEOUT_MS = 60_000;
+export const PROSPECTUS_PDF_RETRY_DELAY_MS = 5_000;
+export const PROSPECTUS_PDF_MAX_RETRIES = 1;
 export const PROSPECTUS_PDF_MAX_BYTES = 15 * 1024 * 1024; // 15 MB strict cap
 export const MAX_PROSPECTUS_GEMINI_INPUT_CHARS = 6_000;
 export const MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN = 3;
@@ -86,7 +88,11 @@ export interface ProspectusGeminiInput {
 export interface EnrichProspectusOptions {
   httpClient?: PoliteHttpClient;
   fetchDetailPage?: (url: string) => Promise<DetailPageFetchResult>;
-  downloadPdf?: (pdfUrl: string) => Promise<PdfDownloadResult>;
+  downloadPdf?: (pdfUrl: string, itemId?: string) => Promise<PdfDownloadResult>;
+  pdfFetchImpl?: typeof fetch;
+  pdfTimeoutMs?: number;
+  pdfRetryDelayMs?: number;
+  pdfSleepFn?: (ms: number) => Promise<void>;
   extractPdfPages?: (pdfBytes: Uint8Array) => Promise<PdfPageChunk[]>;
   summarizeSections?: (input: ProspectusGeminiInput) => Promise<unknown | null>;
   isGeminiAvailable?: () => boolean;
@@ -94,6 +100,7 @@ export interface EnrichProspectusOptions {
   apiKey?: string;
   model?: string;
   pdfCache?: Map<string, PdfPageChunk[]>;
+  log?: (line: string) => void;
 }
 
 export const ProspectusGeminiOutputSchema = z.object({
@@ -283,8 +290,34 @@ function hasPdfMagicHeader(bytes: Uint8Array): boolean {
   return probeText.includes("%PDF-");
 }
 
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryablePdfDownloadError(err: unknown): boolean {
+  if (!(err instanceof Error)) return true;
+  const name = err.name.toLowerCase();
+  const message = err.message.toLowerCase();
+  if (
+    name === "timeouterror" ||
+    name === "aborterror" ||
+    err instanceof TypeError ||
+    /timeout|timed?\s*out|aborted|network|fetch failed|econnreset|etimedout|enotfound|eai_again|econnrefused|epipe|socket|und_err_/i.test(
+      message
+    )
+  ) {
+    return true;
+  }
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause instanceof Error) {
+    return isRetryablePdfDownloadError(cause);
+  }
+  return false;
+}
+
 /**
- * Downloads a SEBI PDF strictly in memory with a browser User-Agent, 30s timeout,
+ * Downloads a SEBI PDF strictly in memory with a browser User-Agent, 60s timeout,
+ * 1 retry after 5 seconds on timeout or network error (logging `pdf_download_retry`),
  * and strict 15 MB size limit (checked both via Content-Length and while streaming).
  * Never writes anything to disk.
  */
@@ -293,127 +326,152 @@ export async function downloadSebiPdfInMemory(
   options: {
     timeoutMs?: number;
     maxBytes?: number;
+    maxRetries?: number;
+    retryDelayMs?: number;
+    itemId?: string;
+    log?: (line: string) => void;
+    sleepFn?: (ms: number) => Promise<void>;
     fetchImpl?: typeof fetch;
   } = {}
 ): Promise<PdfDownloadResult> {
   const timeoutMs = options.timeoutMs ?? PROSPECTUS_PDF_TIMEOUT_MS;
   const maxBytes = options.maxBytes ?? PROSPECTUS_PDF_MAX_BYTES;
+  const maxRetries = options.maxRetries ?? PROSPECTUS_PDF_MAX_RETRIES;
+  const retryDelayMs = options.retryDelayMs ?? PROSPECTUS_PDF_RETRY_DELAY_MS;
+  const log = options.log ?? console.log;
+  const sleepFn = options.sleepFn ?? defaultSleep;
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  let currentUrl = pdfUrl;
-  const initialCheck = validateSebiUrl(currentUrl, { requirePdf: true });
+  const initialCheck = validateSebiUrl(pdfUrl, { requirePdf: true });
   if (!initialCheck.ok) {
     return { ok: false, reason: `invalid_pdf_url:${initialCheck.reason}` };
   }
-  currentUrl = initialCheck.url;
 
-  try {
-    let res: Response | null = null;
-    for (let hop = 0; hop <= MAX_SEBI_REDIRECTS; hop++) {
-      const attempt = await fetchImpl(currentUrl, {
-        method: "GET",
-        redirect: "manual",
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: {
-          "User-Agent": PROSPECTUS_BROWSER_USER_AGENT,
-          Accept: "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8",
-          "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8"
-        }
-      });
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let currentUrl = initialCheck.url;
 
-      if (
-        attempt.status === 301 ||
-        attempt.status === 302 ||
-        attempt.status === 307 ||
-        attempt.status === 308
-      ) {
-        const location = attempt.headers.get("location");
-        if (!location || hop === MAX_SEBI_REDIRECTS) {
-          return { ok: false, reason: `pdf_redirect_error:${attempt.status}` };
+    try {
+      let res: Response | null = null;
+      for (let hop = 0; hop <= MAX_SEBI_REDIRECTS; hop++) {
+        const attemptRes = await fetchImpl(currentUrl, {
+          method: "GET",
+          redirect: "manual",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            "User-Agent": PROSPECTUS_BROWSER_USER_AGENT,
+            Accept: "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8"
+          }
+        });
+
+        if (
+          attemptRes.status === 301 ||
+          attemptRes.status === 302 ||
+          attemptRes.status === 307 ||
+          attemptRes.status === 308
+        ) {
+          const location = attemptRes.headers.get("location");
+          if (!location || hop === MAX_SEBI_REDIRECTS) {
+            return { ok: false, reason: `pdf_redirect_error:${attemptRes.status}` };
+          }
+          const nextUrl = new URL(location, currentUrl).toString();
+          const nextCheck = validateSebiUrl(nextUrl, { requirePdf: true });
+          if (!nextCheck.ok) {
+            return { ok: false, reason: `pdf_redirect_disallowed:${nextCheck.reason}` };
+          }
+          currentUrl = nextCheck.url;
+          continue;
         }
-        const nextUrl = new URL(location, currentUrl).toString();
-        const nextCheck = validateSebiUrl(nextUrl, { requirePdf: true });
-        if (!nextCheck.ok) {
-          return { ok: false, reason: `pdf_redirect_disallowed:${nextCheck.reason}` };
-        }
-        currentUrl = nextCheck.url;
-        continue;
+
+        res = attemptRes;
+        break;
       }
 
-      res = attempt;
-      break;
-    }
+      if (!res) {
+        return { ok: false, reason: "pdf_no_response" };
+      }
+      if (!res.ok) {
+        return { ok: false, reason: `pdf_http_${res.status}` };
+      }
 
-    if (!res) {
-      return { ok: false, reason: "pdf_no_response" };
-    }
-    if (!res.ok) {
-      return { ok: false, reason: `pdf_http_${res.status}` };
-    }
+      const contentLengthHeader = res.headers.get("content-length");
+      if (contentLengthHeader) {
+        const declaredBytes = Number.parseInt(contentLengthHeader.trim(), 10);
+        if (Number.isFinite(declaredBytes)) {
+          if (declaredBytes <= 0) {
+            await res.body?.cancel().catch(() => {});
+            return { ok: false, reason: "pdf_empty" };
+          }
+          if (declaredBytes > maxBytes) {
+            await res.body?.cancel().catch(() => {});
+            return { ok: false, reason: "pdf_size_exceeds_limit" };
+          }
+        }
+      }
 
-    const contentLengthHeader = res.headers.get("content-length");
-    if (contentLengthHeader) {
-      const declaredBytes = Number.parseInt(contentLengthHeader.trim(), 10);
-      if (Number.isFinite(declaredBytes)) {
-        if (declaredBytes <= 0) {
-          await res.body?.cancel().catch(() => {});
+      let bytes: Uint8Array;
+      if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return { ok: false, reason: "pdf_size_exceeds_limit" };
+          }
+          chunks.push(value);
+        }
+
+        if (totalBytes === 0) {
           return { ok: false, reason: "pdf_empty" };
         }
-        if (declaredBytes > maxBytes) {
-          await res.body?.cancel().catch(() => {});
+
+        bytes = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+      } else {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.byteLength === 0) {
+          return { ok: false, reason: "pdf_empty" };
+        }
+        if (buf.byteLength > maxBytes) {
           return { ok: false, reason: "pdf_size_exceeds_limit" };
         }
+        bytes = buf;
       }
+
+      if (!hasPdfMagicHeader(bytes)) {
+        return { ok: false, reason: "pdf_invalid_signature" };
+      }
+
+      return { ok: true, bytes };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt < maxRetries && isRetryablePdfDownloadError(err)) {
+        log(
+          JSON.stringify({
+            event: "pdf_download_retry",
+            id: options.itemId ?? "",
+            url: initialCheck.url,
+            reason: msg.slice(0, 120)
+          })
+        );
+        await sleepFn(retryDelayMs);
+        continue;
+      }
+      return { ok: false, reason: `pdf_download_error:${msg.slice(0, 120)}` };
     }
-
-    let bytes: Uint8Array;
-    if (res.body && typeof res.body.getReader === "function") {
-      const reader = res.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let totalBytes = 0;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel().catch(() => {});
-          return { ok: false, reason: "pdf_size_exceeds_limit" };
-        }
-        chunks.push(value);
-      }
-
-      if (totalBytes === 0) {
-        return { ok: false, reason: "pdf_empty" };
-      }
-
-      bytes = new Uint8Array(totalBytes);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-    } else {
-      const buf = new Uint8Array(await res.arrayBuffer());
-      if (buf.byteLength === 0) {
-        return { ok: false, reason: "pdf_empty" };
-      }
-      if (buf.byteLength > maxBytes) {
-        return { ok: false, reason: "pdf_size_exceeds_limit" };
-      }
-      bytes = buf;
-    }
-
-    if (!hasPdfMagicHeader(bytes)) {
-      return { ok: false, reason: "pdf_invalid_signature" };
-    }
-
-    return { ok: true, bytes };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, reason: `pdf_download_error:${msg.slice(0, 120)}` };
   }
+
+  return { ok: false, reason: "pdf_download_error:retries_exhausted" };
 }
 
 /**
@@ -1014,7 +1072,18 @@ export async function enrichBundleWithProspectusSummaries(
       }
     });
 
-  const downloadPdf = options.downloadPdf ?? ((pdfUrl: string) => downloadSebiPdfInMemory(pdfUrl));
+  const log = options.log ?? console.log;
+  const downloadPdf =
+    options.downloadPdf ??
+    ((pdfUrl: string, itemId?: string) =>
+      downloadSebiPdfInMemory(pdfUrl, {
+        timeoutMs: options.pdfTimeoutMs ?? PROSPECTUS_PDF_TIMEOUT_MS,
+        retryDelayMs: options.pdfRetryDelayMs ?? PROSPECTUS_PDF_RETRY_DELAY_MS,
+        itemId,
+        log,
+        sleepFn: options.pdfSleepFn,
+        fetchImpl: options.pdfFetchImpl
+      }));
   const extractPdfPages = options.extractPdfPages ?? extractPdfTextPages;
   const isGeminiReady =
     options.isGeminiAvailable ?? (() => Boolean(options.summarizeSections || apiKey.length > 0));
@@ -1087,7 +1156,7 @@ export async function enrichBundleWithProspectusSummaries(
         break;
       }
 
-      const downloaded = await downloadPdf(pdfUrl);
+      const downloaded = await downloadPdf(pdfUrl, item.id);
       if (!downloaded.ok) {
         lastPdfError = downloaded.reason;
         continue;

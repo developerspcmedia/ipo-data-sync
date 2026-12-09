@@ -302,7 +302,10 @@ export interface RunSyncDependencies {
     context?: FetchSourcesContext
   ) => Promise<SourceFetchResult[]>;
   fetchOfferDocuments?: () => Promise<SebiOfferDocumentFetchResult>;
-  enrichProspectusSummaries?: (items: IpoBundleItem[]) => Promise<ProspectusEnrichmentResult>;
+  enrichProspectusSummaries?: (
+    items: IpoBundleItem[],
+    log?: (line: string) => void
+  ) => Promise<ProspectusEnrichmentResult>;
   getGeminiCallsUsed?: () => number;
   runMode?: RunMode;
   isManualDispatch?: boolean;
@@ -373,6 +376,15 @@ export async function runSyncPipeline(
         event: "purgedJunkRecords",
         count: baseCleanup.purgedIds.length,
         ids: baseCleanup.purgedIds
+      })
+    );
+  }
+  for (const dropped of baseCleanup.droppedNonIpo) {
+    log(
+      JSON.stringify({
+        event: "droppedNonIpo",
+        id: dropped.id,
+        companyName: dropped.companyName
       })
     );
   }
@@ -792,7 +804,7 @@ export async function runSyncPipeline(
   let enrichedIpos = docOverridesResult.items;
   if (phases.runCatalog && deps.enrichProspectusSummaries) {
     try {
-      const prospectusResult = await deps.enrichProspectusSummaries(docOverridesResult.items);
+      const prospectusResult = await deps.enrichProspectusSummaries(docOverridesResult.items, log);
       enrichedIpos = prospectusResult.items;
       prospectusSummaryStats = prospectusResult.summary;
       geminiCallsUsed += prospectusSummaryStats.geminiCallsUsed;
@@ -822,6 +834,16 @@ export async function runSyncPipeline(
       junkPurged: totalJunkPurged
     })
   );
+
+  for (const dropped of mergeResult.droppedNonIpo) {
+    log(
+      JSON.stringify({
+        event: "droppedNonIpo",
+        id: dropped.id,
+        companyName: dropped.companyName
+      })
+    );
+  }
 
   // Log any field/date/subscription/issueSize/boardType conflicts resolved by priority
   for (const conflict of mergeResult.conflicts) {

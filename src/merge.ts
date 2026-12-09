@@ -3233,10 +3233,10 @@ function deduplicateBundleItems(
 /**
  * Identifies non-IPO exchange listings (e.g. NCDs/debentures/OFS) that appear ONLY in
  * `nse_current` (no InvestorGain, IPOWatch, or other source) with no lotSize (0/missing),
- * no openDate, and no allotmentDate.
+ * and both `allotmentDate` and `listingDate` empty — regardless of `openDate`/`closeDate`.
  */
 export function isNonIpoNseCurrentOnlyEntry(
-  item: Pick<IpoBundleItem, "sources" | "lotSize" | "openDate" | "allotmentDate">
+  item: Pick<IpoBundleItem, "sources" | "lotSize" | "allotmentDate" | "listingDate">
 ): boolean {
   const normalizedSources = Array.from(
     new Set(
@@ -3250,10 +3250,11 @@ export function isNonIpoNseCurrentOnlyEntry(
   }
   const hasLotSize =
     typeof item.lotSize === "number" && Number.isFinite(item.lotSize) && item.lotSize > 0;
-  const hasOpenDate = typeof item.openDate === "string" && item.openDate.trim().length > 0;
   const hasAllotmentDate =
     typeof item.allotmentDate === "string" && item.allotmentDate.trim().length > 0;
-  return !hasLotSize && !hasOpenDate && !hasAllotmentDate;
+  const hasListingDate =
+    typeof item.listingDate === "string" && item.listingDate.trim().length > 0;
+  return !hasLotSize && !hasAllotmentDate && !hasListingDate;
 }
 
 /**

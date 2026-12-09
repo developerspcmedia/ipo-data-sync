@@ -14,6 +14,8 @@ import {
   findSebiPdfUrlFromDetailHtml,
   MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN,
   MAX_PROSPECTUS_GEMINI_INPUT_CHARS,
+  modelSupportsThinkingDisable,
+  PROSPECTUS_GEMINI_RETRY_MAX_OUTPUT_TOKENS,
   PROSPECTUS_PDF_MAX_BYTES,
   PROSPECTUS_PDF_RETRY_DELAY_MS,
   PROSPECTUS_PDF_TIMEOUT_MS,
@@ -710,10 +712,167 @@ describe("prospectusSummary", () => {
     expect(notFound).toEqual({ ok: false, reason: "pdf_http_404" });
     expect(http404Attempts).toBe(1);
   });
+
+  it("logs geminiEmptyResponse with id/finishReason/model, retries once with maxOutputTokens 4096 and thinking disabled, and preserves stored summary when retry is also empty", async () => {
+    expect(PROSPECTUS_GEMINI_RETRY_MAX_OUTPUT_TOKENS).toBe(4096);
+    expect(modelSupportsThinkingDisable("gemini-2.5-flash")).toBe(true);
+    expect(modelSupportsThinkingDisable("gemini-2.5-pro")).toBe(false);
+
+    const storedOverview = {
+      text: "Encube Ethicals develops and manufactures topical pharmaceutical formulations.",
+      pageRef: 12,
+      source: "RHP" as const,
+      documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/encube-old-rhp.html"
+    };
+    const storedObjects = [
+      { text: "Expansion of topical manufacturing facility in Goa", amountCr: 220, pageRef: 24 }
+    ];
+
+    const item = makeBundleItem({
+      id: "encube-ethicals-mainboard",
+      companyName: "Encube Ethicals Limited",
+      rhpUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/encube-new-rhp.html",
+      documentsSource: "SEBI",
+      businessOverview: storedOverview,
+      objectsOfIssue: storedObjects
+    });
+
+    const requestBodies: Array<Record<string, unknown>> = [];
+    const logs: string[] = [];
+
+    const res = await enrichBundleWithProspectusSummaries([item], {
+      apiKey: "test-gemini-key",
+      model: "gemini-2.5-flash",
+      log: (line) => logs.push(line),
+      fetchDetailPage: async () => ({
+        ok: true,
+        body: `<a href="https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/encube_abridged.pdf">Abridged Prospectus</a>`
+      }),
+      downloadPdf: async () => ({
+        ok: true,
+        bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d])
+      }),
+      extractPdfPages: async () => [
+        { pageNumber: 15, text: "OUR BUSINESS\nTopical pharmaceutical formulations manufacturer." }
+      ],
+      geminiFetchImpl: (async (_url, init) => {
+        requestBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                finishReason: "MAX_TOKENS",
+                content: { parts: [] }
+              }
+            ]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }) as typeof fetch
+    });
+
+    // Called twice: initial attempt + 1 retry
+    expect(requestBodies).toHaveLength(2);
+    const retryGenConfig = requestBodies[1].generationConfig as Record<string, unknown>;
+    expect(retryGenConfig.maxOutputTokens).toBe(4096);
+    expect(retryGenConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
+
+    const emptyLogs = logs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === "geminiEmptyResponse");
+    expect(emptyLogs.length).toBeGreaterThanOrEqual(1);
+    expect(emptyLogs[0]).toMatchObject({
+      event: "geminiEmptyResponse",
+      id: "encube-ethicals-mainboard",
+      finishReason: "MAX_TOKENS",
+      model: "gemini-2.5-flash"
+    });
+
+    // Stored summary and objectsOfIssue are NEVER overwritten
+    expect(res.items[0].businessOverview).toEqual(storedOverview);
+    expect(res.items[0].objectsOfIssue).toEqual(storedObjects);
+    expect(res.summary.rejected).toEqual([
+      { id: "encube-ethicals-mainboard", reason: "gemini_empty_response_after_retry" }
+    ]);
+  });
+
+  it("writes the summary when the Gemini retry succeeds after an initial empty response", async () => {
+    const item = makeBundleItem({
+      id: "travelstack-mainboard",
+      companyName: "Travelstack Tech Limited",
+      rhpUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/travelstack-rhp.html",
+      documentsSource: "SEBI"
+    });
+
+    let callCount = 0;
+    const logs: string[] = [];
+
+    const res = await enrichBundleWithProspectusSummaries([item], {
+      apiKey: "test-gemini-key",
+      model: "gemini-2.5-flash",
+      log: (line) => logs.push(line),
+      fetchDetailPage: async () => ({
+        ok: true,
+        body: `<a href="https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/travelstack.pdf">Prospectus</a>`
+      }),
+      downloadPdf: async () => ({
+        ok: true,
+        bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d])
+      }),
+      extractPdfPages: async () => [
+        { pageNumber: 11, text: "OUR BUSINESS\nOperates a B2B travel distribution platform." },
+        { pageNumber: 21, text: "OBJECTS OF THE OFFER\n1. Technology platform investment: Rs. 60 Crore" }
+      ],
+      geminiFetchImpl: (async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({
+              candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [] } }]
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                finishReason: "STOP",
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        businessOverview: "Operates a B2B travel distribution platform.",
+                        pageRef: 11,
+                        objects: [{ text: "Technology platform investment", amountCr: 60 }]
+                      })
+                    }
+                  ]
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }) as typeof fetch
+    });
+
+    expect(callCount).toBe(2);
+    expect(res.summary.rejected).toEqual([]);
+    expect(res.items[0].businessOverview).toEqual({
+      text: "Operates a B2B travel distribution platform.",
+      pageRef: 11,
+      source: "RHP",
+      documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/travelstack-rhp.html"
+    });
+    expect(res.items[0].objectsOfIssue).toEqual([
+      { text: "Technology platform investment", amountCr: 60, pageRef: 21 }
+    ]);
+  });
 });
 
 describe("non-IPO nse_current exclusion", () => {
-  it("drops an NSE-only (nse_current) item with lotSize 0 and no openDate/allotmentDate, and logs droppedNonIpo", async () => {
+  it("drops an NSE-only (nse_current) item with lotSize 0 and empty allotment/listing dates even when openDate is set, and logs droppedNonIpo", async () => {
     const nowMs = Date.UTC(2026, 11, 8, 6, 0, 0);
 
     const adaniNonIpo = makeBundleItem({
@@ -721,8 +880,8 @@ describe("non-IPO nse_current exclusion", () => {
       companyName: "Adani Enterprises Limited",
       normalizedKey: "adani enterprises",
       lotSize: 0,
-      openDate: "",
-      closeDate: "",
+      openDate: "09 Dec 2026",
+      closeDate: "22 Dec 2026",
       allotmentDate: "",
       listingDate: "",
       priceLow: 1000,
@@ -786,6 +945,8 @@ describe("non-IPO nse_current exclusion", () => {
             {
               companyName: "Adani Enterprises Limited",
               boardType: "MAINBOARD",
+              openDate: "09 Dec 2026",
+              closeDate: "22 Dec 2026",
               priceLow: 1000,
               priceHigh: 1000,
               lotSize: 0,

@@ -16,6 +16,7 @@ export const PROSPECTUS_PDF_MAX_RETRIES = 1;
 export const PROSPECTUS_PDF_MAX_BYTES = 15 * 1024 * 1024; // 15 MB strict cap
 export const MAX_PROSPECTUS_GEMINI_INPUT_CHARS = 6_000;
 export const MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN = 3;
+export const PROSPECTUS_GEMINI_RETRY_MAX_OUTPUT_TOKENS = 4096;
 export const MAX_BUSINESS_OVERVIEW_CHARS = 300;
 export const MAX_OBJECT_TEXT_CHARS = 120;
 
@@ -85,6 +86,17 @@ export interface ProspectusGeminiInput {
   objectsOfIssuePageRef: number | null;
 }
 
+export interface ProspectusGeminiCallOptions {
+  maxOutputTokens?: number;
+  disableThinking?: boolean;
+}
+
+export interface ProspectusGeminiDetailedResponse {
+  data: unknown | null;
+  finishReason: string;
+  model: string;
+}
+
 export interface EnrichProspectusOptions {
   httpClient?: PoliteHttpClient;
   fetchDetailPage?: (url: string) => Promise<DetailPageFetchResult>;
@@ -94,7 +106,11 @@ export interface EnrichProspectusOptions {
   pdfRetryDelayMs?: number;
   pdfSleepFn?: (ms: number) => Promise<void>;
   extractPdfPages?: (pdfBytes: Uint8Array) => Promise<PdfPageChunk[]>;
-  summarizeSections?: (input: ProspectusGeminiInput) => Promise<unknown | null>;
+  summarizeSections?: (
+    input: ProspectusGeminiInput,
+    callOptions?: ProspectusGeminiCallOptions
+  ) => Promise<unknown | null>;
+  geminiFetchImpl?: typeof fetch;
   isGeminiAvailable?: () => boolean;
   maxGeminiCalls?: number;
   apiKey?: string;
@@ -945,18 +961,40 @@ export function buildProspectusSummaryPrompt(input: ProspectusGeminiInput): stri
   ].join("\n");
 }
 
-async function callGeminiProspectusSummary(
+export function modelSupportsThinkingDisable(model: string): boolean {
+  const normalized = model.trim().toLowerCase();
+  // gemini-2.5-flash and gemini-2.5-flash-lite support thinkingConfig: { thinkingBudget: 0 }
+  return /^gemini-2\.5-flash\b/.test(normalized);
+}
+
+export async function callGeminiProspectusSummary(
   input: ProspectusGeminiInput,
   apiKey: string,
-  model: string
-): Promise<unknown | null> {
-  if (!apiKey) return null;
+  model: string,
+  callOptions: ProspectusGeminiCallOptions = {},
+  fetchImpl: typeof fetch = fetch
+): Promise<ProspectusGeminiDetailedResponse> {
+  if (!apiKey) {
+    return { data: null, finishReason: "MISSING_API_KEY", model };
+  }
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const prompt = buildProspectusSummaryPrompt(input);
 
+  const generationConfig: Record<string, unknown> = {
+    temperature: 0,
+    responseMimeType: "application/json",
+    responseSchema: PROSPECTUS_RESPONSE_SCHEMA
+  };
+  if (callOptions.maxOutputTokens !== undefined) {
+    generationConfig.maxOutputTokens = callOptions.maxOutputTokens;
+  }
+  if (callOptions.disableThinking && modelSupportsThinkingDisable(model)) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
+
   try {
-    const res = await fetch(endpoint, {
+    const res = await fetchImpl(endpoint, {
       method: "POST",
       signal: AbortSignal.timeout(20_000),
       headers: {
@@ -965,30 +1003,42 @@ async function callGeminiProspectusSummary(
       },
       body: JSON.stringify({
         contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0,
-          responseMimeType: "application/json",
-          responseSchema: PROSPECTUS_RESPONSE_SCHEMA
-        }
+        generationConfig
       })
     });
 
     if (!res.ok) {
-      return null;
+      return { data: null, finishReason: `HTTP_${res.status}`, model };
     }
 
     const payload = (await res.json()) as {
       candidates?: Array<{
+        finishReason?: string;
         content?: { parts?: Array<{ text?: string }> };
       }>;
+      promptFeedback?: { blockReason?: string };
     };
-    const text = payload.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) return null;
-    return JSON.parse(text);
+    const candidate = payload.candidates?.[0];
+    const finishReason =
+      candidate?.finishReason ??
+      payload.promptFeedback?.blockReason ??
+      "EMPTY_CANDIDATES";
+    const text = candidate?.content?.parts
+      ?.map((part) => (typeof part.text === "string" ? part.text : ""))
+      .join("")
+      .trim();
+    if (!text) {
+      return { data: null, finishReason, model };
+    }
+    try {
+      return { data: JSON.parse(text), finishReason, model };
+    } catch {
+      return { data: null, finishReason: `${finishReason}_INVALID_JSON`, model };
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`[prospectus-summary] Gemini error: ${sanitizeSecret(msg, apiKey)}`);
-    return null;
+    return { data: null, finishReason: "REQUEST_ERROR", model };
   }
 }
 
@@ -1087,9 +1137,26 @@ export async function enrichBundleWithProspectusSummaries(
   const extractPdfPages = options.extractPdfPages ?? extractPdfTextPages;
   const isGeminiReady =
     options.isGeminiAvailable ?? (() => Boolean(options.summarizeSections || apiKey.length > 0));
-  const summarizeSections =
-    options.summarizeSections ??
-    ((input: ProspectusGeminiInput) => callGeminiProspectusSummary(input, apiKey, model));
+  const invokeGemini = async (
+    input: ProspectusGeminiInput,
+    callOptions: ProspectusGeminiCallOptions = {}
+  ): Promise<ProspectusGeminiDetailedResponse> => {
+    if (options.summarizeSections) {
+      const raw = await options.summarizeSections(input, callOptions);
+      return {
+        data: raw ?? null,
+        finishReason: raw === null || raw === undefined ? "EMPTY_RESPONSE" : "STOP",
+        model
+      };
+    }
+    return callGeminiProspectusSummary(
+      input,
+      apiKey,
+      model,
+      callOptions,
+      options.geminiFetchImpl ?? fetch
+    );
+  };
 
   const idsProcessed: string[] = [];
   const pagesFound: ProspectusPagesFoundEntry[] = [];
@@ -1197,19 +1264,50 @@ export async function enrichBundleWithProspectusSummaries(
       continue;
     }
 
-    geminiCallsUsed += 1;
-    const rawOutput = await summarizeSections({
+    const geminiInput: ProspectusGeminiInput = {
       companyName: item.companyName,
       sectionText: sections.combinedText,
       businessOverviewPageRef: businessPageRef,
       objectsOfIssuePageRef: objectsPageRef
-    });
+    };
 
-    if (rawOutput === null || rawOutput === undefined) {
-      rejected.push({ id: item.id, reason: "gemini_empty_response" });
-      updatedItems.push(item);
-      continue;
+    geminiCallsUsed += 1;
+    let geminiRes = await invokeGemini(geminiInput);
+
+    if (geminiRes.data === null || geminiRes.data === undefined) {
+      log(
+        JSON.stringify({
+          event: "geminiEmptyResponse",
+          id: item.id,
+          finishReason: geminiRes.finishReason,
+          model: geminiRes.model
+        })
+      );
+
+      // Retry once with maxOutputTokens 4096 and thinking disabled if the model supports it
+      geminiCallsUsed += 1;
+      geminiRes = await invokeGemini(geminiInput, {
+        maxOutputTokens: PROSPECTUS_GEMINI_RETRY_MAX_OUTPUT_TOKENS,
+        disableThinking: modelSupportsThinkingDisable(model)
+      });
+
+      if (geminiRes.data === null || geminiRes.data === undefined) {
+        log(
+          JSON.stringify({
+            event: "geminiEmptyResponse",
+            id: item.id,
+            finishReason: geminiRes.finishReason,
+            model: geminiRes.model,
+            retry: true
+          })
+        );
+        rejected.push({ id: item.id, reason: "gemini_empty_response_after_retry" });
+        updatedItems.push(item);
+        continue;
+      }
     }
+
+    const rawOutput = geminiRes.data;
 
     const validation = validateProspectusSummaryOutput(rawOutput, {
       businessOverviewPageRef: businessPageRef,

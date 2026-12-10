@@ -17,10 +17,12 @@ import {
   canonicalizeOverridesOnLoad,
   cleanAndDedupeBaseList,
   computeIposHash,
+  evaluateSubscriptionFreeze,
   finalizePriceBandsForWrite,
   hasLegacyGmpFields,
   hasLegacyGmpSourceNames,
   isClosedSubscriptionFrozen,
+  isIpoClosedBeforeTodayIst,
   MAX_BUNDLE_BYTES,
   mergeIpoCatalogWithStats,
   parseMaxIposActive,
@@ -304,7 +306,8 @@ export interface RunSyncDependencies {
   fetchOfferDocuments?: () => Promise<SebiOfferDocumentFetchResult>;
   enrichProspectusSummaries?: (
     items: IpoBundleItem[],
-    log?: (line: string) => void
+    log?: (line: string) => void,
+    nowMs?: number
   ) => Promise<ProspectusEnrichmentResult>;
   getGeminiCallsUsed?: () => number;
   runMode?: RunMode;
@@ -804,7 +807,11 @@ export async function runSyncPipeline(
   let enrichedIpos = docOverridesResult.items;
   if (phases.runCatalog && deps.enrichProspectusSummaries) {
     try {
-      const prospectusResult = await deps.enrichProspectusSummaries(docOverridesResult.items, log);
+      const prospectusResult = await deps.enrichProspectusSummaries(
+        docOverridesResult.items,
+        log,
+        nowMs
+      );
       enrichedIpos = prospectusResult.items;
       prospectusSummaryStats = prospectusResult.summary;
       geminiCallsUsed += prospectusSummaryStats.geminiCallsUsed;
@@ -1089,6 +1096,20 @@ export async function runSyncPipeline(
     })
   );
 
+  // Log any listingPrice skipped due to canonical company name mismatch
+  for (const mismatch of mergeResult.listingPriceNameMismatch) {
+    log(
+      JSON.stringify({
+        event: "listingPriceNameMismatch",
+        id: mismatch.id,
+        companyName: mismatch.companyName,
+        candidateCompanyName: mismatch.candidateCompanyName,
+        listingPrice: mismatch.candidateListingPrice,
+        source: mismatch.source
+      })
+    );
+  }
+
   // ONE subscriptionFrozen event per run: count of frozen closed IPOs and their ids
   const frozenClosedIds = finalizedIpos
     .filter((item) => isClosedSubscriptionFrozen(item, nowMs))
@@ -1100,6 +1121,32 @@ export async function runSyncPipeline(
       ids: frozenClosedIds
     })
   );
+
+  // Log subscriptionFreezeDeferred for each item whose freeze was deferred (id + reason)
+  const deferredById = new Map<string, string>();
+  for (const notice of mergeResult.subscriptionFreezeDeferred) {
+    if (!deferredById.has(notice.id)) {
+      deferredById.set(notice.id, notice.reason);
+    }
+  }
+  for (const item of finalizedIpos) {
+    if (deferredById.has(item.id)) continue;
+    if (isIpoClosedBeforeTodayIst(item, nowMs)) {
+      const decision = evaluateSubscriptionFreeze(item, nowMs);
+      if (!decision.canFreeze && decision.reason !== "no_subscription_metric") {
+        deferredById.set(item.id, decision.reason);
+      }
+    }
+  }
+  for (const [id, reason] of deferredById.entries()) {
+    log(
+      JSON.stringify({
+        event: "subscriptionFreezeDeferred",
+        id,
+        reason
+      })
+    );
+  }
 
   // ONE listedByDate event per run: ids of IPOs classified as listed by listingDate (IST)
   const listedByDateIds = finalizedIpos

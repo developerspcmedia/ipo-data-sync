@@ -779,13 +779,18 @@ export type SubscriptionRefreshPhase =
   | "frozen"
   | "ineligible";
 
+export const SUBSCRIPTION_FREEZE_CUTOFF_MINUTES_IST = 17 * 60 + 30; // 17:30 IST
+
 /**
  * Classifies an IPO's subscription refresh lifecycle in IST:
- * - Frozen if `item.subFrozen` is already true, or closeDate is > 2 days in the past.
+ * - A stored `subFrozen` or `subNextMorningRefreshed` freeze is honored ONLY when closeDate is
+ *   strictly before today (IST) and `subUpdatedAtMs` is on or after 17:30 IST of closeDate
+ *   (or fetched on/after the day after closeDate).
  * - On closing day at/after 17:30 IST: allows ONE evening refresh (`post_close_evening`)
- *   if `subPostCloseEveningRefreshed` is not yet true, otherwise holds (`frozen` until next day).
- * - On the day(s) after closeDate (1..2 days): allows ONE final next-morning refresh
- *   (`post_close_next_morning`) if `subNextMorningRefreshed` is not yet true, then freezes.
+ *   if `subPostCloseEveningRefreshed` is not yet true, otherwise holds (`frozen` for the rest
+ *   of closing day without freezing the stored subscription).
+ * - On the day(s) after closeDate (1..2 days): allows next-morning refresh
+ *   (`post_close_next_morning`) until a post-17:30 IST / next-day snapshot is captured, then freezes.
  * - During live bidding (open <= today < close, or closing day before 17:30 IST): `live`.
  */
 export function getSubscriptionRefreshPhase(
@@ -798,24 +803,36 @@ export function getSubscriptionRefreshPhase(
     | "subPostCloseEveningRefreshed"
     | "subNextMorningRefreshed"
     | "subFrozen"
-  >,
+  > & { subUpdatedAtMs?: number | null },
   nowMs: number = Date.now()
 ): SubscriptionRefreshPhase {
-  if (item.subFrozen) return "frozen";
-
   const status = computeIpoStatus(item, nowMs, item.status);
   const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
   const today = startOfIstDayMs(nowMs);
   const parts = toIstParts(nowMs);
   const minutesOfDay = parts.hour * 60 + parts.minute;
+  const closeCutoffMs =
+    closeMs !== null ? closeMs + SUBSCRIPTION_FREEZE_CUTOFF_MINUTES_IST * 60 * 1000 : null;
+  const hasEligibleFreezeSnapshot =
+    closeMs !== null &&
+    closeMs < today &&
+    (item.subUpdatedAtMs === undefined ||
+      (item.subUpdatedAtMs !== null &&
+        Number.isFinite(item.subUpdatedAtMs) &&
+        closeCutoffMs !== null &&
+        item.subUpdatedAtMs >= closeCutoffMs));
+
+  if (item.subFrozen && hasEligibleFreezeSnapshot) return "frozen";
 
   if (closeMs !== null) {
     const daysSinceClose = Math.round((today - closeMs) / DAY_MS);
-    if (daysSinceClose === 0 && minutesOfDay >= 17 * 60 + 30) {
+    if (daysSinceClose === 0 && minutesOfDay >= SUBSCRIPTION_FREEZE_CUTOFF_MINUTES_IST) {
       return item.subPostCloseEveningRefreshed ? "frozen" : "post_close_evening";
     }
     if (daysSinceClose >= 1 && daysSinceClose <= 2) {
-      return item.subNextMorningRefreshed ? "frozen" : "post_close_next_morning";
+      return item.subNextMorningRefreshed && hasEligibleFreezeSnapshot
+        ? "frozen"
+        : "post_close_next_morning";
     }
     if (daysSinceClose > 2) {
       return "frozen";

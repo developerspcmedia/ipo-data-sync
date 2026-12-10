@@ -323,7 +323,7 @@ describe("Closed IPO subscription preservation, freezing, cross-source guard & s
       allotmentDate: "01 Dec 2026",
       listingDate: "04 Dec 2026",
       totalSubX: 3.1,
-      subUpdatedAtMs: liveDayMs - 2 * DAY_MS,
+      subUpdatedAtMs: istDateToUtcMs(2026, 11, 30)! + 18 * 60 * 60 * 1000,
       lastSeenAtMs: tStored
     });
 

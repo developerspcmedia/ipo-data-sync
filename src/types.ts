@@ -376,6 +376,22 @@ export interface SubscriptionNseIgnoredNotice {
   };
 }
 
+export interface SubscriptionFreezeDeferredNotice {
+  id: string;
+  companyName: string;
+  closeDate: string;
+  subUpdatedAtMs: number | null;
+  reason: string;
+}
+
+export interface ListingPriceNameMismatchNotice {
+  id: string;
+  companyName: string;
+  candidateCompanyName: string;
+  candidateListingPrice: number;
+  source: string;
+}
+
 export interface MergeConflict {
   id: string;
   companyName: string;

@@ -1,6 +1,10 @@
 import * as cheerio from "cheerio";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { z } from "zod";
+import {
+  getDaysSinceListingIst,
+  isIpoListed
+} from "./dates.js";
 import { DEFAULT_GEMINI_MODEL } from "./geminiFallback.js";
 import type { PoliteHttpClient } from "./http.js";
 import type {
@@ -10,6 +14,7 @@ import type {
   ProspectusObjectOfIssue
 } from "./types.js";
 
+export const PROSPECTUS_RECENTLY_LISTED_WINDOW_DAYS = 14; // 14 days IST
 export const PROSPECTUS_PDF_TIMEOUT_MS = 60_000;
 export const PROSPECTUS_PDF_RETRY_DELAY_MS = 5_000;
 export const PROSPECTUS_PDF_MAX_RETRIES = 1;
@@ -116,6 +121,7 @@ export interface EnrichProspectusOptions {
   apiKey?: string;
   model?: string;
   pdfCache?: Map<string, PdfPageChunk[]>;
+  nowMs?: number;
   log?: (line: string) => void;
 }
 
@@ -1042,10 +1048,34 @@ export async function callGeminiProspectusSummary(
   }
 }
 
+/**
+ * Eligibility for prospectus summary processing:
+ * - Only MAINBOARD items with a valid SEBI rhpUrl or prospectusUrl.
+ * - Active/upcoming/closed-awaiting-listing IPOs are eligible.
+ * - Recently listed IPOs whose listingDate is within the last 14 days (IST) remain eligible
+ *   so their business overview stays refreshed (e.g. if initially missing or when the source
+ *   document upgrades from RHP to final Prospectus).
+ * - Listed IPOs older than 14 days (IST) are skipped.
+ */
+export function isEligibleForProspectusSummary(
+  item: Pick<IpoBundleItem, "boardType" | "closeDate" | "listingDate">,
+  nowMs: number = Date.now()
+): boolean {
+  if (item.boardType !== "MAINBOARD") return false;
+  if (!isIpoListed(item, nowMs)) return true;
+  const daysSinceListing = getDaysSinceListingIst(item, nowMs);
+  return (
+    daysSinceListing !== null &&
+    daysSinceListing >= 0 &&
+    daysSinceListing <= PROSPECTUS_RECENTLY_LISTED_WINDOW_DAYS
+  );
+}
+
 function selectSebiDocumentForMainboardItem(
-  item: IpoBundleItem
+  item: IpoBundleItem,
+  nowMs: number
 ): { documentUrl: string; source: ProspectusDocumentSource } | null {
-  if (item.boardType !== "MAINBOARD") return null;
+  if (!isEligibleForProspectusSummary(item, nowMs)) return null;
 
   const prospectusCheck = validateSebiUrl(item.prospectusUrl);
   if (prospectusCheck.ok) {
@@ -1082,6 +1112,7 @@ export async function enrichBundleWithProspectusSummaries(
   items: readonly IpoBundleItem[],
   options: EnrichProspectusOptions = {}
 ): Promise<ProspectusEnrichmentResult> {
+  const nowMs = options.nowMs ?? Date.now();
   const maxGeminiCalls = options.maxGeminiCalls ?? MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN;
   const apiKey = (options.apiKey ?? process.env.GEMINI_API_KEY ?? "").trim();
   const model =
@@ -1166,7 +1197,7 @@ export async function enrichBundleWithProspectusSummaries(
   const updatedItems: IpoBundleItem[] = [];
 
   for (const item of items) {
-    const selected = selectSebiDocumentForMainboardItem(item);
+    const selected = selectSebiDocumentForMainboardItem(item, nowMs);
     if (!selected) {
       updatedItems.push(item);
       continue;
@@ -1258,6 +1289,23 @@ export async function enrichBundleWithProspectusSummaries(
       });
     }
 
+    let loggedPageRefOrderWarning = false;
+    if (
+      businessPageRef !== null &&
+      objectsPageRef !== null &&
+      objectsPageRef < businessPageRef
+    ) {
+      loggedPageRefOrderWarning = true;
+      log(
+        JSON.stringify({
+          event: "pageRefOrderWarning",
+          id: item.id,
+          businessOverviewPageRef: businessPageRef,
+          objectsOfIssuePageRef: objectsPageRef
+        })
+      );
+    }
+
     if (!sections.combinedText.trim()) {
       rejected.push({ id: item.id, reason: "sections_not_found" });
       updatedItems.push(item);
@@ -1320,6 +1368,28 @@ export async function enrichBundleWithProspectusSummaries(
       rejected.push({ id: item.id, reason: validation.reason });
       updatedItems.push(item);
       continue;
+    }
+
+    // Warn if resolved objectsOfIssuePageRef < businessOverviewPageRef without blocking the write
+    const resolvedOverviewPageRef = validation.businessOverview?.pageRef ?? businessPageRef;
+    const resolvedObjectsPageRef =
+      validation.objectsOfIssue.length > 0
+        ? Math.min(...validation.objectsOfIssue.map((o) => o.pageRef))
+        : objectsPageRef;
+    if (
+      !loggedPageRefOrderWarning &&
+      resolvedOverviewPageRef !== null &&
+      resolvedObjectsPageRef !== null &&
+      resolvedObjectsPageRef < resolvedOverviewPageRef
+    ) {
+      log(
+        JSON.stringify({
+          event: "pageRefOrderWarning",
+          id: item.id,
+          businessOverviewPageRef: resolvedOverviewPageRef,
+          objectsOfIssuePageRef: resolvedObjectsPageRef
+        })
+      );
     }
 
     // Never overwrite a good stored value with null/empty; never alter documentsSource

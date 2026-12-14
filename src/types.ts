@@ -100,6 +100,7 @@ export interface ProspectusBusinessOverview {
   pageRef: number;
   source: ProspectusDocumentSource;
   documentUrl: string;
+  summarizedAtMs?: number;
 }
 
 export interface ProspectusObjectOfIssue {
@@ -246,6 +247,8 @@ export interface IpoLiveMetaDoc {
   lastBundleHash?: string;
   geminiCallsUsed?: number;
   nseSmeSeries?: string;
+  /** Resumable queue position for catalog prospectus summary processing */
+  prospectusQueuePosition?: number;
 }
 
 export interface RawIpoRecord {

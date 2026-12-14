@@ -54,9 +54,10 @@ import {
   applyOfferDocumentsToBundle,
   SEBI_MAX_NOT_MATCHED_LOG
 } from "./sebiDocuments.js";
-import type {
-  ProspectusEnrichmentResult,
-  ProspectusTextSummaryStats
+import {
+  computeProspectusSummaryCoverage,
+  type ProspectusEnrichmentResult,
+  type ProspectusTextSummaryStats
 } from "./prospectusSummary.js";
 import {
   DISABLED_SOURCES,
@@ -307,7 +308,8 @@ export interface RunSyncDependencies {
   enrichProspectusSummaries?: (
     items: IpoBundleItem[],
     log?: (line: string) => void,
-    nowMs?: number
+    nowMs?: number,
+    queuePosition?: number
   ) => Promise<ProspectusEnrichmentResult>;
   getGeminiCallsUsed?: () => number;
   runMode?: RunMode;
@@ -521,6 +523,9 @@ export async function runSyncPipeline(
         lastCatalogRunAt: existingMeta?.lastCatalogRunAt,
         lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
         lastBundleHash: nextHash,
+        ...(existingMeta?.prospectusQueuePosition !== undefined
+          ? { prospectusQueuePosition: existingMeta.prospectusQueuePosition }
+          : {}),
         geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0
       });
       return {
@@ -685,6 +690,9 @@ export async function runSyncPipeline(
       lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
       lastBundleHash: existingMeta?.lastBundleHash,
       ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
+      ...(existingMeta?.prospectusQueuePosition !== undefined
+        ? { prospectusQueuePosition: existingMeta.prospectusQueuePosition }
+        : {}),
       geminiCallsUsed
     });
 
@@ -798,6 +806,13 @@ export async function runSyncPipeline(
       nowMs
     );
   }
+  const existingProspectusQueuePosition =
+    typeof existingMeta?.prospectusQueuePosition === "number" &&
+    Number.isInteger(existingMeta.prospectusQueuePosition) &&
+    existingMeta.prospectusQueuePosition >= 0
+      ? existingMeta.prospectusQueuePosition
+      : 0;
+  let nextProspectusQueuePosition = existingProspectusQueuePosition;
   let prospectusSummaryStats: ProspectusTextSummaryStats = {
     idsProcessed: [],
     pagesFound: [],
@@ -810,10 +825,18 @@ export async function runSyncPipeline(
       const prospectusResult = await deps.enrichProspectusSummaries(
         docOverridesResult.items,
         log,
-        nowMs
+        nowMs,
+        existingProspectusQueuePosition
       );
       enrichedIpos = prospectusResult.items;
       prospectusSummaryStats = prospectusResult.summary;
+      if (
+        typeof prospectusResult.nextQueuePosition === "number" &&
+        Number.isInteger(prospectusResult.nextQueuePosition) &&
+        prospectusResult.nextQueuePosition >= 0
+      ) {
+        nextProspectusQueuePosition = prospectusResult.nextQueuePosition;
+      }
       geminiCallsUsed += prospectusSummaryStats.geminiCallsUsed;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1211,6 +1234,18 @@ export async function runSyncPipeline(
     })
   );
 
+  // ONE summary_coverage event per run
+  const summaryCoverage = computeProspectusSummaryCoverage(
+    finalizedIpos,
+    nextProspectusQueuePosition
+  );
+  log(
+    JSON.stringify({
+      event: "summary_coverage",
+      ...summaryCoverage
+    })
+  );
+
   const candidateDoc: Omit<IpoLiveBundleDoc, "updatedAt"> = {
     version: 1,
     lastSuccessAt: new Date(nowMs).toISOString(),
@@ -1258,6 +1293,9 @@ export async function runSyncPipeline(
       lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
       lastBundleHash: existingMeta?.lastBundleHash,
       ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
+      ...(existingMeta?.prospectusQueuePosition !== undefined
+        ? { prospectusQueuePosition: existingMeta.prospectusQueuePosition }
+        : {}),
       geminiCallsUsed
     });
 
@@ -1360,6 +1398,7 @@ export async function runSyncPipeline(
       lastCatalogSyncAtMs: nextCatalogSyncAtMs,
       lastBundleHash: nextHash,
       ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
+      prospectusQueuePosition: nextProspectusQueuePosition,
       geminiCallsUsed
     });
 
@@ -1398,6 +1437,7 @@ export async function runSyncPipeline(
     lastCatalogSyncAtMs: nextCatalogSyncAtMs,
     lastBundleHash: nextHash,
     ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
+    prospectusQueuePosition: nextProspectusQueuePosition,
     geminiCallsUsed
   });
 

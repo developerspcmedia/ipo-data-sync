@@ -3019,6 +3019,10 @@ export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleIt
     merged.objectsOfIssue = primary.objectsOfIssue;
   } else if (secondary.objectsOfIssue && secondary.objectsOfIssue.length > 0) {
     merged.objectsOfIssue = secondary.objectsOfIssue;
+  } else if (Array.isArray(primary.objectsOfIssue)) {
+    merged.objectsOfIssue = primary.objectsOfIssue;
+  } else if (Array.isArray(secondary.objectsOfIssue)) {
+    merged.objectsOfIssue = secondary.objectsOfIssue;
   }
   if (!mergedHasAnySubMetric) {
     delete merged.subTotalSource;
@@ -4753,7 +4757,7 @@ export function mergeIpoCatalogWithStats(
         if (matchedExisting.businessOverview?.text?.trim()) {
           target.businessOverview = matchedExisting.businessOverview;
         }
-        if (matchedExisting.objectsOfIssue && matchedExisting.objectsOfIssue.length > 0) {
+        if (Array.isArray(matchedExisting.objectsOfIssue)) {
           target.objectsOfIssue = matchedExisting.objectsOfIssue;
         }
       }

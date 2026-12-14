@@ -5,6 +5,7 @@ import {
   mergeIpoCatalogWithStats,
   selectRelevantIpos
 } from "../src/merge.js";
+import { MAX_GEMINI_CALLS_PER_RUN } from "../src/geminiFallback.js";
 import {
   downloadSebiPdfInMemory,
   enrichBundleWithProspectusSummaries,
@@ -14,11 +15,13 @@ import {
   findSebiPdfUrlFromDetailHtml,
   MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN,
   MAX_PROSPECTUS_GEMINI_INPUT_CHARS,
+  MAX_PROSPECTUS_QUEUE_PER_RUN,
   modelSupportsThinkingDisable,
   PROSPECTUS_GEMINI_RETRY_MAX_OUTPUT_TOKENS,
   PROSPECTUS_PDF_MAX_BYTES,
   PROSPECTUS_PDF_RETRY_DELAY_MS,
   PROSPECTUS_PDF_TIMEOUT_MS,
+  PROSPECTUS_SUMMARY_STALE_MS,
   validateProspectusSummaryOutput,
   type PdfPageChunk
 } from "../src/prospectusSummary.js";
@@ -379,7 +382,8 @@ describe("prospectusSummary", () => {
     expect(oversizedStream).toEqual({ ok: false, reason: "pdf_size_exceeds_limit" });
   });
 
-  it("processes only MAINBOARD SEBI items, caches PDF by URL in memory, enforces max 3 Gemini calls, and keeps documentsSource unchanged", async () => {
+  it("processes only MAINBOARD SEBI items, caches PDF by URL in memory, enforces maxGeminiCalls, and keeps documentsSource unchanged", async () => {
+    const fixedNowMs = Date.UTC(2026, 11, 8, 6, 0, 0);
     const items: IpoBundleItem[] = [
       makeBundleItem({
         id: "sme-skip",
@@ -400,7 +404,8 @@ describe("prospectusSummary", () => {
           text: "Already summarised overview.",
           pageRef: 11,
           source: "RHP",
-          documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/already.html"
+          documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/already.html",
+          summarizedAtMs: fixedNowMs - 24 * 60 * 60 * 1000
         }
       }),
       makeBundleItem({
@@ -440,6 +445,8 @@ describe("prospectusSummary", () => {
     ]);
 
     const res = await enrichBundleWithProspectusSummaries(items, {
+      nowMs: fixedNowMs,
+      maxGeminiCalls: 3,
       fetchDetailPage: async (url) => ({
         ok: true,
         body: url.includes("alpha") || url.includes("beta")
@@ -455,7 +462,9 @@ describe("prospectusSummary", () => {
       })
     });
 
-    expect(res.summary.geminiCallsUsed).toBe(MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN);
+    expect(MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN).toBe(12);
+    expect(MAX_GEMINI_CALLS_PER_RUN).toBe(3);
+    expect(res.summary.geminiCallsUsed).toBe(3);
     expect(res.summary.idsProcessed).toEqual(["mb-1", "mb-2", "mb-3"]);
     // Shared PDF between mb-1 and mb-2 was downloaded and parsed only once, plus mb-3 = 2 total
     expect(downloadSpy).toHaveBeenCalledTimes(2);
@@ -466,7 +475,8 @@ describe("prospectusSummary", () => {
       text: "Alpha Tech Limited manufactures industrial components in India.",
       pageRef: 15,
       source: "RHP",
-      documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/alpha.html"
+      documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/alpha.html",
+      summarizedAtMs: fixedNowMs
     });
     expect(mb1.objectsOfIssue).toEqual([
       { text: "Repayment of borrowings", amountCr: 75, pageRef: 28 }
@@ -476,7 +486,7 @@ describe("prospectusSummary", () => {
     const mb2 = res.items.find((i) => i.id === "mb-2")!;
     expect(mb2.businessOverview?.source).toBe("Prospectus");
 
-    // 4th eligible item was skipped due to max 3 calls per run
+    // 4th eligible item was skipped due to maxGeminiCalls cap
     const mb4 = res.items.find((i) => i.id === "mb-4-over-cap")!;
     expect(mb4.businessOverview).toBeUndefined();
   });
@@ -541,8 +551,11 @@ describe("prospectusSummary", () => {
           subscriptionRecords: []
         }
       ],
-      enrichProspectusSummaries: (items) =>
+      enrichProspectusSummaries: (items, logFn, runNowMs, queuePosition) =>
         enrichBundleWithProspectusSummaries(items, {
+          nowMs: runNowMs,
+          log: logFn,
+          queuePosition,
           fetchDetailPage: async () => ({
             ok: true,
             body: `<a href="https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/tmc_abridged.pdf">Abridged Prospectus</a>`
@@ -563,7 +576,7 @@ describe("prospectusSummary", () => {
         })
     });
 
-    const summaryEvents = logs
+    const parsedLogs = logs
       .map((line) => {
         try {
           return JSON.parse(line) as Record<string, unknown>;
@@ -571,8 +584,9 @@ describe("prospectusSummary", () => {
           return null;
         }
       })
-      .filter((e): e is Record<string, unknown> => e?.event === "prospectus_text_summary");
+      .filter((e): e is Record<string, unknown> => e !== null);
 
+    const summaryEvents = parsedLogs.filter((e) => e.event === "prospectus_text_summary");
     expect(summaryEvents).toHaveLength(1);
     expect(summaryEvents[0]).toEqual({
       event: "prospectus_text_summary",
@@ -588,13 +602,25 @@ describe("prospectusSummary", () => {
       rejected: []
     });
 
+    const coverageEvents = parsedLogs.filter((e) => e.event === "summary_coverage");
+    expect(coverageEvents).toHaveLength(1);
+    expect(coverageEvents[0]).toEqual({
+      event: "summary_coverage",
+      withDocumentUrl: 1,
+      withBusinessOverview: 1,
+      withObjectsOfIssue: 1,
+      stillMissing: 0,
+      queuePosition: 0
+    });
+
     expect(writtenBundle).not.toBeNull();
     const writtenItem = writtenBundle!.ipos.find((i) => i.id === "tmc-transformers-mainboard")!;
     expect(writtenItem.businessOverview).toEqual({
       text: "Makes power transformers for utilities.",
       pageRef: 14,
       source: "RHP",
-      documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/tmc-rhp_1001.html"
+      documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/tmc-rhp_1001.html",
+      summarizedAtMs: nowMs
     });
     expect(writtenItem.objectsOfIssue).toEqual([
       { text: "New winding plant", amountCr: 180, pageRef: 22 }
@@ -659,12 +685,13 @@ describe("prospectusSummary", () => {
     expect(retryLogs).toHaveLength(1);
     expect(retryLogs[0].id).toBe("monomark-engineering-mainboard");
 
-    expect(res.items[0].businessOverview).toEqual({
+    expect(res.items[0].businessOverview).toMatchObject({
       text: "Monomark manufactures industrial marking systems in Gujarat.",
       pageRef: 1,
       source: "RHP",
       documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/monomark-rhp.html"
     });
+    expect(typeof res.items[0].businessOverview?.summarizedAtMs).toBe("number");
     expect(res.items[0].objectsOfIssue).toEqual([
       { text: "Working capital requirements", amountCr: 45, pageRef: 2 }
     ]);
@@ -859,15 +886,391 @@ describe("prospectusSummary", () => {
 
     expect(callCount).toBe(2);
     expect(res.summary.rejected).toEqual([]);
-    expect(res.items[0].businessOverview).toEqual({
+    expect(res.items[0].businessOverview).toMatchObject({
       text: "Operates a B2B travel distribution platform.",
       pageRef: 11,
       source: "RHP",
       documentUrl: "https://www.sebi.gov.in/filings/public-issues/dec-2026/travelstack-rhp.html"
     });
+    expect(typeof res.items[0].businessOverview?.summarizedAtMs).toBe("number");
     expect(res.items[0].objectsOfIssue).toEqual([
       { text: "Technology platform investment", amountCr: 60, pageRef: 21 }
     ]);
+  });
+
+  it("queue takes at most 8 oldest-first per run, persists queue position in ipo_live_meta/sync, and resumes cleanly next run", async () => {
+    expect(MAX_PROSPECTUS_QUEUE_PER_RUN).toBe(8);
+    expect(MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN).toBe(12);
+    expect(MAX_GEMINI_CALLS_PER_RUN).toBe(3);
+
+    const nowMs = Date.UTC(2026, 11, 15, 6, 0, 0);
+
+    // 11 eligible MAINBOARD IPOs supplied newest-first in input so oldest-first sorting is verified
+    const initialIpos: IpoBundleItem[] = Array.from({ length: 11 }, (_, idx) => {
+      const day = 25 - idx; // 25 Dec down to 15 Dec (oldest is idx=10 -> "15 Dec 2026")
+      const paddedDay = String(day).padStart(2, "0");
+      return makeBundleItem({
+        id: `queue-${day}-mainboard`,
+        companyName: `Queue Company ${day} Limited`,
+        normalizedKey: `queue ${day}`,
+        openDate: `${paddedDay} Dec 2026`,
+        closeDate: `${String(Math.min(28, day + 2)).padStart(2, "0")} Dec 2026`,
+        allotmentDate: `${String(Math.min(29, day + 3)).padStart(2, "0")} Dec 2026`,
+        listingDate: `${String(Math.min(30, day + 4)).padStart(2, "0")} Dec 2026`,
+        rhpUrl: `https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/queue_${day}.pdf`,
+        documentsSource: "SEBI"
+      });
+    });
+
+    const storeState: {
+      bundle: IpoLiveBundleDoc | null;
+      meta: IpoLiveMetaDoc | null;
+    } = {
+      bundle: {
+        version: 1,
+        updatedAt: nowMs - 3_600_000,
+        lastSuccessAt: new Date(nowMs - 3_600_000).toISOString(),
+        sourcesOk: ["nse_upcoming"],
+        sourcesFailed: [],
+        ipos: initialIpos
+      },
+      meta: null
+    };
+
+    const store = {
+      readBundle: async () => (storeState.bundle ? structuredClone(storeState.bundle) : null),
+      readMeta: async () => (storeState.meta ? structuredClone(storeState.meta) : null),
+      writeBundle: async (doc: Omit<IpoLiveBundleDoc, "updatedAt">) => {
+        storeState.bundle = { ...structuredClone(doc), updatedAt: "SERVER_TS" };
+      },
+      writeMeta: async (doc: Omit<IpoLiveMetaDoc, "updatedAt">) => {
+        storeState.meta = {
+          ...(storeState.meta ?? {}),
+          ...structuredClone(doc),
+          updatedAt: "SERVER_TS"
+        } as IpoLiveMetaDoc;
+      }
+    };
+
+    const runCatalog = async (runNowMs: number) => {
+      const runLogs: string[] = [];
+      await runSyncPipeline({
+        store,
+        runMode: "catalog",
+        nowMs: runNowMs,
+        log: (line) => runLogs.push(line),
+        documentOverrides: {},
+        registrarOverrides: {},
+        fetchSources: async () => [
+          {
+            sourceName: "nse_upcoming",
+            kind: "catalog",
+            ok: true,
+            ipoRecords: initialIpos.map((item) => ({
+              companyName: item.companyName,
+              boardType: "MAINBOARD" as const,
+              openDate: item.openDate,
+              closeDate: item.closeDate,
+              allotmentDate: item.allotmentDate,
+              listingDate: item.listingDate,
+              priceLow: 100,
+              priceHigh: 110,
+              lotSize: 135,
+              issueSizeCr: 450,
+              source: "nse_upcoming",
+              isAuthoritative: true
+            })),
+            subscriptionRecords: []
+          }
+        ],
+        enrichProspectusSummaries: (items, logFn, enrichNowMs, queuePosition) =>
+          enrichBundleWithProspectusSummaries(items, {
+            nowMs: enrichNowMs,
+            log: logFn,
+            queuePosition,
+            downloadPdf: async () => ({ ok: true, bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]) }),
+            extractPdfPages: async () => [
+              { pageNumber: 12, text: "OUR BUSINESS\nManufactures precision engineering parts." },
+              { pageNumber: 20, text: "OBJECTS OF THE ISSUE\n1. Capex expansion: Rs. 90 Crore" }
+            ],
+            summarizeSections: async (input) => ({
+              businessOverview: `${input.companyName} manufactures precision engineering parts.`,
+              pageRef: 12,
+              objects: [{ text: "Capex expansion", amountCr: 90 }]
+            })
+          })
+      });
+      return runLogs
+        .map((line) => {
+          try {
+            return JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .filter((e): e is Record<string, unknown> => e !== null);
+    };
+
+    // Run 1: processes at most 8, oldest first (15 Dec .. 22 Dec), saves queuePosition = 8 in ipo_live_meta/sync
+    const run1Logs = await runCatalog(nowMs);
+    const run1Summary = run1Logs.find((e) => e.event === "prospectus_text_summary");
+    expect(run1Summary?.idsProcessed).toEqual([
+      "queue-15-mainboard",
+      "queue-16-mainboard",
+      "queue-17-mainboard",
+      "queue-18-mainboard",
+      "queue-19-mainboard",
+      "queue-20-mainboard",
+      "queue-21-mainboard",
+      "queue-22-mainboard"
+    ]);
+    expect(storeState.meta?.prospectusQueuePosition).toBe(8);
+
+    const run1Coverage = run1Logs.filter((e) => e.event === "summary_coverage");
+    expect(run1Coverage).toHaveLength(1);
+    expect(run1Coverage[0]).toEqual({
+      event: "summary_coverage",
+      withDocumentUrl: 11,
+      withBusinessOverview: 8,
+      withObjectsOfIssue: 8,
+      stillMissing: 3,
+      queuePosition: 8
+    });
+
+    // Run 2: resumes from prospectusQueuePosition = 8 and processes the remaining 3 (23, 24, 25 Dec)
+    const run2Logs = await runCatalog(nowMs + 3_600_000);
+    const run2Summary = run2Logs.find((e) => e.event === "prospectus_text_summary");
+    expect(run2Summary?.idsProcessed).toEqual([
+      "queue-23-mainboard",
+      "queue-24-mainboard",
+      "queue-25-mainboard"
+    ]);
+    expect(storeState.meta?.prospectusQueuePosition).toBe(0);
+
+    const run2Coverage = run2Logs.filter((e) => e.event === "summary_coverage");
+    expect(run2Coverage).toHaveLength(1);
+    expect(run2Coverage[0]).toEqual({
+      event: "summary_coverage",
+      withDocumentUrl: 11,
+      withBusinessOverview: 11,
+      withObjectsOfIssue: 11,
+      stillMissing: 0,
+      queuePosition: 0
+    });
+  });
+
+  it("re-summarizes on URL change or when summary is older than 7 days, and skips fresh unchanged cache", async () => {
+    const nowMs = Date.UTC(2026, 11, 20, 6, 0, 0);
+    const oldUrl = "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/alpha_rhp.pdf";
+    const newUrl = "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/alpha_prospectus.pdf";
+    const freshUrl = "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/fresh_rhp.pdf";
+    const staleUrl = "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/stale_rhp.pdf";
+
+    const urlChangedItem = makeBundleItem({
+      id: "url-changed-mainboard",
+      companyName: "Alpha Changed Limited",
+      rhpUrl: oldUrl,
+      prospectusUrl: newUrl,
+      businessOverview: {
+        text: "Old RHP summary.",
+        pageRef: 10,
+        source: "RHP",
+        documentUrl: oldUrl,
+        summarizedAtMs: nowMs - 2 * 24 * 60 * 60 * 1000 // 2 days old, but URL changed!
+      }
+    });
+
+    const freshCachedItem = makeBundleItem({
+      id: "fresh-cached-mainboard",
+      companyName: "Beta Fresh Limited",
+      rhpUrl: freshUrl,
+      businessOverview: {
+        text: "Fresh cached summary.",
+        pageRef: 11,
+        source: "RHP",
+        documentUrl: freshUrl,
+        summarizedAtMs: nowMs - (PROSPECTUS_SUMMARY_STALE_MS - 60_000) // < 7 days
+      }
+    });
+
+    const staleOver7DaysItem = makeBundleItem({
+      id: "stale-7d-mainboard",
+      companyName: "Gamma Stale Limited",
+      rhpUrl: staleUrl,
+      businessOverview: {
+        text: "Stale summary from 8 days ago.",
+        pageRef: 12,
+        source: "RHP",
+        documentUrl: staleUrl,
+        summarizedAtMs: nowMs - (PROSPECTUS_SUMMARY_STALE_MS + 60_000) // > 7 days
+      }
+    });
+
+    const res = await enrichBundleWithProspectusSummaries(
+      [urlChangedItem, freshCachedItem, staleOver7DaysItem],
+      {
+        nowMs,
+        downloadPdf: async () => ({ ok: true, bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]) }),
+        extractPdfPages: async () => [
+          { pageNumber: 15, text: "OUR BUSINESS\nUpdated industrial business description." },
+          { pageNumber: 25, text: "OBJECTS OF THE ISSUE\n1. Debt repayment: Rs. 50 Crore" }
+        ],
+        summarizeSections: async (input) => ({
+          businessOverview: `Updated summary for ${input.companyName}.`,
+          pageRef: 15,
+          objects: [{ text: "Debt repayment", amountCr: 50 }]
+        })
+      }
+    );
+
+    expect(res.summary.idsProcessed).toEqual(["url-changed-mainboard", "stale-7d-mainboard"]);
+    expect(res.summary.geminiCallsUsed).toBe(2);
+
+    const outChanged = res.items.find((i) => i.id === "url-changed-mainboard")!;
+    expect(outChanged.businessOverview).toEqual({
+      text: "Updated summary for Alpha Changed Limited.",
+      pageRef: 15,
+      source: "Prospectus",
+      documentUrl: newUrl,
+      summarizedAtMs: nowMs
+    });
+
+    const outFresh = res.items.find((i) => i.id === "fresh-cached-mainboard")!;
+    expect(outFresh.businessOverview).toEqual(freshCachedItem.businessOverview);
+
+    const outStale = res.items.find((i) => i.id === "stale-7d-mainboard")!;
+    expect(outStale.businessOverview).toEqual({
+      text: "Updated summary for Gamma Stale Limited.",
+      pageRef: 15,
+      source: "RHP",
+      documentUrl: staleUrl,
+      summarizedAtMs: nowMs
+    });
+  });
+
+  it("keeps the stored summary when PDF download fails and logs summaryKeptStored with id and reason", async () => {
+    const nowMs = Date.UTC(2026, 11, 20, 6, 0, 0);
+    const oldUrl = "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/keep_old.pdf";
+    const newUrl = "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/keep_new_broken.pdf";
+
+    const storedOverview = {
+      text: "Good stored overview that must never be cleared on failure.",
+      pageRef: 14,
+      source: "RHP" as const,
+      documentUrl: oldUrl,
+      summarizedAtMs: nowMs - 10 * 24 * 60 * 60 * 1000
+    };
+    const storedObjects = [{ text: "Plant expansion", amountCr: 120, pageRef: 22 }];
+
+    const item = makeBundleItem({
+      id: "failed-pdf-keep-stored-mainboard",
+      companyName: "Keep Stored Limited",
+      rhpUrl: oldUrl,
+      prospectusUrl: newUrl,
+      businessOverview: storedOverview,
+      objectsOfIssue: storedObjects
+    });
+
+    const logs: string[] = [];
+    const res = await enrichBundleWithProspectusSummaries([item], {
+      nowMs,
+      apiKey: "test-gemini-key",
+      log: (line) => logs.push(line),
+      downloadPdf: async () => ({ ok: false, reason: "pdf_http_503" })
+    });
+
+    expect(res.items[0].businessOverview).toEqual(storedOverview);
+    expect(res.items[0].objectsOfIssue).toEqual(storedObjects);
+    expect(res.summary.rejected).toEqual([
+      { id: "failed-pdf-keep-stored-mainboard", reason: "pdf_http_503" }
+    ]);
+
+    const keptLogs = logs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === "summaryKeptStored");
+    expect(keptLogs).toEqual([
+      {
+        event: "summaryKeptStored",
+        id: "failed-pdf-keep-stored-mainboard",
+        reason: "pdf_http_503"
+      }
+    ]);
+  });
+
+  it("objects fallback searches Objects of the Issue -> Objects of the Offer -> Objects near Use of Proceeds, and writes [] + logs objectsNotFound when none is found", async () => {
+    // 1. Priority order: "Objects of the Issue" wins over "Objects of the Offer" even if it appears later
+    const issueWins = findProspectusSections([
+      { pageNumber: 10, text: "OBJECTS OF THE OFFER\nOffer details Rs. 50 Crore" },
+      { pageNumber: 20, text: "OBJECTS OF THE ISSUE\nIssue details Rs. 150 Crore" }
+    ]);
+    expect(issueWins.objectsOfIssue?.heading).toBe("Objects of the Issue");
+    expect(issueWins.objectsOfIssue?.pageRef).toBe(20);
+
+    // 2. Fallback to "Objects of the Offer" when "Objects of the Issue" is absent
+    const offerFallback = findProspectusSections([
+      { pageNumber: 18, text: "OBJECTS OF THE OFFER\nFunding working capital Rs. 80 Crore" }
+    ]);
+    expect(offerFallback.objectsOfIssue?.heading).toBe("Objects of the Offer");
+    expect(offerFallback.objectsOfIssue?.pageRef).toBe(18);
+
+    // 3. Fallback to "Objects" near "Use of Proceeds"
+    const nearProceeds = findProspectusSections([
+      {
+        pageNumber: 27,
+        text: [
+          "OBJECTS",
+          "Summary of Use of Proceeds from the fresh issue:",
+          "1. Setting up manufacturing facility: Rs. 110 Crore"
+        ].join("\n")
+      }
+    ]);
+    expect(nearProceeds.objectsOfIssue?.heading).toBe("Objects (Use of Proceeds)");
+    expect(nearProceeds.objectsOfIssue?.pageRef).toBe(27);
+    expect(nearProceeds.objectsOfIssue?.text).toContain("110 Crore");
+
+    // Standalone "Objects" WITHOUT "Use of Proceeds" nearby is NOT matched
+    const strayObjects = findProspectusSections([
+      { pageNumber: 5, text: "OBJECTS\nThe company manufactures connected smart home objects." }
+    ]);
+    expect(strayObjects.objectsOfIssue).toBeNull();
+
+    // 4. End-to-end when no Objects section is found: writes objectsOfIssue as [] (never null) and logs objectsNotFound
+    const nowMs = Date.UTC(2026, 11, 20, 6, 0, 0);
+    const item = makeBundleItem({
+      id: "no-objects-mainboard",
+      companyName: "No Objects Limited",
+      rhpUrl: "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/no_objects.pdf"
+    });
+    const logs: string[] = [];
+
+    const res = await enrichBundleWithProspectusSummaries([item], {
+      nowMs,
+      log: (line) => logs.push(line),
+      downloadPdf: async () => ({ ok: true, bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]) }),
+      extractPdfPages: async () => [
+        { pageNumber: 14, text: "OUR BUSINESS\nOperates diagnostic laboratories across western India." }
+      ],
+      summarizeSections: async () => ({
+        businessOverview: "Operates diagnostic laboratories across western India.",
+        pageRef: 14,
+        objects: []
+      })
+    });
+
+    expect(res.items[0].businessOverview).toEqual({
+      text: "Operates diagnostic laboratories across western India.",
+      pageRef: 14,
+      source: "RHP",
+      documentUrl: "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/no_objects.pdf",
+      summarizedAtMs: nowMs
+    });
+    expect(res.items[0].objectsOfIssue).toEqual([]);
+    expect(res.items[0].objectsOfIssue).not.toBeNull();
+
+    const notFoundLogs = logs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === "objectsNotFound");
+    expect(notFoundLogs).toEqual([{ event: "objectsNotFound", id: "no-objects-mainboard" }]);
   });
 });
 

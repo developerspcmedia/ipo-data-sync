@@ -51,11 +51,12 @@ async function main(): Promise<void> {
         context?.dailySubTargets ?? []
       ),
     fetchOfferDocuments: () => fetchSebiOfferDocuments(httpClient, console.log),
-    enrichProspectusSummaries: (items, log, runNowMs) =>
+    enrichProspectusSummaries: (items, log, runNowMs, queuePosition) =>
       enrichBundleWithProspectusSummaries(items, {
         httpClient,
         nowMs: runNowMs ?? nowMs,
-        log: log ?? console.log
+        log: log ?? console.log,
+        queuePosition
       }),
     getGeminiCallsUsed: () => gemini.getCallsUsed()
   });

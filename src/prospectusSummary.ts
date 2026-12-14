@@ -3,7 +3,8 @@ import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { z } from "zod";
 import {
   getDaysSinceListingIst,
-  isIpoListed
+  isIpoListed,
+  parseFlexibleDateMs
 } from "./dates.js";
 import { DEFAULT_GEMINI_MODEL } from "./geminiFallback.js";
 import type { PoliteHttpClient } from "./http.js";
@@ -15,12 +16,14 @@ import type {
 } from "./types.js";
 
 export const PROSPECTUS_RECENTLY_LISTED_WINDOW_DAYS = 14; // 14 days IST
+export const PROSPECTUS_SUMMARY_STALE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const MAX_PROSPECTUS_QUEUE_PER_RUN = 8;
 export const PROSPECTUS_PDF_TIMEOUT_MS = 60_000;
 export const PROSPECTUS_PDF_RETRY_DELAY_MS = 5_000;
 export const PROSPECTUS_PDF_MAX_RETRIES = 1;
 export const PROSPECTUS_PDF_MAX_BYTES = 15 * 1024 * 1024; // 15 MB strict cap
 export const MAX_PROSPECTUS_GEMINI_INPUT_CHARS = 6_000;
-export const MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN = 3;
+export const MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN = 12;
 export const PROSPECTUS_GEMINI_RETRY_MAX_OUTPUT_TOKENS = 4096;
 export const MAX_BUSINESS_OVERVIEW_CHARS = 300;
 export const MAX_OBJECT_TEXT_CHARS = 120;
@@ -69,9 +72,19 @@ export interface ProspectusTextSummaryStats {
   rejected: ProspectusRejectedEntry[];
 }
 
+export interface ProspectusSummaryCoverage {
+  withDocumentUrl: number;
+  withBusinessOverview: number;
+  withObjectsOfIssue: number;
+  stillMissing: number;
+  queuePosition: number;
+}
+
 export interface ProspectusEnrichmentResult {
   items: IpoBundleItem[];
   summary: ProspectusTextSummaryStats;
+  nextQueuePosition: number;
+  coverage: ProspectusSummaryCoverage;
 }
 
 export type PdfDownloadResult =
@@ -118,6 +131,8 @@ export interface EnrichProspectusOptions {
   geminiFetchImpl?: typeof fetch;
   isGeminiAvailable?: () => boolean;
   maxGeminiCalls?: number;
+  maxQueuePerRun?: number;
+  queuePosition?: number;
   apiKey?: string;
   model?: string;
   pdfCache?: Map<string, PdfPageChunk[]>;
@@ -587,9 +602,9 @@ const BUSINESS_OVERVIEW_HEADING_PATTERNS: readonly HeadingPattern[] = [
 ];
 
 const OBJECTS_HEADING_PATTERNS: readonly HeadingPattern[] = [
-  { label: "Objects of the Offer for Sale", regex: /^objects\s+of\s+the\s+offer\s+for\s+sale$/i, priority: 1 },
   { label: "Objects of the Issue", regex: /^objects\s+of\s+the\s+issue$/i, priority: 1 },
-  { label: "Objects of the Offer", regex: /^objects\s+of\s+the\s+offer$/i, priority: 1 }
+  { label: "Objects of the Offer", regex: /^objects\s+of\s+the\s+offer$/i, priority: 2 },
+  { label: "Objects of the Offer for Sale", regex: /^objects\s+of\s+the\s+offer\s+for\s+sale$/i, priority: 2 }
 ];
 
 const EXCLUDED_OVERVIEW_PREFIX_REGEX =
@@ -795,10 +810,96 @@ function findBestSection(
   };
 }
 
+const OBJECTS_NEAR_USE_OF_PROCEEDS_WINDOW_LINES = 10;
+
+function matchesObjectsOrUseOfProceedsHeading(rawLine: string): boolean {
+  const trimmed = rawLine.replace(/\s+/g, " ").trim();
+  if (!trimmed || trimmed.length > 100) return false;
+  const normalized = normalizeHeadingCandidate(trimmed);
+  if (!normalized) return false;
+
+  if (
+    /^objects$/i.test(normalized) ||
+    /^use\s+of\s+proceeds$/i.test(normalized) ||
+    /^objects\b.*\buse\s+of\s+proceeds$/i.test(normalized) ||
+    /^use\s+of\s+proceeds\b.*\bobjects$/i.test(normalized)
+  ) {
+    return true;
+  }
+
+  const segments = normalized
+    .split(/\s*[-–—:/&]\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length >= 2 && segments.length <= 4) {
+    return segments.some(
+      (seg) => /^objects$/i.test(seg) || /^use\s+of\s+proceeds$/i.test(seg)
+    );
+  }
+  return false;
+}
+
+function getNearbyContextText(
+  pages: readonly PdfPageChunk[],
+  pageIndex: number,
+  lineIndex: number
+): string {
+  const currentLines = pages[pageIndex].text.split(/\r?\n/);
+  const start = Math.max(0, lineIndex - OBJECTS_NEAR_USE_OF_PROCEEDS_WINDOW_LINES);
+  const end = Math.min(currentLines.length - 1, lineIndex + OBJECTS_NEAR_USE_OF_PROCEEDS_WINDOW_LINES);
+  const chunks: string[] = [];
+
+  if (lineIndex <= 2 && pageIndex > 0) {
+    const prevLines = pages[pageIndex - 1].text.split(/\r?\n/);
+    chunks.push(prevLines.slice(-3).join("\n"));
+  }
+  chunks.push(currentLines.slice(start, end + 1).join("\n"));
+  if (lineIndex >= currentLines.length - 3 && pageIndex + 1 < pages.length) {
+    const nextLines = pages[pageIndex + 1].text.split(/\r?\n/);
+    chunks.push(nextLines.slice(0, 3).join("\n"));
+  }
+  return chunks.join("\n");
+}
+
+function findObjectsNearUseOfProceedsSection(
+  pages: readonly PdfPageChunk[],
+  otherSectionPatterns: readonly HeadingPattern[]
+): FoundProspectusSection | null {
+  for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+    const page = pages[pIdx];
+    const pageIsToc = isLikelyTocPage(page.text);
+    const lines = page.text.split(/\r?\n/);
+
+    for (let lIdx = 0; lIdx < lines.length; lIdx++) {
+      const rawLine = lines[lIdx];
+      if (isLikelyTocLine(rawLine, pageIsToc)) continue;
+      if (!matchesObjectsOrUseOfProceedsHeading(rawLine)) continue;
+
+      const nearby = getNearbyContextText(pages, pIdx, lIdx);
+      if (!/\bobjects\b/i.test(nearby) || !/\buse\s+of\s+proceeds\b/i.test(nearby)) {
+        continue;
+      }
+
+      const text = collectSectionTextFromPosition(pages, pIdx, lIdx, otherSectionPatterns);
+      if (!text) continue;
+
+      return {
+        heading: "Objects (Use of Proceeds)",
+        pageRef: page.pageNumber,
+        text
+      };
+    }
+  }
+  return null;
+}
+
 /**
  * Searches extracted PDF pages (case-insensitive) for:
  * - Business Overview ("Our Business", "Business Overview", "Overview", "Our Company")
- * - Objects of the Issue ("Objects of the Issue", "Objects of the Offer", "Objects of the Offer for Sale")
+ * - Objects of the Issue in strict fallback order:
+ *   1. "Objects of the Issue"
+ *   2. "Objects of the Offer" / "Objects of the Offer for Sale"
+ *   3. "Objects" near "Use of Proceeds"
  * Preserves exact 1-based page numbers and builds combined section text capped at 6000 chars.
  */
 export function findProspectusSections(
@@ -811,12 +912,13 @@ export function findProspectusSections(
     OBJECTS_HEADING_PATTERNS,
     true
   );
-  const objectsOfIssue = findBestSection(
-    pages,
-    OBJECTS_HEADING_PATTERNS,
-    BUSINESS_OVERVIEW_HEADING_PATTERNS,
-    false
-  );
+  const objectsOfIssue =
+    findBestSection(
+      pages,
+      OBJECTS_HEADING_PATTERNS,
+      BUSINESS_OVERVIEW_HEADING_PATTERNS,
+      false
+    ) ?? findObjectsNearUseOfProceedsSection(pages, BUSINESS_OVERVIEW_HEADING_PATTERNS);
 
   const parts: string[] = [];
   if (businessOverview && objectsOfIssue) {
@@ -878,6 +980,7 @@ export function validateProspectusSummaryOutput(
     objectsOfIssuePageRef: number | null;
     source: ProspectusDocumentSource;
     documentUrl: string;
+    summarizedAtMs?: number;
   }
 ): ValidateSummaryResult {
   const parsed = ProspectusGeminiOutputSchema.safeParse(raw);
@@ -905,7 +1008,10 @@ export function validateProspectusSummaryOutput(
           text: trimmed,
           pageRef: resolvedPageRef,
           source: context.source,
-          documentUrl: context.documentUrl
+          documentUrl: context.documentUrl,
+          ...(context.summarizedAtMs !== undefined
+            ? { summarizedAtMs: context.summarizedAtMs }
+            : {})
         };
       }
     }
@@ -1090,23 +1196,98 @@ function selectSebiDocumentForMainboardItem(
   return null;
 }
 
-function hasValidStoredOverviewForUrl(item: IpoBundleItem, documentUrl: string): boolean {
+function hasValidStoredOverview(item: IpoBundleItem): boolean {
   const existing = item.businessOverview;
   return Boolean(
     existing &&
-      existing.documentUrl === documentUrl &&
       typeof existing.text === "string" &&
       existing.text.trim().length > 0 &&
+      typeof existing.documentUrl === "string" &&
+      existing.documentUrl.trim().length > 0 &&
       Number.isInteger(existing.pageRef) &&
       existing.pageRef > 0
   );
 }
 
+function hasFreshStoredOverviewForUrl(
+  item: IpoBundleItem,
+  documentUrl: string,
+  nowMs: number
+): boolean {
+  if (!hasValidStoredOverview(item)) return false;
+  const existing = item.businessOverview!;
+  if (existing.documentUrl !== documentUrl) return false;
+  if (
+    typeof existing.summarizedAtMs === "number" &&
+    Number.isFinite(existing.summarizedAtMs) &&
+    nowMs - existing.summarizedAtMs > PROSPECTUS_SUMMARY_STALE_MS
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function hasOfferDocumentUrl(item: IpoBundleItem): boolean {
+  return Boolean(item.rhpUrl?.trim() || item.prospectusUrl?.trim());
+}
+
+function getQueueSortTimestampMs(item: IpoBundleItem, nowMs: number): number {
+  const openMs = parseFlexibleDateMs(item.openDate, nowMs);
+  if (openMs !== null) return openMs;
+  const listingMs = parseFlexibleDateMs(item.listingDate, nowMs);
+  if (listingMs !== null) return listingMs;
+  if (typeof item.documentsUpdatedAtMs === "number" && Number.isFinite(item.documentsUpdatedAtMs)) {
+    return item.documentsUpdatedAtMs;
+  }
+  if (typeof item.lastSeenAtMs === "number" && Number.isFinite(item.lastSeenAtMs)) {
+    return item.lastSeenAtMs;
+  }
+  return Number.MAX_SAFE_INTEGER;
+}
+
+export function computeProspectusSummaryCoverage(
+  items: readonly IpoBundleItem[],
+  queuePosition: number
+): ProspectusSummaryCoverage {
+  let withDocumentUrl = 0;
+  let withBusinessOverview = 0;
+  let withObjectsOfIssue = 0;
+  let stillMissing = 0;
+
+  for (const item of items) {
+    const hasDoc = hasOfferDocumentUrl(item);
+    const hasOverview = hasValidStoredOverview(item);
+    if (hasDoc) {
+      withDocumentUrl += 1;
+      if (!hasOverview) {
+        stillMissing += 1;
+      }
+    }
+    if (hasOverview) {
+      withBusinessOverview += 1;
+    }
+    if (Array.isArray(item.objectsOfIssue) && item.objectsOfIssue.length > 0) {
+      withObjectsOfIssue += 1;
+    }
+  }
+
+  return {
+    withDocumentUrl,
+    withBusinessOverview,
+    withObjectsOfIssue,
+    stillMissing,
+    queuePosition:
+      Number.isInteger(queuePosition) && queuePosition >= 0 ? queuePosition : 0
+  };
+}
+
 /**
  * Extracts Business Overview and Objects of the Issue from SEBI RHP/Prospectus PDFs
- * strictly in memory for eligible MAINBOARD items, summarises with Gemini (max 3 calls/run),
- * validates strictly with Zod + forbidden-word rules, and writes only valid values without
- * ever overwriting a good stored value with null or modifying `documentsSource`.
+ * strictly in memory for eligible MAINBOARD items using a resumable oldest-first queue
+ * (up to 8 IPOs/run, Gemini budget 12 calls/run, 7-day + URL cache).
+ * Validates strictly with Zod + forbidden-word rules, never clears a good stored summary
+ * on failure (logging `summaryKeptStored`), and writes `objectsOfIssue: []` with `objectsNotFound`
+ * when no objects section is found.
  */
 export async function enrichBundleWithProspectusSummaries(
   items: readonly IpoBundleItem[],
@@ -1114,6 +1295,7 @@ export async function enrichBundleWithProspectusSummaries(
 ): Promise<ProspectusEnrichmentResult> {
   const nowMs = options.nowMs ?? Date.now();
   const maxGeminiCalls = options.maxGeminiCalls ?? MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN;
+  const maxQueuePerRun = options.maxQueuePerRun ?? MAX_PROSPECTUS_QUEUE_PER_RUN;
   const apiKey = (options.apiKey ?? process.env.GEMINI_API_KEY ?? "").trim();
   const model =
     (options.model ?? process.env.GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL).trim() ||
@@ -1189,36 +1371,92 @@ export async function enrichBundleWithProspectusSummaries(
     );
   };
 
+  const logKeptStoredIfPresent = (item: IpoBundleItem, reason: string): void => {
+    if (hasValidStoredOverview(item)) {
+      log(
+        JSON.stringify({
+          event: "summaryKeptStored",
+          id: item.id,
+          reason
+        })
+      );
+    }
+  };
+
   const idsProcessed: string[] = [];
   const pagesFound: ProspectusPagesFoundEntry[] = [];
   const rejected: ProspectusRejectedEntry[] = [];
   let geminiCallsUsed = 0;
 
-  const updatedItems: IpoBundleItem[] = [];
+  const updatedItems: IpoBundleItem[] = [...items];
 
-  for (const item of items) {
+  // Build stable oldest-first list of eligible MAINBOARD items with a valid SEBI RHP/Prospectus URL
+  const eligibleEntries: Array<{
+    originalIndex: number;
+    item: IpoBundleItem;
+    selected: { documentUrl: string; source: ProspectusDocumentSource };
+    ageMs: number;
+    docsUpdatedMs: number;
+    lastSeenMs: number;
+  }> = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
     const selected = selectSebiDocumentForMainboardItem(item, nowMs);
-    if (!selected) {
-      updatedItems.push(item);
+    if (!selected) continue;
+    eligibleEntries.push({
+      originalIndex: i,
+      item,
+      selected,
+      ageMs: getQueueSortTimestampMs(item, nowMs),
+      docsUpdatedMs:
+        typeof item.documentsUpdatedAtMs === "number" && Number.isFinite(item.documentsUpdatedAtMs)
+          ? item.documentsUpdatedAtMs
+          : Number.MAX_SAFE_INTEGER,
+      lastSeenMs:
+        typeof item.lastSeenAtMs === "number" && Number.isFinite(item.lastSeenAtMs)
+          ? item.lastSeenAtMs
+          : Number.MAX_SAFE_INTEGER
+    });
+  }
+
+  eligibleEntries.sort((a, b) => {
+    if (a.ageMs !== b.ageMs) return a.ageMs - b.ageMs;
+    if (a.docsUpdatedMs !== b.docsUpdatedMs) return a.docsUpdatedMs - b.docsUpdatedMs;
+    if (a.lastSeenMs !== b.lastSeenMs) return a.lastSeenMs - b.lastSeenMs;
+    return a.originalIndex - b.originalIndex;
+  });
+
+  const totalEligible = eligibleEntries.length;
+  const rawQueuePos = options.queuePosition ?? 0;
+  const startPos =
+    totalEligible > 0 && Number.isInteger(rawQueuePos) && rawQueuePos >= 0 && rawQueuePos < totalEligible
+      ? rawQueuePos
+      : 0;
+
+  let nextQueuePosition = 0;
+  let processedInRun = 0;
+
+  for (let offset = 0; offset < totalEligible; offset++) {
+    const queueIdx = (startPos + offset) % totalEligible;
+    const entry = eligibleEntries[queueIdx];
+    const { item, selected, originalIndex } = entry;
+
+    // Re-summarize only when no stored overview, URL changed, or summary is older than 7 days
+    if (hasFreshStoredOverviewForUrl(item, selected.documentUrl, nowMs)) {
       continue;
     }
 
-    // Re-parse only when the document URL changes
-    if (hasValidStoredOverviewForUrl(item, selected.documentUrl)) {
-      updatedItems.push(item);
-      continue;
+    if (
+      processedInRun >= maxQueuePerRun ||
+      geminiCallsUsed >= maxGeminiCalls ||
+      !isGeminiReady()
+    ) {
+      nextQueuePosition = queueIdx;
+      break;
     }
 
-    if (geminiCallsUsed >= maxGeminiCalls) {
-      updatedItems.push(item);
-      continue;
-    }
-
-    if (!isGeminiReady()) {
-      updatedItems.push(item);
-      continue;
-    }
-
+    processedInRun += 1;
     idsProcessed.push(item.id);
 
     // Resolve SEBI PDF link(s)
@@ -1228,17 +1466,16 @@ export async function enrichBundleWithProspectusSummaries(
     } else {
       const detailRes = await fetchDetailPage(selected.documentUrl);
       if (!detailRes.ok || !detailRes.body) {
-        rejected.push({
-          id: item.id,
-          reason: `detail_page_fetch_failed:${detailRes.error ?? "empty_body"}`
-        });
-        updatedItems.push(item);
+        const reason = `detail_page_fetch_failed:${detailRes.error ?? "empty_body"}`;
+        rejected.push({ id: item.id, reason });
+        logKeptStoredIfPresent(item, reason);
         continue;
       }
       pdfCandidates = extractSebiPdfLinksFromDetailHtml(detailRes.body, selected.documentUrl);
       if (pdfCandidates.length === 0) {
-        rejected.push({ id: item.id, reason: "no_sebi_pdf_link" });
-        updatedItems.push(item);
+        const reason = "no_sebi_pdf_link";
+        rejected.push({ id: item.id, reason });
+        logKeptStoredIfPresent(item, reason);
         continue;
       }
     }
@@ -1273,7 +1510,7 @@ export async function enrichBundleWithProspectusSummaries(
 
     if (!pages || pages.length === 0) {
       rejected.push({ id: item.id, reason: lastPdfError });
-      updatedItems.push(item);
+      logKeptStoredIfPresent(item, lastPdfError);
       continue;
     }
 
@@ -1307,8 +1544,9 @@ export async function enrichBundleWithProspectusSummaries(
     }
 
     if (!sections.combinedText.trim()) {
-      rejected.push({ id: item.id, reason: "sections_not_found" });
-      updatedItems.push(item);
+      const reason = "sections_not_found";
+      rejected.push({ id: item.id, reason });
+      logKeptStoredIfPresent(item, reason);
       continue;
     }
 
@@ -1332,12 +1570,14 @@ export async function enrichBundleWithProspectusSummaries(
         })
       );
 
-      // Retry once with maxOutputTokens 4096 and thinking disabled if the model supports it
-      geminiCallsUsed += 1;
-      geminiRes = await invokeGemini(geminiInput, {
-        maxOutputTokens: PROSPECTUS_GEMINI_RETRY_MAX_OUTPUT_TOKENS,
-        disableThinking: modelSupportsThinkingDisable(model)
-      });
+      if (geminiCallsUsed < maxGeminiCalls) {
+        // Retry once with maxOutputTokens 4096 and thinking disabled if the model supports it
+        geminiCallsUsed += 1;
+        geminiRes = await invokeGemini(geminiInput, {
+          maxOutputTokens: PROSPECTUS_GEMINI_RETRY_MAX_OUTPUT_TOKENS,
+          disableThinking: modelSupportsThinkingDisable(model)
+        });
+      }
 
       if (geminiRes.data === null || geminiRes.data === undefined) {
         log(
@@ -1349,8 +1589,9 @@ export async function enrichBundleWithProspectusSummaries(
             retry: true
           })
         );
-        rejected.push({ id: item.id, reason: "gemini_empty_response_after_retry" });
-        updatedItems.push(item);
+        const reason = "gemini_empty_response_after_retry";
+        rejected.push({ id: item.id, reason });
+        logKeptStoredIfPresent(item, reason);
         continue;
       }
     }
@@ -1361,12 +1602,13 @@ export async function enrichBundleWithProspectusSummaries(
       businessOverviewPageRef: businessPageRef,
       objectsOfIssuePageRef: objectsPageRef,
       source: selected.source,
-      documentUrl: selected.documentUrl
+      documentUrl: selected.documentUrl,
+      summarizedAtMs: nowMs
     });
 
     if (!validation.ok) {
       rejected.push({ id: item.id, reason: validation.reason });
-      updatedItems.push(item);
+      logKeptStoredIfPresent(item, validation.reason);
       continue;
     }
 
@@ -1392,16 +1634,38 @@ export async function enrichBundleWithProspectusSummaries(
       );
     }
 
-    // Never overwrite a good stored value with null/empty; never alter documentsSource
+    // Never overwrite a good stored value with null/empty on failure; never alter documentsSource
+    if (validation.businessOverview === null && validation.objectsOfIssue.length === 0) {
+      logKeptStoredIfPresent(item, "gemini_null_overview");
+      continue;
+    }
+
     const nextItem: IpoBundleItem = { ...item };
     if (validation.businessOverview !== null) {
       nextItem.businessOverview = validation.businessOverview;
+    } else {
+      logKeptStoredIfPresent(item, "gemini_null_overview");
     }
+
     if (validation.objectsOfIssue.length > 0) {
       nextItem.objectsOfIssue = validation.objectsOfIssue;
+    } else {
+      log(
+        JSON.stringify({
+          event: "objectsNotFound",
+          id: item.id
+        })
+      );
+      if (validation.businessOverview !== null) {
+        // Explicitly store [] (never null) when objects section is absent or empty
+        nextItem.objectsOfIssue = [];
+      }
     }
-    updatedItems.push(nextItem);
+
+    updatedItems[originalIndex] = nextItem;
   }
+
+  const coverage = computeProspectusSummaryCoverage(updatedItems, nextQueuePosition);
 
   return {
     items: updatedItems,
@@ -1410,6 +1674,8 @@ export async function enrichBundleWithProspectusSummaries(
       pagesFound,
       geminiCallsUsed,
       rejected
-    }
+    },
+    nextQueuePosition,
+    coverage
   };
 }

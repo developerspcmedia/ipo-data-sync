@@ -18,9 +18,11 @@ import {
   MAX_PROSPECTUS_QUEUE_PER_RUN,
   modelSupportsThinkingDisable,
   PROSPECTUS_GEMINI_RETRY_MAX_OUTPUT_TOKENS,
+  PROSPECTUS_GEMINI_TIMEOUT_MS,
   PROSPECTUS_PDF_MAX_BYTES,
   PROSPECTUS_PDF_RETRY_DELAY_MS,
   PROSPECTUS_PDF_TIMEOUT_MS,
+  PROSPECTUS_STEP_TIME_BUDGET_MS,
   PROSPECTUS_SUMMARY_STALE_MS,
   validateProspectusSummaryOutput,
   type PdfPageChunk
@@ -629,7 +631,9 @@ describe("prospectusSummary", () => {
   });
 
   it("retries a PDF download once after 5s on timeout, logs pdf_download_retry with id, and writes the summary on second-attempt success", async () => {
-    expect(PROSPECTUS_PDF_TIMEOUT_MS).toBe(60_000);
+    expect(PROSPECTUS_PDF_TIMEOUT_MS).toBe(30_000);
+    expect(PROSPECTUS_GEMINI_TIMEOUT_MS).toBe(25_000);
+    expect(PROSPECTUS_STEP_TIME_BUDGET_MS).toBe(120_000);
     expect(PROSPECTUS_PDF_RETRY_DELAY_MS).toBe(5_000);
     expect(PROSPECTUS_PDF_MAX_BYTES).toBe(15 * 1024 * 1024);
 
@@ -1271,6 +1275,335 @@ describe("prospectusSummary", () => {
       .map((line) => JSON.parse(line) as Record<string, unknown>)
       .filter((entry) => entry.event === "objectsNotFound");
     expect(notFoundLogs).toEqual([{ event: "objectsNotFound", id: "no-objects-mainboard" }]);
+  });
+
+  it("writes ipo_live_bundle/current BEFORE prospectus runs, so a Gemini timeout still leaves the bundle written and preserves stored summaries", async () => {
+    const nowMs = Date.UTC(2026, 11, 20, 6, 0, 0);
+    const oldUrl = "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/timeout_old.pdf";
+    const newUrl = "https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/timeout_new.pdf";
+    const storedOverview = {
+      text: "Existing stored overview preserved during Gemini timeout.",
+      pageRef: 11,
+      source: "RHP" as const,
+      documentUrl: oldUrl,
+      summarizedAtMs: nowMs - 10 * 24 * 60 * 60 * 1000
+    };
+
+    const existingItem = makeBundleItem({
+      id: "timeout-keep-mainboard",
+      companyName: "Timeout Keep Limited",
+      normalizedKey: "timeout keep",
+      priceLow: 100,
+      priceHigh: 110,
+      rhpUrl: oldUrl,
+      prospectusUrl: newUrl,
+      businessOverview: storedOverview
+    });
+
+    const callOrder: string[] = [];
+    const writtenBundles: Array<Omit<IpoLiveBundleDoc, "updatedAt">> = [];
+    const logs: string[] = [];
+
+    const store = {
+      readBundle: async (): Promise<IpoLiveBundleDoc | null> => ({
+        version: 1,
+        updatedAt: nowMs - 3_600_000,
+        lastSuccessAt: new Date(nowMs - 3_600_000).toISOString(),
+        sourcesOk: ["nse_upcoming"],
+        sourcesFailed: [],
+        ipos: [existingItem]
+      }),
+      readMeta: async (): Promise<IpoLiveMetaDoc | null> => null,
+      writeBundle: async (doc: Omit<IpoLiveBundleDoc, "updatedAt">) => {
+        callOrder.push("writeBundle");
+        writtenBundles.push(structuredClone(doc));
+      },
+      writeMeta: async () => {}
+    };
+
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs,
+      log: (line) => logs.push(line),
+      documentOverrides: {},
+      registrarOverrides: {},
+      fetchSources: async () => [
+        {
+          sourceName: "nse_upcoming",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Timeout Keep Limited",
+              boardType: "MAINBOARD",
+              openDate: "15 Dec 2026",
+              closeDate: "17 Dec 2026",
+              allotmentDate: "18 Dec 2026",
+              listingDate: "22 Dec 2026",
+              priceLow: 120,
+              priceHigh: 130,
+              lotSize: 135,
+              issueSizeCr: 450,
+              source: "nse_upcoming",
+              isAuthoritative: true
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ],
+      enrichProspectusSummaries: async (items, logFn, runNowMs, queuePosition) => {
+        callOrder.push("enrichProspectusSummaries");
+        return enrichBundleWithProspectusSummaries(items, {
+          nowMs: runNowMs,
+          log: logFn,
+          queuePosition,
+          apiKey: "test-gemini-key",
+          downloadPdf: async () => ({ ok: true, bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]) }),
+          extractPdfPages: async () => [
+            { pageNumber: 14, text: "OUR BUSINESS\nManufactures precision valves." }
+          ],
+          geminiFetchImpl: (async () => {
+            const err = new Error("The operation timed out");
+            err.name = "TimeoutError";
+            throw err;
+          }) as typeof fetch
+        });
+      }
+    });
+
+    // First write happened BEFORE prospectus started, and no redundant second write occurred
+    expect(callOrder).toEqual(["writeBundle", "enrichProspectusSummaries"]);
+    expect(writtenBundles).toHaveLength(1);
+    expect(summary.wroteBundle).toBe(true);
+
+    const saved = writtenBundles[0].ipos.find((i) => i.id === "timeout-keep-mainboard")!;
+    expect(saved.priceHigh).toBe(130);
+    expect(saved.businessOverview).toEqual(storedOverview);
+
+    const parsedLogs = logs
+      .map((line) => {
+        try {
+          return JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .filter((e): e is Record<string, unknown> => e !== null);
+
+    expect(parsedLogs.some((e) => e.event === "summaryKeptStored" && e.id === "timeout-keep-mainboard")).toBe(
+      true
+    );
+    expect(parsedLogs.some((e) => e.event === "final_selection")).toBe(true);
+    expect(parsedLogs.some((e) => e.event === "sync_complete")).toBe(true);
+  });
+
+  it("stops processing after the 120-second hard time budget using fake timers and logs prospectusTimeBudgetExceeded", async () => {
+    vi.useFakeTimers();
+    try {
+      const startWallMs = Date.UTC(2026, 11, 20, 6, 0, 0);
+      vi.setSystemTime(startWallMs);
+
+      const items: IpoBundleItem[] = Array.from({ length: 4 }, (_, idx) =>
+        makeBundleItem({
+          id: `budget-ipo-${idx + 1}-mainboard`,
+          companyName: `Budget Corp ${idx + 1} Limited`,
+          normalizedKey: `budget corp ${idx + 1}`,
+          openDate: `${String(15 + idx).padStart(2, "0")} Dec 2026`,
+          rhpUrl: `https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/budget_${idx + 1}.pdf`
+        })
+      );
+
+      const logs: string[] = [];
+      let pdfDownloads = 0;
+      let geminiCalls = 0;
+
+      const res = await enrichBundleWithProspectusSummaries(items, {
+        nowMs: startWallMs,
+        log: (line) => logs.push(line),
+        downloadPdf: async () => {
+          pdfDownloads += 1;
+          // Each IPO's PDF download takes 65 seconds -> after 2 IPOs, elapsed is 130s >= 120s
+          vi.advanceTimersByTime(65_000);
+          return { ok: true, bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]) };
+        },
+        extractPdfPages: async () => [
+          { pageNumber: 10, text: "OUR BUSINESS\nOperates specialty chemical facilities." },
+          { pageNumber: 20, text: "OBJECTS OF THE ISSUE\n1. Plant capex: Rs. 60 Crore" }
+        ],
+        summarizeSections: async (input) => {
+          geminiCalls += 1;
+          return {
+            businessOverview: `${input.companyName} operates specialty chemical facilities.`,
+            pageRef: 10,
+            objects: [{ text: "Plant capex", amountCr: 60 }]
+          };
+        }
+      });
+
+      // Item 1: download takes 65s -> Gemini succeeds (elapsed 65s).
+      // Item 2: download takes 65s -> elapsed is 130s >= 120s BEFORE Item 2's Gemini call!
+      // Items 3 & 4: never downloaded or sent to Gemini.
+      expect(pdfDownloads).toBe(2);
+      expect(geminiCalls).toBe(1);
+      expect(res.items[0].businessOverview?.text).toContain("Budget Corp 1 Limited");
+      expect(res.items[1].businessOverview).toBeUndefined();
+      expect(res.items[2].businessOverview).toBeUndefined();
+      expect(res.items[3].businessOverview).toBeUndefined();
+      expect(res.nextQueuePosition).toBe(1);
+
+      const budgetLogs = logs
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((e) => e.event === "prospectusTimeBudgetExceeded");
+      expect(budgetLogs).toHaveLength(1);
+      expect(budgetLogs[0]).toMatchObject({
+        event: "prospectusTimeBudgetExceeded",
+        iposProcessed: 2,
+        budgetMs: PROSPECTUS_STEP_TIME_BUDGET_MS
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops all further Gemini calls in the run after HTTP_503 on two different IPOs, retries HTTP_503 at most once per run, and logs geminiPausedThisRun", async () => {
+    const nowMs = Date.UTC(2026, 11, 20, 6, 0, 0);
+    const items: IpoBundleItem[] = Array.from({ length: 4 }, (_, idx) =>
+      makeBundleItem({
+        id: `overload-ipo-${idx + 1}-mainboard`,
+        companyName: `Overload Corp ${idx + 1} Limited`,
+        normalizedKey: `overload corp ${idx + 1}`,
+        openDate: `${String(15 + idx).padStart(2, "0")} Dec 2026`,
+        rhpUrl: `https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/overload_${idx + 1}.pdf`,
+        businessOverview: {
+          text: `Stored overview for Overload Corp ${idx + 1}.`,
+          pageRef: 9,
+          source: "RHP",
+          documentUrl: `https://www.sebi.gov.in/sebi_data/attachdocs/dec-2026/overload_old_${idx + 1}.pdf`,
+          summarizedAtMs: nowMs - 10 * 24 * 60 * 60 * 1000
+        }
+      })
+    );
+
+    const logs: string[] = [];
+    let geminiFetchCalls = 0;
+
+    const res = await enrichBundleWithProspectusSummaries(items, {
+      nowMs,
+      apiKey: "test-gemini-key",
+      log: (line) => logs.push(line),
+      downloadPdf: async () => ({ ok: true, bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]) }),
+      extractPdfPages: async () => [
+        { pageNumber: 12, text: "OUR BUSINESS\nManufactures industrial gears." }
+      ],
+      geminiFetchImpl: (async () => {
+        geminiFetchCalls += 1;
+        return new Response("Service Unavailable", { status: 503 });
+      }) as typeof fetch
+    });
+
+    // IPO 1: initial 503 + 1 allowed 503 retry = 2 calls
+    // IPO 2: initial 503 (no second 503 retry in same run!) -> 2nd distinct IPO -> pauses Gemini!
+    // IPO 3 & IPO 4: 0 Gemini calls!
+    expect(geminiFetchCalls).toBe(3);
+    expect(res.summary.geminiCallsUsed).toBe(3);
+    expect(res.summary.idsProcessed).toEqual([
+      "overload-ipo-1-mainboard",
+      "overload-ipo-2-mainboard"
+    ]);
+    expect(res.nextQueuePosition).toBe(2);
+
+    // Stored summaries preserved on every IPO
+    for (let i = 0; i < items.length; i++) {
+      expect(res.items[i].businessOverview).toEqual(items[i].businessOverview);
+    }
+
+    const parsedLogs = logs.map((line) => JSON.parse(line) as Record<string, unknown>);
+    const pausedLogs = parsedLogs.filter((e) => e.event === "geminiPausedThisRun");
+    expect(pausedLogs).toHaveLength(1);
+    expect(pausedLogs[0]).toMatchObject({
+      event: "geminiPausedThisRun",
+      reason: "HTTP_503",
+      affectedIds: ["overload-ipo-1-mainboard", "overload-ipo-2-mainboard"]
+    });
+
+    const keptLogs = parsedLogs.filter((e) => e.event === "summaryKeptStored");
+    expect(keptLogs).toEqual([
+      { event: "summaryKeptStored", id: "overload-ipo-1-mainboard", reason: "gemini_http_503" },
+      { event: "summaryKeptStored", id: "overload-ipo-2-mainboard", reason: "gemini_http_503" }
+    ]);
+  });
+
+  it("catches any unexpected exception in the prospectus step, logs prospectusStepFailed, preserves the first bundle write, and still logs final_selection and sync_complete", async () => {
+    const nowMs = Date.UTC(2026, 11, 20, 6, 0, 0);
+    const writtenBundles: Array<Omit<IpoLiveBundleDoc, "updatedAt">> = [];
+    const logs: string[] = [];
+
+    const store = {
+      readBundle: async (): Promise<IpoLiveBundleDoc | null> => null,
+      readMeta: async (): Promise<IpoLiveMetaDoc | null> => null,
+      writeBundle: async (doc: Omit<IpoLiveBundleDoc, "updatedAt">) => {
+        writtenBundles.push(structuredClone(doc));
+      },
+      writeMeta: async () => {}
+    };
+
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs,
+      log: (line) => logs.push(line),
+      documentOverrides: {},
+      registrarOverrides: {},
+      fetchSources: async () => [
+        {
+          sourceName: "nse_upcoming",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Crash Guard Limited",
+              boardType: "MAINBOARD",
+              openDate: "22 Dec 2026",
+              closeDate: "24 Dec 2026",
+              allotmentDate: "26 Dec 2026",
+              listingDate: "29 Dec 2026",
+              priceLow: 200,
+              priceHigh: 210,
+              lotSize: 70,
+              issueSizeCr: 500,
+              source: "nse_upcoming",
+              isAuthoritative: true
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ],
+      enrichProspectusSummaries: async () => {
+        throw new Error("Unexpected pdfjs worker crash");
+      }
+    });
+
+    expect(summary.wroteBundle).toBe(true);
+    expect(writtenBundles).toHaveLength(1);
+    expect(writtenBundles[0].ipos.map((i) => i.companyName)).toEqual(["Crash Guard Limited"]);
+
+    const parsedLogs = logs
+      .map((line) => {
+        try {
+          return JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .filter((e): e is Record<string, unknown> => e !== null);
+
+    expect(parsedLogs.find((e) => e.event === "prospectusStepFailed")).toEqual({
+      event: "prospectusStepFailed",
+      message: "Unexpected pdfjs worker crash"
+    });
+    expect(parsedLogs.some((e) => e.event === "final_selection")).toBe(true);
+    expect(parsedLogs.some((e) => e.event === "sync_complete")).toBe(true);
   });
 });
 

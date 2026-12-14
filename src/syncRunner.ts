@@ -528,7 +528,7 @@ export async function runSyncPipeline(
           : {}),
         geminiCallsUsed: deps.getGeminiCallsUsed?.() ?? 0
       });
-      return {
+      const cleanedSummary: SyncRunSummary = {
         runMode,
         phases,
         catalogReason,
@@ -546,9 +546,11 @@ export async function runSyncPipeline(
         junkPurged: baseCleanup.junkPurged,
         duplicatesMerged: baseCleanup.duplicatesMerged
       };
+      log(JSON.stringify({ event: "sync_complete", ...cleanedSummary }));
+      return cleanedSummary;
     }
 
-    return {
+    const noopSummary: SyncRunSummary = {
       runMode,
       phases,
       catalogReason,
@@ -566,6 +568,8 @@ export async function runSyncPipeline(
       junkPurged: baseCleanup.junkPurged,
       duplicatesMerged: baseCleanup.duplicatesMerged
     };
+    log(JSON.stringify({ event: "sync_complete", ...noopSummary }));
+    return noopSummary;
   }
 
   const liveNseSymbols: LiveNseSymbolTarget[] = baseList
@@ -696,7 +700,7 @@ export async function runSyncPipeline(
       geminiCallsUsed
     });
 
-    return {
+    const allFailedSummary: SyncRunSummary = {
       runMode,
       phases,
       catalogReason,
@@ -712,6 +716,8 @@ export async function runSyncPipeline(
       bundleBytes: 0,
       geminiCallsUsed
     };
+    log(JSON.stringify({ event: "sync_complete", ...allFailedSummary }));
+    return allFailedSummary;
   }
 
   const allIpoRecords: RawIpoRecord[] = [];
@@ -819,34 +825,7 @@ export async function runSyncPipeline(
     geminiCallsUsed: 0,
     rejected: []
   };
-  let enrichedIpos = docOverridesResult.items;
-  if (phases.runCatalog && deps.enrichProspectusSummaries) {
-    try {
-      const prospectusResult = await deps.enrichProspectusSummaries(
-        docOverridesResult.items,
-        log,
-        nowMs,
-        existingProspectusQueuePosition
-      );
-      enrichedIpos = prospectusResult.items;
-      prospectusSummaryStats = prospectusResult.summary;
-      if (
-        typeof prospectusResult.nextQueuePosition === "number" &&
-        Number.isInteger(prospectusResult.nextQueuePosition) &&
-        prospectusResult.nextQueuePosition >= 0
-      ) {
-        nextProspectusQueuePosition = prospectusResult.nextQueuePosition;
-      }
-      geminiCallsUsed += prospectusSummaryStats.geminiCallsUsed;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      prospectusSummaryStats = {
-        ...prospectusSummaryStats,
-        rejected: [{ id: "_pipeline", reason: message.slice(0, 200) }]
-      };
-    }
-  }
-  const finalizedIpos = enrichedIpos;
+
   const finalIssueSizeChanged = issueSizeReconciled.issueSizeChanged;
   const finalKeptStoredValue = [
     ...mergeResult.keptStoredValue,
@@ -856,6 +835,179 @@ export async function runSyncPipeline(
   const selectionStats = mergeResult.stats;
   const totalJunkPurged = baseCleanup.junkPurged;
   const totalDuplicatesMerged = baseCleanup.duplicatesMerged + mergeResult.duplicatesMerged;
+
+  const firstCandidateDoc: Omit<IpoLiveBundleDoc, "updatedAt"> = {
+    version: 1,
+    lastSuccessAt: new Date(nowMs).toISOString(),
+    sourcesOk,
+    sourcesFailed,
+    ipos: docOverridesResult.items
+  };
+  const firstTrimmedDoc = trimBundleToByteLimit(firstCandidateDoc, nowMs, maxBundleBytes);
+
+  // 4. Data-loss guard: compare against the cleaned, deduplicated base count (`baseList.length`),
+  // so purging junk or collapsing duplicates never triggers an abort.
+  const existingCount = baseList.length;
+  const newCount = firstTrimmedDoc.ipos.length;
+  const isShrunkBelowHalf = existingCount > 0 && newCount < existingCount * 0.5;
+
+  if (newCount === 0 || isShrunkBelowHalf) {
+    log(
+      JSON.stringify({
+        event: "sync_aborted_data_loss_guard",
+        existingCount,
+        newCount,
+        runMode,
+        runCatalog: phases.runCatalog,
+        catalogReason
+      })
+    );
+
+    await deps.store.writeMeta({
+      lastRunMode: runMode,
+      sourcesOk,
+      sourcesFailed,
+      sourceErrors,
+      lastError: `sync_aborted_data_loss_guard: existingCount=${existingCount}, newCount=${newCount}`,
+      lastEvent: "sync_aborted_data_loss_guard",
+      lastCatalogReason: catalogReason,
+      lastDataLossGuard: {
+        event: "sync_aborted_data_loss_guard",
+        existingCount,
+        newCount,
+        atMs: nowMs
+      },
+      lastCatalogRunAt: existingMeta?.lastCatalogRunAt,
+      lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
+      lastBundleHash: existingMeta?.lastBundleHash,
+      ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
+      ...(existingMeta?.prospectusQueuePosition !== undefined
+        ? { prospectusQueuePosition: existingMeta.prospectusQueuePosition }
+        : {}),
+      geminiCallsUsed
+    });
+
+    const abortSummary: SyncRunSummary = {
+      runMode,
+      phases,
+      catalogReason,
+      sourcesOk,
+      sourcesFailed,
+      disabledSources: [...DISABLED_SOURCES],
+      sourceErrors,
+      wroteBundle: false,
+      skippedUnchanged: false,
+      abortedByDataLossGuard: true,
+      allSourcesFailed: false,
+      ipoCount: existingCount,
+      bundleBytes: 0,
+      geminiCallsUsed,
+      junkPurged: totalJunkPurged,
+      duplicatesMerged: totalDuplicatesMerged,
+      selectionStats
+    };
+    log(
+      JSON.stringify({
+        event: "sync_complete",
+        ...abortSummary
+      })
+    );
+    return abortSummary;
+  }
+
+  // Requirement A.4: Assert no two items share a canonical name or an id before writing
+  assertNoDuplicatesBeforeWrite(firstTrimmedDoc.ipos);
+
+  const prevHash = existingBundle ? computeIposHash(baseList) : "";
+  const firstHash = computeIposHash(firstTrimmedDoc.ipos);
+
+  const needsLastSeenRefresh =
+    phases.runCatalog &&
+    existingBundle !== null &&
+    baseList.some(
+      (item) =>
+        typeof item.lastSeenAtMs !== "number" ||
+        !Number.isFinite(item.lastSeenAtMs) ||
+        nowMs - item.lastSeenAtMs >= LAST_SEEN_REFRESH_INTERVAL_MS
+    );
+
+  // 1. WRITE THE BUNDLE FIRST: write ipo_live_bundle/current as soon as catalog + subscription merge
+  // completes, BEFORE any prospectus or Gemini step, so prospectus failures/timeouts never block it.
+  const shouldSkipFirstWrite = Boolean(
+    existingBundle &&
+      !existingHadLegacyGmpFields &&
+      totalJunkPurged === 0 &&
+      totalDuplicatesMerged === 0 &&
+      prevHash === firstHash &&
+      !needsLastSeenRefresh
+  );
+  let wroteFirstBundle = false;
+  if (!shouldSkipFirstWrite) {
+    await deps.store.writeBundle(firstTrimmedDoc);
+    wroteFirstBundle = true;
+  }
+
+  // 2. Run the prospectus summary step wrapped in try/catch; write the bundle a second time ONLY
+  // if the summary step actually changed any item.
+  let finalTrimmedDoc = firstTrimmedDoc;
+  let finalHash = firstHash;
+  let wroteSecondBundle = false;
+
+  if (phases.runCatalog && deps.enrichProspectusSummaries) {
+    try {
+      const prospectusResult = await deps.enrichProspectusSummaries(
+        firstTrimmedDoc.ipos,
+        log,
+        nowMs,
+        existingProspectusQueuePosition
+      );
+      prospectusSummaryStats = prospectusResult.summary;
+      if (
+        typeof prospectusResult.nextQueuePosition === "number" &&
+        Number.isInteger(prospectusResult.nextQueuePosition) &&
+        prospectusResult.nextQueuePosition >= 0
+      ) {
+        nextProspectusQueuePosition = prospectusResult.nextQueuePosition;
+      }
+      geminiCallsUsed += prospectusSummaryStats.geminiCallsUsed;
+
+      const secondCandidateDoc: Omit<IpoLiveBundleDoc, "updatedAt"> = {
+        version: 1,
+        lastSuccessAt: new Date(nowMs).toISOString(),
+        sourcesOk,
+        sourcesFailed,
+        ipos: prospectusResult.items
+      };
+      const secondTrimmedDoc = trimBundleToByteLimit(
+        secondCandidateDoc,
+        nowMs,
+        maxBundleBytes
+      );
+      const secondHash = computeIposHash(secondTrimmedDoc.ipos);
+      if (secondHash !== firstHash) {
+        assertNoDuplicatesBeforeWrite(secondTrimmedDoc.ipos);
+        await deps.store.writeBundle(secondTrimmedDoc);
+        wroteSecondBundle = true;
+        finalTrimmedDoc = secondTrimmedDoc;
+        finalHash = secondHash;
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log(
+        JSON.stringify({
+          event: "prospectusStepFailed",
+          message: message.slice(0, 500)
+        })
+      );
+      prospectusSummaryStats = {
+        ...prospectusSummaryStats,
+        rejected: [{ id: "_pipeline", reason: message.slice(0, 200) }]
+      };
+    }
+  }
+
+  const finalizedIpos = finalTrimmedDoc.ipos;
+  const bundleBytes = Buffer.byteLength(JSON.stringify(finalTrimmedDoc), "utf8");
 
   log(
     JSON.stringify({
@@ -1246,89 +1398,12 @@ export async function runSyncPipeline(
     })
   );
 
-  const candidateDoc: Omit<IpoLiveBundleDoc, "updatedAt"> = {
-    version: 1,
-    lastSuccessAt: new Date(nowMs).toISOString(),
-    sourcesOk,
-    sourcesFailed,
-    ipos: finalizedIpos
-  };
-
-  const trimmedDoc = trimBundleToByteLimit(candidateDoc, nowMs, maxBundleBytes);
-  const bundleBytes = Buffer.byteLength(JSON.stringify(trimmedDoc), "utf8");
-
-  // 4. Data-loss guard: compare against the cleaned, deduplicated base count (`baseList.length`),
-  // so purging junk or collapsing duplicates never triggers an abort.
-  const existingCount = baseList.length;
-  const newCount = trimmedDoc.ipos.length;
-  const isShrunkBelowHalf = existingCount > 0 && newCount < existingCount * 0.5;
-
-  if (newCount === 0 || isShrunkBelowHalf) {
-    log(
-      JSON.stringify({
-        event: "sync_aborted_data_loss_guard",
-        existingCount,
-        newCount,
-        runMode,
-        runCatalog: phases.runCatalog,
-        catalogReason
-      })
-    );
-
-    await deps.store.writeMeta({
-      lastRunMode: runMode,
-      sourcesOk,
-      sourcesFailed,
-      sourceErrors,
-      lastError: `sync_aborted_data_loss_guard: existingCount=${existingCount}, newCount=${newCount}`,
-      lastEvent: "sync_aborted_data_loss_guard",
-      lastCatalogReason: catalogReason,
-      lastDataLossGuard: {
-        event: "sync_aborted_data_loss_guard",
-        existingCount,
-        newCount,
-        atMs: nowMs
-      },
-      lastCatalogRunAt: existingMeta?.lastCatalogRunAt,
-      lastCatalogSyncAtMs: existingMeta?.lastCatalogSyncAtMs,
-      lastBundleHash: existingMeta?.lastBundleHash,
-      ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
-      ...(existingMeta?.prospectusQueuePosition !== undefined
-        ? { prospectusQueuePosition: existingMeta.prospectusQueuePosition }
-        : {}),
-      geminiCallsUsed
-    });
-
-    return {
-      runMode,
-      phases,
-      catalogReason,
-      sourcesOk,
-      sourcesFailed,
-      disabledSources: [...DISABLED_SOURCES],
-      sourceErrors,
-      wroteBundle: false,
-      skippedUnchanged: false,
-      abortedByDataLossGuard: true,
-      allSourcesFailed: false,
-      ipoCount: existingCount,
-      bundleBytes: 0,
-      geminiCallsUsed,
-      junkPurged: totalJunkPurged,
-      duplicatesMerged: totalDuplicatesMerged,
-      selectionStats
-    };
-  }
-
-  // Requirement A.4: Assert no two items share a canonical name or an id before writing
-  assertNoDuplicatesBeforeWrite(trimmedDoc.ipos);
-
-  // Requirement E: ONE compact final_selection log before writing
+  // Requirement E: ONE compact final_selection log
   log(
     JSON.stringify({
       event: "final_selection",
-      count: trimmedDoc.ipos.length,
-      items: trimmedDoc.ipos.map((item) => ({
+      count: finalTrimmedDoc.ipos.length,
+      items: finalTrimmedDoc.ipos.map((item) => ({
         id: item.id,
         companyName: item.companyName,
         boardType: item.boardType,
@@ -1356,9 +1431,6 @@ export async function runSyncPipeline(
     })
   );
 
-  const prevHash = existingBundle ? computeIposHash(baseList) : "";
-  const nextHash = computeIposHash(trimmedDoc.ipos);
-
   // Store lastCatalogRunAt after every catalog phase that completes (even if data is unchanged)
   const nextCatalogRunAt = phases.runCatalog
     ? new Date(nowMs)
@@ -1367,25 +1439,9 @@ export async function runSyncPipeline(
     ? nowMs
     : existingMeta?.lastCatalogSyncAtMs;
 
-  const needsLastSeenRefresh =
-    phases.runCatalog &&
-    existingBundle !== null &&
-    baseList.some(
-      (item) =>
-        typeof item.lastSeenAtMs !== "number" ||
-        !Number.isFinite(item.lastSeenAtMs) ||
-        nowMs - item.lastSeenAtMs >= LAST_SEEN_REFRESH_INTERVAL_MS
-    );
+  const wroteAnyBundle = wroteFirstBundle || wroteSecondBundle;
 
-  // Never skip writing if existing stored bundle had legacy GMP fields, junk, or duplicates
-  if (
-    existingBundle &&
-    !existingHadLegacyGmpFields &&
-    totalJunkPurged === 0 &&
-    totalDuplicatesMerged === 0 &&
-    prevHash === nextHash &&
-    !needsLastSeenRefresh
-  ) {
+  if (!wroteAnyBundle) {
     await deps.store.writeMeta({
       lastRunMode: runMode,
       sourcesOk,
@@ -1396,13 +1452,13 @@ export async function runSyncPipeline(
       lastCatalogReason: catalogReason,
       lastCatalogRunAt: nextCatalogRunAt,
       lastCatalogSyncAtMs: nextCatalogSyncAtMs,
-      lastBundleHash: nextHash,
+      lastBundleHash: finalHash,
       ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
       prospectusQueuePosition: nextProspectusQueuePosition,
       geminiCallsUsed
     });
 
-    return {
+    const skippedSummary: SyncRunSummary = {
       runMode,
       phases,
       catalogReason,
@@ -1414,17 +1470,22 @@ export async function runSyncPipeline(
       skippedUnchanged: true,
       abortedByDataLossGuard: false,
       allSourcesFailed: false,
-      ipoCount: trimmedDoc.ipos.length,
+      ipoCount: finalTrimmedDoc.ipos.length,
       bundleBytes,
       geminiCallsUsed,
       junkPurged: totalJunkPurged,
       duplicatesMerged: totalDuplicatesMerged,
       selectionStats
     };
+    log(
+      JSON.stringify({
+        event: "sync_complete",
+        ...skippedSummary
+      })
+    );
+    return skippedSummary;
   }
 
-  // Write the updated or newly selected bundle document
-  await deps.store.writeBundle(trimmedDoc);
   await deps.store.writeMeta({
     lastRunMode: runMode,
     sourcesOk,
@@ -1435,13 +1496,13 @@ export async function runSyncPipeline(
     lastCatalogReason: catalogReason,
     lastCatalogRunAt: nextCatalogRunAt,
     lastCatalogSyncAtMs: nextCatalogSyncAtMs,
-    lastBundleHash: nextHash,
+    lastBundleHash: finalHash,
     ...(nextNseSmeSeries ? { nseSmeSeries: nextNseSmeSeries } : {}),
     prospectusQueuePosition: nextProspectusQueuePosition,
     geminiCallsUsed
   });
 
-  return {
+  const completeSummary: SyncRunSummary = {
     runMode,
     phases,
     catalogReason,
@@ -1453,12 +1514,19 @@ export async function runSyncPipeline(
     skippedUnchanged: false,
     abortedByDataLossGuard: false,
     allSourcesFailed: false,
-    ipoCount: trimmedDoc.ipos.length,
+    ipoCount: finalTrimmedDoc.ipos.length,
     bundleBytes,
     geminiCallsUsed,
     junkPurged: totalJunkPurged,
     duplicatesMerged: totalDuplicatesMerged,
     selectionStats
   };
+  log(
+    JSON.stringify({
+      event: "sync_complete",
+      ...completeSummary
+    })
+  );
+  return completeSummary;
 }
 

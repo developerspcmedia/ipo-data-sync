@@ -18,7 +18,9 @@ import type {
 export const PROSPECTUS_RECENTLY_LISTED_WINDOW_DAYS = 14; // 14 days IST
 export const PROSPECTUS_SUMMARY_STALE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const MAX_PROSPECTUS_QUEUE_PER_RUN = 8;
-export const PROSPECTUS_PDF_TIMEOUT_MS = 60_000;
+export const PROSPECTUS_STEP_TIME_BUDGET_MS = 120_000; // 120 seconds hard budget per run
+export const PROSPECTUS_GEMINI_TIMEOUT_MS = 25_000; // 25 seconds per Gemini call
+export const PROSPECTUS_PDF_TIMEOUT_MS = 30_000; // 30 seconds per PDF download
 export const PROSPECTUS_PDF_RETRY_DELAY_MS = 5_000;
 export const PROSPECTUS_PDF_MAX_RETRIES = 1;
 export const PROSPECTUS_PDF_MAX_BYTES = 15 * 1024 * 1024; // 15 MB strict cap
@@ -107,6 +109,7 @@ export interface ProspectusGeminiInput {
 export interface ProspectusGeminiCallOptions {
   maxOutputTokens?: number;
   disableThinking?: boolean;
+  timeoutMs?: number;
 }
 
 export interface ProspectusGeminiDetailedResponse {
@@ -129,6 +132,8 @@ export interface EnrichProspectusOptions {
     callOptions?: ProspectusGeminiCallOptions
   ) => Promise<unknown | null>;
   geminiFetchImpl?: typeof fetch;
+  geminiTimeoutMs?: number;
+  timeBudgetMs?: number;
   isGeminiAvailable?: () => boolean;
   maxGeminiCalls?: number;
   maxQueuePerRun?: number;
@@ -331,32 +336,33 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isRetryablePdfDownloadError(err: unknown): boolean {
-  if (!(err instanceof Error)) return true;
+function isTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
   const name = err.name.toLowerCase();
   const message = err.message.toLowerCase();
   if (
     name === "timeouterror" ||
     name === "aborterror" ||
-    err instanceof TypeError ||
-    /timeout|timed?\s*out|aborted|network|fetch failed|econnreset|etimedout|enotfound|eai_again|econnrefused|epipe|socket|und_err_/i.test(
-      message
-    )
+    /timeout|timed?\s*out|aborted|etimedout/i.test(message)
   ) {
     return true;
   }
   const cause = (err as { cause?: unknown }).cause;
   if (cause instanceof Error) {
-    return isRetryablePdfDownloadError(cause);
+    return isTimeoutError(cause);
   }
   return false;
 }
 
+function isRetryablePdfDownloadError(err: unknown): boolean {
+  return isTimeoutError(err);
+}
+
 /**
- * Downloads a SEBI PDF strictly in memory with a browser User-Agent, 60s timeout,
- * 1 retry after 5 seconds on timeout or network error (logging `pdf_download_retry`),
- * and strict 15 MB size limit (checked both via Content-Length and while streaming).
- * Never writes anything to disk.
+ * Downloads a SEBI PDF strictly in memory with a browser User-Agent, 30s timeout,
+ * 1 retry after 5 seconds ONLY when the first failure was a timeout (not HTTP 404 or other errors),
+ * logging `pdf_download_retry`, and strict 15 MB size limit (checked both via Content-Length and
+ * while streaming). Never writes anything to disk.
  */
 export async function downloadSebiPdfInMemory(
   pdfUrl: string,
@@ -1105,10 +1111,12 @@ export async function callGeminiProspectusSummary(
     generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
 
+  const timeoutMs = callOptions.timeoutMs ?? PROSPECTUS_GEMINI_TIMEOUT_MS;
+
   try {
     const res = await fetchImpl(endpoint, {
       method: "POST",
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(timeoutMs),
       headers: {
         "Content-Type": "application/json",
         "x-goog-api-key": apiKey
@@ -1150,7 +1158,11 @@ export async function callGeminiProspectusSummary(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`[prospectus-summary] Gemini error: ${sanitizeSecret(msg, apiKey)}`);
-    return { data: null, finishReason: "REQUEST_ERROR", model };
+    return {
+      data: null,
+      finishReason: isTimeoutError(err) ? "TIMEOUT" : "REQUEST_ERROR",
+      model
+    };
   }
 }
 
@@ -1293,6 +1305,9 @@ export async function enrichBundleWithProspectusSummaries(
   items: readonly IpoBundleItem[],
   options: EnrichProspectusOptions = {}
 ): Promise<ProspectusEnrichmentResult> {
+  const stepStartWallMs = Date.now();
+  const timeBudgetMs = options.timeBudgetMs ?? PROSPECTUS_STEP_TIME_BUDGET_MS;
+  const geminiTimeoutMs = options.geminiTimeoutMs ?? PROSPECTUS_GEMINI_TIMEOUT_MS;
   const nowMs = options.nowMs ?? Date.now();
   const maxGeminiCalls = options.maxGeminiCalls ?? MAX_PROSPECTUS_GEMINI_CALLS_PER_RUN;
   const maxQueuePerRun = options.maxQueuePerRun ?? MAX_PROSPECTUS_QUEUE_PER_RUN;
@@ -1354,19 +1369,31 @@ export async function enrichBundleWithProspectusSummaries(
     input: ProspectusGeminiInput,
     callOptions: ProspectusGeminiCallOptions = {}
   ): Promise<ProspectusGeminiDetailedResponse> => {
+    const mergedOptions: ProspectusGeminiCallOptions = {
+      timeoutMs: geminiTimeoutMs,
+      ...callOptions
+    };
     if (options.summarizeSections) {
-      const raw = await options.summarizeSections(input, callOptions);
-      return {
-        data: raw ?? null,
-        finishReason: raw === null || raw === undefined ? "EMPTY_RESPONSE" : "STOP",
-        model
-      };
+      try {
+        const raw = await options.summarizeSections(input, mergedOptions);
+        return {
+          data: raw ?? null,
+          finishReason: raw === null || raw === undefined ? "EMPTY_RESPONSE" : "STOP",
+          model
+        };
+      } catch (err) {
+        return {
+          data: null,
+          finishReason: isTimeoutError(err) ? "TIMEOUT" : "REQUEST_ERROR",
+          model
+        };
+      }
     }
     return callGeminiProspectusSummary(
       input,
       apiKey,
       model,
-      callOptions,
+      mergedOptions,
       options.geminiFetchImpl ?? fetch
     );
   };
@@ -1387,6 +1414,13 @@ export async function enrichBundleWithProspectusSummaries(
   const pagesFound: ProspectusPagesFoundEntry[] = [];
   const rejected: ProspectusRejectedEntry[] = [];
   let geminiCallsUsed = 0;
+  let gemini503RetriesUsed = 0;
+  const geminiOverloadIpoIds = new Set<string>();
+  let geminiPaused = false;
+  let timeBudgetExceeded = false;
+
+  const isGeminiOverloadReason = (finishReason: string): boolean =>
+    finishReason === "HTTP_503" || finishReason === "TIMEOUT";
 
   const updatedItems: IpoBundleItem[] = [...items];
 
@@ -1437,6 +1471,26 @@ export async function enrichBundleWithProspectusSummaries(
   let nextQueuePosition = 0;
   let processedInRun = 0;
 
+  const checkTimeBudgetExceeded = (resumeQueueIdx: number): boolean => {
+    const elapsedMs = Date.now() - stepStartWallMs;
+    if (elapsedMs >= timeBudgetMs) {
+      if (!timeBudgetExceeded) {
+        timeBudgetExceeded = true;
+        nextQueuePosition = resumeQueueIdx;
+        log(
+          JSON.stringify({
+            event: "prospectusTimeBudgetExceeded",
+            iposProcessed: idsProcessed.length,
+            elapsedMs,
+            budgetMs: timeBudgetMs
+          })
+        );
+      }
+      return true;
+    }
+    return false;
+  };
+
   for (let offset = 0; offset < totalEligible; offset++) {
     const queueIdx = (startPos + offset) % totalEligible;
     const entry = eligibleEntries[queueIdx];
@@ -1448,6 +1502,7 @@ export async function enrichBundleWithProspectusSummaries(
     }
 
     if (
+      geminiPaused ||
       processedInRun >= maxQueuePerRun ||
       geminiCallsUsed >= maxGeminiCalls ||
       !isGeminiReady()
@@ -1456,8 +1511,9 @@ export async function enrichBundleWithProspectusSummaries(
       break;
     }
 
-    processedInRun += 1;
-    idsProcessed.push(item.id);
+    if (checkTimeBudgetExceeded(queueIdx)) {
+      break;
+    }
 
     // Resolve SEBI PDF link(s)
     let pdfCandidates: string[] = [];
@@ -1466,6 +1522,8 @@ export async function enrichBundleWithProspectusSummaries(
     } else {
       const detailRes = await fetchDetailPage(selected.documentUrl);
       if (!detailRes.ok || !detailRes.body) {
+        processedInRun += 1;
+        idsProcessed.push(item.id);
         const reason = `detail_page_fetch_failed:${detailRes.error ?? "empty_body"}`;
         rejected.push({ id: item.id, reason });
         logKeptStoredIfPresent(item, reason);
@@ -1473,6 +1531,8 @@ export async function enrichBundleWithProspectusSummaries(
       }
       pdfCandidates = extractSebiPdfLinksFromDetailHtml(detailRes.body, selected.documentUrl);
       if (pdfCandidates.length === 0) {
+        processedInRun += 1;
+        idsProcessed.push(item.id);
         const reason = "no_sebi_pdf_link";
         rejected.push({ id: item.id, reason });
         logKeptStoredIfPresent(item, reason);
@@ -1483,12 +1543,31 @@ export async function enrichBundleWithProspectusSummaries(
     // Download & extract text (in-memory only, cached per run by PDF URL)
     let pages: PdfPageChunk[] | null = null;
     let lastPdfError = "pdf_download_failed";
+    let stoppedByBudget = false;
+    let itemStarted = false;
 
     for (const pdfUrl of pdfCandidates) {
       const cached = pdfCache.get(pdfUrl);
       if (cached) {
+        if (!itemStarted) {
+          itemStarted = true;
+          processedInRun += 1;
+          idsProcessed.push(item.id);
+        }
         pages = cached;
         break;
+      }
+
+      // Check 120s hard time budget before every PDF download
+      if (checkTimeBudgetExceeded(queueIdx)) {
+        stoppedByBudget = true;
+        break;
+      }
+
+      if (!itemStarted) {
+        itemStarted = true;
+        processedInRun += 1;
+        idsProcessed.push(item.id);
       }
 
       const downloaded = await downloadPdf(pdfUrl, item.id);
@@ -1506,6 +1585,10 @@ export async function enrichBundleWithProspectusSummaries(
         const msg = err instanceof Error ? err.message : String(err);
         lastPdfError = `pdf_extract_error:${msg.slice(0, 100)}`;
       }
+    }
+
+    if (stoppedByBudget) {
+      break;
     }
 
     if (!pages || pages.length === 0) {
@@ -1550,6 +1633,11 @@ export async function enrichBundleWithProspectusSummaries(
       continue;
     }
 
+    // Check 120s hard time budget before every Gemini call
+    if (checkTimeBudgetExceeded(queueIdx)) {
+      break;
+    }
+
     const geminiInput: ProspectusGeminiInput = {
       companyName: item.companyName,
       sectionText: sections.combinedText,
@@ -1570,26 +1658,79 @@ export async function enrichBundleWithProspectusSummaries(
         })
       );
 
-      if (geminiCallsUsed < maxGeminiCalls) {
+      if (isGeminiOverloadReason(geminiRes.finishReason)) {
+        geminiOverloadIpoIds.add(item.id);
+        if (geminiOverloadIpoIds.size >= 2) {
+          geminiPaused = true;
+          log(
+            JSON.stringify({
+              event: "geminiPausedThisRun",
+              reason: geminiRes.finishReason,
+              affectedIds: Array.from(geminiOverloadIpoIds),
+              geminiCallsUsed
+            })
+          );
+        }
+      }
+
+      const is503 = geminiRes.finishReason === "HTTP_503";
+      const isTimeout = geminiRes.finishReason === "TIMEOUT";
+      const canRetry =
+        !geminiPaused &&
+        !isTimeout &&
+        geminiCallsUsed < maxGeminiCalls &&
+        (!is503 || gemini503RetriesUsed < 1);
+
+      if (canRetry) {
+        if (checkTimeBudgetExceeded(queueIdx)) {
+          break;
+        }
+        if (is503) {
+          gemini503RetriesUsed += 1;
+        }
         // Retry once with maxOutputTokens 4096 and thinking disabled if the model supports it
         geminiCallsUsed += 1;
         geminiRes = await invokeGemini(geminiInput, {
           maxOutputTokens: PROSPECTUS_GEMINI_RETRY_MAX_OUTPUT_TOKENS,
           disableThinking: modelSupportsThinkingDisable(model)
         });
+
+        if (
+          (geminiRes.data === null || geminiRes.data === undefined) &&
+          isGeminiOverloadReason(geminiRes.finishReason)
+        ) {
+          geminiOverloadIpoIds.add(item.id);
+          if (geminiOverloadIpoIds.size >= 2 && !geminiPaused) {
+            geminiPaused = true;
+            log(
+              JSON.stringify({
+                event: "geminiPausedThisRun",
+                reason: geminiRes.finishReason,
+                affectedIds: Array.from(geminiOverloadIpoIds),
+                geminiCallsUsed
+              })
+            );
+          }
+        }
       }
 
       if (geminiRes.data === null || geminiRes.data === undefined) {
-        log(
-          JSON.stringify({
-            event: "geminiEmptyResponse",
-            id: item.id,
-            finishReason: geminiRes.finishReason,
-            model: geminiRes.model,
-            retry: true
-          })
-        );
-        const reason = "gemini_empty_response_after_retry";
+        if (canRetry) {
+          log(
+            JSON.stringify({
+              event: "geminiEmptyResponse",
+              id: item.id,
+              finishReason: geminiRes.finishReason,
+              model: geminiRes.model,
+              retry: true
+            })
+          );
+        }
+        const reason = isTimeout
+          ? "gemini_timeout"
+          : is503
+            ? "gemini_http_503"
+            : "gemini_empty_response_after_retry";
         rejected.push({ id: item.id, reason });
         logKeptStoredIfPresent(item, reason);
         continue;

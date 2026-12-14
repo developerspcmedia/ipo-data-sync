@@ -61,13 +61,6 @@ async function main(): Promise<void> {
     getGeminiCallsUsed: () => gemini.getCallsUsed()
   });
 
-  console.log(
-    JSON.stringify({
-      event: "sync_complete",
-      ...summary
-    })
-  );
-
   if (summary.allSourcesFailed) {
     // Exit 0 so scheduled GitHub Actions does not spam failure emails on transient upstream outages
     // while recording the exact failure in ipo_live_meta/sync.

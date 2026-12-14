@@ -1285,6 +1285,17 @@ export async function runSyncPipeline(
     );
   }
 
+  // Log listingPriceSuspect whenever ipowatch_listed gives listingPrice === priceHigh for 3+ listed IPOs
+  if (mergeResult.listingPriceSuspectIds.length > 0) {
+    log(
+      JSON.stringify({
+        event: "listingPriceSuspect",
+        count: mergeResult.listingPriceSuspectIds.length,
+        ids: mergeResult.listingPriceSuspectIds
+      })
+    );
+  }
+
   // ONE subscriptionFrozen event per run: count of frozen closed IPOs and their ids
   const frozenClosedIds = finalizedIpos
     .filter((item) => isClosedSubscriptionFrozen(item, nowMs))
@@ -1350,6 +1361,15 @@ export async function runSyncPipeline(
       event: "listedFromIpowatch",
       count: mergeResult.listedFromIpowatch.length,
       ids: mergeResult.listedFromIpowatch
+    })
+  );
+
+  // ONE listedCapApplied event per run: count and dropped ids when MAX_IPOS_LISTED trims listed IPOs
+  log(
+    JSON.stringify({
+      event: "listedCapApplied",
+      count: mergeResult.listedCapDroppedIds.length,
+      ids: mergeResult.listedCapDroppedIds
     })
   );
 

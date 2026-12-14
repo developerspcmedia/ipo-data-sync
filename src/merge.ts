@@ -79,7 +79,7 @@ import {
 } from "./validation.js";
 
 export const DEFAULT_MAX_IPOS_ACTIVE = 20;
-export const DEFAULT_MAX_IPOS_LISTED = 8;
+export const DEFAULT_MAX_IPOS_LISTED = 16;
 export const DEFAULT_MAX_IPOS = DEFAULT_MAX_IPOS_ACTIVE;
 export const MAX_UNDATED_PRICE_BAND_IPOS = 3;
 export const UPCOMING_OPEN_WINDOW_DAYS = 30;
@@ -628,7 +628,7 @@ export function parseMaxIposActive(
 }
 
 /**
- * Parses MAX_IPOS_LISTED from an env/config value, falling back to DEFAULT_MAX_IPOS_LISTED (8).
+ * Parses MAX_IPOS_LISTED from an env/config value, falling back to DEFAULT_MAX_IPOS_LISTED (16).
  */
 export function parseMaxIposListed(
   raw: string | number | undefined = process.env.MAX_IPOS_LISTED
@@ -3667,7 +3667,7 @@ export function computeSelectionStats(
  *      - openDate within the next 30 days (nearest openDate first), OR
  *      - no confirmed openDate ONLY if price band is announced (capped at max 3).
  *
- * 2. Listed group (capped at MAX_IPOS_LISTED, default 8):
+ * 2. Listed group (capped at MAX_IPOS_LISTED, default 16):
  *    - Recently listed: listingDate within the last 14 days (most recent listingDate first).
  *    - Listings older than 14 days are dropped under `droppedByReason.tooOld`.
  */
@@ -3677,7 +3677,12 @@ export function selectRelevantIpos(
   maxIposActive: number = parseMaxIposActive(),
   preDropped?: Partial<DroppedByReason>,
   maxIposListed: number = parseMaxIposListed()
-): { ipos: IpoBundleItem[]; stats: SelectionStats; droppedNonIpo: DroppedNonIpoNotice[] } {
+): {
+  ipos: IpoBundleItem[];
+  stats: SelectionStats;
+  droppedNonIpo: DroppedNonIpoNotice[];
+  listedCapDroppedIds: string[];
+} {
   const effectiveActiveCap = parseMaxIposActive(maxIposActive);
   const effectiveListedCap = parseMaxIposListed(maxIposListed);
   const droppedByReason: DroppedByReason = {
@@ -3749,7 +3754,7 @@ export function selectRelevantIpos(
 
     // 1. Recently listed by listingDate (IST), not by status string:
     //    listingDate before today, or today at/after 10:00 IST (or T+3 fallback if listingDate missing).
-    //    Within last 14 days -> Listed group (capped at MAX_IPOS_LISTED=8), never counts toward active cap.
+    //    Within last 14 days -> Listed group (capped at MAX_IPOS_LISTED=16), never counts toward active cap.
     if (listed && !hasInconsistentEarlierListingOnLive) {
       const effectiveListingMs =
         listingMs ?? (closeMs !== null ? addWorkingDaysIst(closeMs, 3) : null);
@@ -3888,7 +3893,9 @@ export function selectRelevantIpos(
   // Group 2: Recently listed IPOs (within last 14 days, most recent listingDate first)
   const prioritizedListed: IpoBundleItem[] = recentlyListedBucket.map((e) => e.item);
   const selectedListed = prioritizedListed.slice(0, effectiveListedCap);
-  const droppedListedOverCap = Math.max(0, prioritizedListed.length - selectedListed.length);
+  const droppedListedItems = prioritizedListed.slice(effectiveListedCap);
+  const droppedListedOverCap = droppedListedItems.length;
+  const listedCapDroppedIds = droppedListedItems.map((item) => item.id);
 
   const selected: IpoBundleItem[] = [...selectedActive, ...selectedListed];
   droppedByReason.overUndatedCap += droppedUndated;
@@ -3910,7 +3917,7 @@ export function selectRelevantIpos(
       listedCount: selectedListed.length
     }
   );
-  return { ipos: selected, stats, droppedNonIpo };
+  return { ipos: selected, stats, droppedNonIpo, listedCapDroppedIds };
 }
 
 /**
@@ -3946,6 +3953,8 @@ export function patchCatalogWithIncrementalUpdates(
   subscriptionNseIgnored: SubscriptionNseIgnoredNotice[];
   subscriptionFreezeDeferred: SubscriptionFreezeDeferredNotice[];
   listingPriceNameMismatch: ListingPriceNameMismatchNotice[];
+  listingPriceSuspectIds: string[];
+  listedCapDroppedIds: string[];
   carriedByListingWindow: string[];
   listedFromIpowatch: string[];
   droppedNonIpo: DroppedNonIpoNotice[];
@@ -3972,6 +3981,7 @@ export function patchCatalogWithIncrementalUpdates(
   const subscriptionKeptStored: SubscriptionKeptStoredNotice[] = [];
   const subscriptionNseIgnored: SubscriptionNseIgnoredNotice[] = [];
   const subscriptionFreezeDeferred: SubscriptionFreezeDeferredNotice[] = [];
+  const bandRestoredFromHistory: BandRestoredNotice[] = [];
   let subscriptionRowsMatched = 0;
 
   const { items: workingList, duplicatesMerged } = deduplicateBundleItemsWithStats(
@@ -4037,6 +4047,27 @@ export function patchCatalogWithIncrementalUpdates(
       );
     }
 
+    const storedHistory = resolveStoredLastRealBand(candidate);
+    if (
+      !isRealPriceBand(candidate.priceLow, candidate.priceHigh) &&
+      storedHistory.lastRealPriceLow > 0 &&
+      storedHistory.lastRealPriceHigh > storedHistory.lastRealPriceLow
+    ) {
+      const wrongBand = formatBandForLog(candidate.priceLow, candidate.priceHigh);
+      const restoredBand = `${storedHistory.lastRealPriceLow}-${storedHistory.lastRealPriceHigh}`;
+      candidate.priceLow = storedHistory.lastRealPriceLow;
+      candidate.priceHigh = storedHistory.lastRealPriceHigh;
+      candidate.lastRealPriceLow = storedHistory.lastRealPriceLow;
+      candidate.lastRealPriceHigh = storedHistory.lastRealPriceHigh;
+      delete candidate.priceBandIncomplete;
+      bandRestoredFromHistory.push({
+        id: candidate.id,
+        companyName: candidate.companyName,
+        wrongBand,
+        restoredBand
+      });
+    }
+
     const changed = canonicalItemPayload(candidate) !== canonicalItemPayload(original);
     if (changed) {
       updatedCount += 1;
@@ -4077,7 +4108,7 @@ export function patchCatalogWithIncrementalUpdates(
     conflicts,
     boardTypeConflicts: [],
     priceBandIncomplete: [],
-    bandRestoredFromHistory: [],
+    bandRestoredFromHistory,
     overridePriceApplied: [],
     keptStoredValue: [],
     issueSizeChanged: [],
@@ -4087,6 +4118,8 @@ export function patchCatalogWithIncrementalUpdates(
     subscriptionNseIgnored,
     subscriptionFreezeDeferred,
     listingPriceNameMismatch: [],
+    listingPriceSuspectIds: [],
+    listedCapDroppedIds: [],
     carriedByListingWindow: [],
     listedFromIpowatch: [],
     droppedNonIpo: [],
@@ -4308,6 +4341,8 @@ export function mergeIpoCatalogWithStats(
   subscriptionNseIgnored: SubscriptionNseIgnoredNotice[];
   subscriptionFreezeDeferred: SubscriptionFreezeDeferredNotice[];
   listingPriceNameMismatch: ListingPriceNameMismatchNotice[];
+  listingPriceSuspectIds: string[];
+  listedCapDroppedIds: string[];
   carriedByListingWindow: string[];
   listedFromIpowatch: string[];
   droppedNonIpo: DroppedNonIpoNotice[];
@@ -4427,6 +4462,13 @@ export function mergeIpoCatalogWithStats(
   const subscriptionNseIgnored: SubscriptionNseIgnoredNotice[] = [];
   const subscriptionFreezeDeferred: SubscriptionFreezeDeferredNotice[] = [];
   const listingPriceNameMismatch: ListingPriceNameMismatchNotice[] = [];
+  interface IpowatchEqualHighEntry {
+    candidateIndex: number;
+    priorListingPrice: number | undefined;
+    nonSuspectCandidates: SourcedValue<number>[];
+    withinRefreshWindow: boolean;
+  }
+  const ipowatchEqualHighEntries: IpowatchEqualHighEntry[] = [];
 
   for (const group of groups) {
     if (group.hasWithdrawn) {
@@ -5143,9 +5185,17 @@ export function mergeIpoCatalogWithStats(
       (v) => String(v)
     );
 
+    const priorListingPrice = target.listingPrice;
     const storedListingPrice = matchedExisting?.listingPrice ?? 0;
+    const withinRefreshWindow = isWithinListingPriceRefreshWindow(target, nowMs);
+    const hasIpowatchEqualToHigh =
+      isIpoListed(target, nowMs) &&
+      target.priceHigh > 0 &&
+      matchedListingPriceCandidates.some(
+        (c) => isListedOnlySource(c.source) && c.value === target.priceHigh
+      );
+
     if (resolvedListingPrice !== undefined && resolvedListingPrice > 0) {
-      const withinRefreshWindow = isWithinListingPriceRefreshWindow(target, nowMs);
       if (withinRefreshWindow || !target.listingPrice || target.listingPrice <= 0) {
         target.listingPrice = resolvedListingPrice;
       }
@@ -5170,7 +5220,52 @@ export function mergeIpoCatalogWithStats(
     ).sort();
     target.lastSeenAtMs = nowMs;
 
+    if (hasIpowatchEqualToHigh) {
+      ipowatchEqualHighEntries.push({
+        candidateIndex: candidateItems.length,
+        priorListingPrice,
+        nonSuspectCandidates: matchedListingPriceCandidates.filter(
+          (c) => !(isListedOnlySource(c.source) && c.value === target.priceHigh)
+        ),
+        withinRefreshWindow
+      });
+    }
+
     candidateItems.push(stripLegacyGmpFields(target));
+  }
+
+  // Listing price sanity: if ipowatch_listed reports listingPrice === priceHigh for 3+ listed IPOs
+  // in the same run, treat those values as suspect (do not write them and record their ids).
+  const listingPriceSuspectIds: string[] = [];
+  if (ipowatchEqualHighEntries.length >= 3) {
+    const seenSuspectIds = new Set<string>();
+    for (const entry of ipowatchEqualHighEntries) {
+      const item = candidateItems[entry.candidateIndex];
+      if (!item) continue;
+      if (!seenSuspectIds.has(item.id)) {
+        seenSuspectIds.add(item.id);
+        listingPriceSuspectIds.push(item.id);
+      }
+      const fallbackResolved = resolvePrioritizedValue(
+        entry.nonSuspectCandidates,
+        (v) => String(v)
+      );
+      if (fallbackResolved !== undefined && fallbackResolved > 0) {
+        if (
+          entry.withinRefreshWindow ||
+          !entry.priorListingPrice ||
+          entry.priorListingPrice <= 0
+        ) {
+          item.listingPrice = fallbackResolved;
+        } else {
+          item.listingPrice = entry.priorListingPrice;
+        }
+      } else if (entry.priorListingPrice !== undefined && entry.priorListingPrice > 0) {
+        item.listingPrice = entry.priorListingPrice;
+      } else {
+        delete item.listingPrice;
+      }
+    }
   }
 
   // Carry over stored listed IPOs whose listingDate is within the last 14 days (IST)
@@ -5221,7 +5316,26 @@ export function mergeIpoCatalogWithStats(
         sources: [...existing.sources].map(sanitizeSourceName).sort()
       })
     );
-    if (isRealPriceBand(carried.priceLow, carried.priceHigh)) {
+    const carriedHistory = resolveStoredLastRealBand(carried);
+    if (
+      !isRealPriceBand(carried.priceLow, carried.priceHigh) &&
+      carriedHistory.lastRealPriceLow > 0 &&
+      carriedHistory.lastRealPriceHigh > carriedHistory.lastRealPriceLow
+    ) {
+      const wrongBand = formatBandForLog(carried.priceLow, carried.priceHigh);
+      const restoredBand = `${carriedHistory.lastRealPriceLow}-${carriedHistory.lastRealPriceHigh}`;
+      carried.priceLow = carriedHistory.lastRealPriceLow;
+      carried.priceHigh = carriedHistory.lastRealPriceHigh;
+      carried.lastRealPriceLow = carriedHistory.lastRealPriceLow;
+      carried.lastRealPriceHigh = carriedHistory.lastRealPriceHigh;
+      delete carried.priceBandIncomplete;
+      bandRestoredFromHistory.push({
+        id: carried.id,
+        companyName: carried.companyName,
+        wrongBand,
+        restoredBand
+      });
+    } else if (isRealPriceBand(carried.priceLow, carried.priceHigh)) {
       delete carried.priceBandIncomplete;
     }
     candidateItems.push(carried);
@@ -5372,6 +5486,8 @@ export function mergeIpoCatalogWithStats(
     subscriptionNseIgnored,
     subscriptionFreezeDeferred,
     listingPriceNameMismatch,
+    listingPriceSuspectIds,
+    listedCapDroppedIds: selection.listedCapDroppedIds,
     carriedByListingWindow,
     listedFromIpowatch,
     droppedNonIpo: selection.droppedNonIpo,

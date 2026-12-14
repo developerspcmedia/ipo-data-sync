@@ -524,20 +524,21 @@ describe("Listed group classification by listingDate (IST) and listedByDate logg
     expect(after10.stats.listedCount).toBe(1);
   });
 
-  it("logs listedByDate with the ids of listed IPOs in runSyncPipeline and enforces MAX_IPOS_LISTED=8", async () => {
+  it("logs listedByDate and listedCapApplied in runSyncPipeline and enforces MAX_IPOS_LISTED=16", async () => {
     const store = new InMemoryStore();
     const logs: string[] = [];
 
-    // 9 listed IPOs (days -1 .. -9) + 1 active IPO -> 8 listed kept (most recent first), 1 active kept
-    const listedRecords: RawIpoRecord[] = Array.from({ length: 9 }, (_, idx) => {
-      const daysAgo = idx + 1;
+    // 18 listed IPOs within 14 days + 1 active IPO -> 16 listed kept (most recent first), 2 dropped, 1 active kept
+    const listedRecords: RawIpoRecord[] = Array.from({ length: 18 }, (_, idx) => {
+      const daysAgo = idx === 0 ? 1 : Math.min(14, Math.floor(((idx - 1) * 12) / 16) + 2);
       const listMs = DEC_03_2026_0900_IST - daysAgo * DAY_MS;
+      const num = String(idx + 1).padStart(2, "0");
       return {
         companyName:
-          daysAgo === 1
+          idx === 0
             ? "Shree Siddhivinayak Greentech Industries"
-            : `Listed Corp ${daysAgo} Ltd`,
-        boardType: daysAgo === 1 ? "SME" : "MAINBOARD",
+            : `Listed Corp ${num} Ltd`,
+        boardType: idx === 0 ? "SME" : "MAINBOARD",
         source: "investorgain_catalog",
         statusHint: "CLOSED",
         openDate: formatIstDate(listMs - 6 * DAY_MS),
@@ -593,8 +594,13 @@ describe("Listed group classification by listingDate (IST) and listedByDate logg
     expect(listedLogs).toHaveLength(1);
     expect(listedLogs[0].count).toBe(DEFAULT_MAX_IPOS_LISTED);
     const loggedIds = listedLogs[0].ids as string[];
-    expect(loggedIds).toHaveLength(8);
+    expect(loggedIds).toHaveLength(16);
     expect(loggedIds[0]).toBe("shree-siddhivinayak-greentech-industries-sme");
     expect(loggedIds).not.toContain("live-active-corp-mainboard");
+
+    const capLogs = parsedLogs.filter((e) => e.event === "listedCapApplied");
+    expect(capLogs).toHaveLength(1);
+    expect(capLogs[0].count).toBe(2);
+    expect(capLogs[0].ids as string[]).toHaveLength(2);
   });
 });

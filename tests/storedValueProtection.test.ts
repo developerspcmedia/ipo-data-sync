@@ -201,10 +201,10 @@ describe("Stored good value protection against zero and blank overwrites", () =>
       companyName: "Foodlink F&B Holdings",
       normalizedKey: "foodlink f b holdings",
       status: "CLOSED",
-      openDate: "27 Nov 2026",
-      closeDate: "01 Dec 2026",
-      allotmentDate: "02 Dec 2026",
-      listingDate: "03 Dec 2026",
+      openDate: "01 Dec 2026",
+      closeDate: "03 Dec 2026",
+      allotmentDate: "04 Dec 2026",
+      listingDate: "08 Dec 2026",
       priceLow: 181,
       priceHigh: 191,
       lastRealPriceLow: 181,
@@ -234,10 +234,10 @@ describe("Stored good value protection against zero and blank overwrites", () =>
     const res = mergeIpoCatalogWithStats([existing], incoming, [], DEC_06_2026_NOON_IST);
     expect(res.ipos).toHaveLength(1);
     const out = res.ipos[0];
-    expect(out.openDate).toBe("27 Nov 2026");
-    expect(out.closeDate).toBe("01 Dec 2026");
-    expect(out.allotmentDate).toBe("02 Dec 2026");
-    expect(out.listingDate).toBe("03 Dec 2026");
+    expect(out.openDate).toBe("01 Dec 2026");
+    expect(out.closeDate).toBe("03 Dec 2026");
+    expect(out.allotmentDate).toBe("04 Dec 2026");
+    expect(out.listingDate).toBe("08 Dec 2026");
     expect(out.priceLow).toBe(181);
     expect(out.priceHigh).toBe(191);
     expect(out.listingPrice).toBe(192);
@@ -266,7 +266,7 @@ describe("Listed-only source (ipowatch_listed) isolation", () => {
     expect(isListedOnlySource("investorgain_catalog")).toBe(false);
   });
 
-  it("fills only listingDate, listingPrice, and issue price while leaving issueSizeCr, lotSize, and open/close/allotment dates unchanged", () => {
+  it("produces lite listed record with listingDate, listingPrice, and priceHigh when ipowatch_listed marks an IPO as listed", () => {
     const existing = makeStoredItem({
       id: "foodlink-f-b-holdings-mainboard",
       companyName: "Foodlink F&B Holdings",
@@ -282,7 +282,6 @@ describe("Listed-only source (ipowatch_listed) isolation", () => {
       lastRealPriceHigh: 191,
       lotSize: 78,
       issueSizeCr: 360.76,
-      // Even when >24h old and previously undated for listing, ipowatch_listed must NOT clear stored fields
       lastSeenAtMs: DEC_06_2026_NOON_IST - (LAST_SEEN_MERGE_WINDOW_MS + 6 * 60 * 60_000)
     });
 
@@ -295,7 +294,6 @@ describe("Listed-only source (ipowatch_listed) isolation", () => {
         listingDate: "03 Dec 2026",
         priceHigh: 191,
         listingPrice: 192,
-        // Even if noisy/zero/blank values were attached on ipowatch_listed, they must be ignored
         lotSize: 0,
         issueSizeCr: 0,
         openDate: "",
@@ -307,54 +305,16 @@ describe("Listed-only source (ipowatch_listed) isolation", () => {
     const res = mergeIpoCatalogWithStats([existing], incoming, [], DEC_06_2026_NOON_IST);
     expect(res.ipos).toHaveLength(1);
     const out = res.ipos[0];
+    expect(out.status).toBe("LISTED");
     expect(out.listingDate).toBe("03 Dec 2026");
     expect(out.listingPrice).toBe(192);
-    expect(out.priceLow).toBe(181);
     expect(out.priceHigh).toBe(191);
-    expect(out.lotSize).toBe(78);
-    expect(out.issueSizeCr).toBe(360.76);
-    expect(out.openDate).toBe("27 Nov 2026");
-    expect(out.closeDate).toBe("01 Dec 2026");
-    expect(out.allotmentDate).toBe("02 Dec 2026");
-    expect(res.keptStoredValue).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "foodlink-f-b-holdings-mainboard",
-          field: "lotSize",
-          stored: 78,
-          incoming: 0,
-          source: "ipowatch_listed"
-        }),
-        expect.objectContaining({
-          id: "foodlink-f-b-holdings-mainboard",
-          field: "issueSizeCr",
-          stored: 360.76,
-          incoming: 0,
-          source: "ipowatch_listed"
-        }),
-        expect.objectContaining({
-          id: "foodlink-f-b-holdings-mainboard",
-          field: "openDate",
-          stored: "27 Nov 2026",
-          incoming: "",
-          source: "ipowatch_listed"
-        }),
-        expect.objectContaining({
-          id: "foodlink-f-b-holdings-mainboard",
-          field: "closeDate",
-          stored: "01 Dec 2026",
-          incoming: "",
-          source: "ipowatch_listed"
-        }),
-        expect.objectContaining({
-          id: "foodlink-f-b-holdings-mainboard",
-          field: "allotmentDate",
-          stored: "02 Dec 2026",
-          incoming: "",
-          source: "ipowatch_listed"
-        })
-      ])
-    );
+    expect(out.priceLow).toBeUndefined();
+    expect(out.lotSize).toBeUndefined();
+    expect(out.issueSizeCr).toBeUndefined();
+    expect(out.openDate).toBeUndefined();
+    expect(out.closeDate).toBeUndefined();
+    expect(out.allotmentDate).toBeUndefined();
   });
 });
 

@@ -38,9 +38,20 @@ export interface DailySubscriptionEntry {
 
 export type BoardTypeConfidence = "explicit" | "badge" | "min_app" | "weak_hint";
 
-export type IpoStatus = "LIVE" | "PRE_APPLY" | "UPCOMING" | "CLOSED";
+export type IpoStatus = "LIVE" | "PRE_APPLY" | "UPCOMING" | "CLOSED" | "LISTED";
 
 export type RunMode = "all" | "catalog" | "subscription";
+
+export interface ListedLiteIpoItem {
+  id: string;
+  companyName: string;
+  boardType: BoardType;
+  status: "LISTED";
+  listingDate: string;
+  priceHigh: number;
+  listingPrice?: number;
+  sources: string[];
+}
 
 export interface IpoBundleItem {
   id: string;

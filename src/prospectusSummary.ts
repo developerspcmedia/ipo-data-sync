@@ -2,8 +2,7 @@ import * as cheerio from "cheerio";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { z } from "zod";
 import {
-  getDaysSinceListingIst,
-  isIpoListed,
+  isListed,
   parseFlexibleDateMs
 } from "./dates.js";
 import { DEFAULT_GEMINI_MODEL } from "./geminiFallback.js";
@@ -72,6 +71,8 @@ export interface ProspectusTextSummaryStats {
   pagesFound: ProspectusPagesFoundEntry[];
   geminiCallsUsed: number;
   rejected: ProspectusRejectedEntry[];
+  listedSkipped?: number;
+  listedSkippedIds?: string[];
 }
 
 export interface ProspectusSummaryCoverage {
@@ -1168,25 +1169,21 @@ export async function callGeminiProspectusSummary(
 
 /**
  * Eligibility for prospectus summary processing:
- * - Only MAINBOARD items with a valid SEBI rhpUrl or prospectusUrl.
- * - Active/upcoming/closed-awaiting-listing IPOs are eligible.
- * - Recently listed IPOs whose listingDate is within the last 14 days (IST) remain eligible
- *   so their business overview stays refreshed (e.g. if initially missing or when the source
- *   document upgrades from RHP to final Prospectus).
- * - Listed IPOs older than 14 days (IST) are skipped.
+ * - Only non-listed MAINBOARD items (Current/Upcoming/Awaiting listing) with a valid SEBI rhpUrl or prospectusUrl.
+ * - Listed IPOs are always skipped (they use minimal lite records with no overview/objects).
  */
 export function isEligibleForProspectusSummary(
-  item: Pick<IpoBundleItem, "boardType" | "closeDate" | "listingDate">,
+  item: Pick<IpoBundleItem, "boardType"> & {
+    status?: IpoBundleItem["status"];
+    openDate?: string;
+    closeDate?: string;
+    listingDate?: string;
+  },
   nowMs: number = Date.now()
 ): boolean {
   if (item.boardType !== "MAINBOARD") return false;
-  if (!isIpoListed(item, nowMs)) return true;
-  const daysSinceListing = getDaysSinceListingIst(item, nowMs);
-  return (
-    daysSinceListing !== null &&
-    daysSinceListing >= 0 &&
-    daysSinceListing <= PROSPECTUS_RECENTLY_LISTED_WINDOW_DAYS
-  );
+  if (isListed(item, nowMs)) return false;
+  return true;
 }
 
 function selectSebiDocumentForMainboardItem(
@@ -1221,6 +1218,20 @@ function hasValidStoredOverview(item: IpoBundleItem): boolean {
   );
 }
 
+/**
+ * True when both `businessOverview` and `objectsOfIssue` are non-empty for the same document URL.
+ */
+export function hasCompleteStoredOverviewForUrl(
+  item: IpoBundleItem,
+  documentUrl: string
+): boolean {
+  if (!hasValidStoredOverview(item)) return false;
+  const existing = item.businessOverview!;
+  if (existing.documentUrl !== documentUrl) return false;
+  const objects = item.objectsOfIssue;
+  return Array.isArray(objects) && objects.length > 0;
+}
+
 function hasFreshStoredOverviewForUrl(
   item: IpoBundleItem,
   documentUrl: string,
@@ -1237,6 +1248,48 @@ function hasFreshStoredOverviewForUrl(
     return false;
   }
   return true;
+}
+
+/**
+ * Returns true when a Gemini summary call should be skipped for this item & document URL:
+ * - Both `businessOverview` and `objectsOfIssue` are non-empty and the document URL has not changed; OR
+ * - A valid stored overview for the same document URL is still within the 7-day freshness window.
+ */
+export function shouldSkipProspectusGeminiCall(
+  item: IpoBundleItem,
+  documentUrl: string,
+  nowMs: number
+): boolean {
+  if (hasCompleteStoredOverviewForUrl(item, documentUrl)) {
+    return true;
+  }
+  return hasFreshStoredOverviewForUrl(item, documentUrl, nowMs);
+}
+
+/**
+ * Returns true when an active MAINBOARD item has a valid SEBI RHP/Prospectus URL
+ * and still needs Gemini summarization.
+ */
+export function needsProspectusOverview(
+  item: IpoBundleItem,
+  nowMs: number = Date.now()
+): boolean {
+  const selected = selectSebiDocumentForMainboardItem(item, nowMs);
+  if (!selected) return false;
+  return !shouldSkipProspectusGeminiCall(item, selected.documentUrl, nowMs);
+}
+
+/**
+ * Returns true when an active MAINBOARD item already has a stored SEBI RHP/Prospectus URL
+ * AND already has a complete/fresh stored overview so both document scan and Gemini are skipped.
+ */
+export function hasStoredDocumentAndCompleteOverview(
+  item: IpoBundleItem,
+  nowMs: number = Date.now()
+): boolean {
+  const selected = selectSebiDocumentForMainboardItem(item, nowMs);
+  if (!selected) return false;
+  return shouldSkipProspectusGeminiCall(item, selected.documentUrl, nowMs);
 }
 
 function hasOfferDocumentUrl(item: IpoBundleItem): boolean {
@@ -1434,8 +1487,14 @@ export async function enrichBundleWithProspectusSummaries(
     lastSeenMs: number;
   }> = [];
 
+  const listedSkippedIds: string[] = [];
+
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
+    if (isListed(item, nowMs)) {
+      listedSkippedIds.push(item.id);
+      continue;
+    }
     const selected = selectSebiDocumentForMainboardItem(item, nowMs);
     if (!selected) continue;
     eligibleEntries.push({
@@ -1496,8 +1555,9 @@ export async function enrichBundleWithProspectusSummaries(
     const entry = eligibleEntries[queueIdx];
     const { item, selected, originalIndex } = entry;
 
-    // Re-summarize only when no stored overview, URL changed, or summary is older than 7 days
-    if (hasFreshStoredOverviewForUrl(item, selected.documentUrl, nowMs)) {
+    // Skip Gemini call when businessOverview & objectsOfIssue are both non-empty (unchanged URL)
+    // or when a fresh (< 7 days) stored overview exists for the unchanged URL
+    if (shouldSkipProspectusGeminiCall(item, selected.documentUrl, nowMs)) {
       continue;
     }
 
@@ -1814,7 +1874,9 @@ export async function enrichBundleWithProspectusSummaries(
       idsProcessed,
       pagesFound,
       geminiCallsUsed,
-      rejected
+      rejected,
+      listedSkipped: listedSkippedIds.length,
+      listedSkippedIds
     },
     nextQueuePosition,
     coverage

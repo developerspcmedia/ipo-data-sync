@@ -1,4 +1,5 @@
 import * as cheerio from "cheerio";
+import { isListed } from "./dates.js";
 import {
   deriveOfferDocumentSourceFromUrls,
   sanitizeAllowedOfferDocumentUrl
@@ -380,6 +381,7 @@ export function extractSebiDetailTitle(html: string, fallbackTitle: string = "")
 
 export interface FetchSebiOfferDocumentsOptions {
   maxDetailPagesPerList?: number;
+  listTypes?: readonly SebiListType[];
 }
 
 /**
@@ -396,6 +398,8 @@ export async function fetchSebiOfferDocuments(
 ): Promise<SebiOfferDocumentFetchResult> {
   const maxDetailPagesPerList =
     options.maxDetailPagesPerList ?? SEBI_DEFAULT_MAX_DETAIL_PAGES_PER_LIST;
+  const allowedListTypes =
+    options.listTypes !== undefined ? new Set<SebiListType>(options.listTypes) : null;
 
   const documents: SebiOfferDocumentRecord[] = [];
   const foundCounts: OfferDocumentsFoundCounts = {
@@ -416,6 +420,9 @@ export async function fetchSebiOfferDocuments(
   };
 
   for (const config of SEBI_LIST_CONFIGS) {
+    if (allowedListTypes && !allowedListTypes.has(config.listType)) {
+      continue;
+    }
     const listRes = await httpClient.fetchText(config.url, fetchOpts);
     if (!listRes.ok || !listRes.body) {
       const error = listRes.error || `HTTP ${listRes.status || 0}`;
@@ -503,11 +510,80 @@ export interface ApplyOfferDocumentsResult {
   matchedIds: string[];
   notMatchedTitles: string[];
   ambiguous: AmbiguousOfferDocumentNotice[];
+  listedSkipped: number;
+  listedSkippedIds: string[];
+}
+
+const DOC_FIELD_TO_SEBI_LIST_TYPE: Record<OfferDocumentField, SebiListType> = {
+  drhpUrl: "draft",
+  rhpUrl: "rhp",
+  prospectusUrl: "final"
+};
+
+/**
+ * Returns the SEBI offer document fields still missing for an item:
+ * - Listed items (`isListed(item, nowMs) === true`) are always skipped (`[]`).
+ * - SME items do not use the SEBI document scan (`[]`).
+ * - Any type whose URL (`drhpUrl`, `rhpUrl`, or `prospectusUrl`) is already non-empty is skipped.
+ * - Once `rhpUrl` or `prospectusUrl` is already stored, no further document scan is required (`[]`).
+ */
+export function getMissingOfferDocumentTypes(
+  item: Pick<
+    IpoBundleItem,
+    "boardType" | "status" | "openDate" | "closeDate" | "listingDate" | "drhpUrl" | "rhpUrl" | "prospectusUrl"
+  >,
+  nowMs: number = Date.now()
+): OfferDocumentField[] {
+  if (isListed(item, nowMs)) return [];
+  if (item.boardType !== "MAINBOARD") return [];
+
+  const hasDrhp = Boolean(sanitizeAllowedOfferDocumentUrl(item.drhpUrl));
+  const hasRhp = Boolean(sanitizeAllowedOfferDocumentUrl(item.rhpUrl));
+  const hasProspectus = Boolean(sanitizeAllowedOfferDocumentUrl(item.prospectusUrl));
+
+  // Already has RHP or final Prospectus stored -> skip document scan
+  if (hasRhp || hasProspectus) return [];
+
+  const missing: OfferDocumentField[] = [];
+  if (!hasDrhp) missing.push("drhpUrl");
+  missing.push("rhpUrl", "prospectusUrl");
+  return missing;
+}
+
+/**
+ * Returns true when an item needs a SEBI document scan (non-listed MAINBOARD with missing offer docs).
+ */
+export function needsOfferDocumentScan(
+  item: Pick<
+    IpoBundleItem,
+    "boardType" | "status" | "openDate" | "closeDate" | "listingDate" | "drhpUrl" | "rhpUrl" | "prospectusUrl"
+  >,
+  nowMs: number = Date.now()
+): boolean {
+  return getMissingOfferDocumentTypes(item, nowMs).length > 0;
+}
+
+/**
+ * Computes the unique SEBI list types ("draft" | "rhp" | "final") needed across all items.
+ */
+export function getNeededSebiListTypes(
+  items: readonly IpoBundleItem[],
+  nowMs: number = Date.now()
+): SebiListType[] {
+  const needed = new Set<SebiListType>();
+  for (const item of items) {
+    for (const field of getMissingOfferDocumentTypes(item, nowMs)) {
+      needed.add(DOC_FIELD_TO_SEBI_LIST_TYPE[field]);
+    }
+  }
+  return SEBI_LIST_CONFIGS.map((c) => c.listType).filter((t) => needed.has(t));
 }
 
 /**
  * Applies classified SEBI offer document links to bundle items:
+ * - Skips every item where `isListed(item, nowMs)` is true (same definition as the lite-record rule).
  * - Only MAINBOARD IPOs use SEBI links; SME IPOs always keep empty strings & `documentsSource: ""`.
+ * - Skips any document type (`drhpUrl`, `rhpUrl`, `prospectusUrl`) that is already non-empty on the item.
  * - Matches strictly by exact canonical company name (`canonicalOfferDocKey`). Never matches by partial name or first word.
  * - If two items match a document, skips it and logs `documentAmbiguous`.
  * - If no item matches, logs `documentNotMatched` with the title.
@@ -532,8 +608,15 @@ export function applyOfferDocumentsToBundle(
     else if (doc.documentType === "prospectusUrl") foundCounts.prospectus += 1;
   }
 
+  const listedSkippedIds: string[] = [];
+
   // Clone items and normalize/preserve existing allowlisted offer document URLs (SEBI/NSE/BSE)
+  // Listed IPOs are skipped completely and left untouched.
   const nextItems: IpoBundleItem[] = items.map((item) => {
+    if (isListed(item, nowMs)) {
+      listedSkippedIds.push(item.id);
+      return item;
+    }
     const existingDrhp = sanitizeAllowedOfferDocumentUrl(item.drhpUrl);
     const existingRhp = sanitizeAllowedOfferDocumentUrl(item.rhpUrl);
     const existingProspectus = sanitizeAllowedOfferDocumentUrl(item.prospectusUrl);
@@ -561,11 +644,12 @@ export function applyOfferDocumentsToBundle(
     };
   });
 
-  // Build exact canonical key lookup index strictly over MAINBOARD items
+  // Build exact canonical key lookup index strictly over non-listed MAINBOARD items
   const mainboardByKey = new Map<string, number[]>();
   for (let i = 0; i < nextItems.length; i++) {
     const item = nextItems[i];
     if (item.boardType !== "MAINBOARD") continue;
+    if (isListed(item, nowMs)) continue;
     const key = canonicalOfferDocKey(item.companyName || item.normalizedKey);
     if (!key) continue;
     const list = mainboardByKey.get(key) ?? [];
@@ -631,7 +715,12 @@ export function applyOfferDocumentsToBundle(
     }
     appliedThisRun.add(fieldKey);
 
-    const prevUrl = target[doc.documentType] ?? "";
+    // Skip any document type that is already non-empty on the item
+    const prevUrl = (target[doc.documentType] ?? "").trim();
+    if (prevUrl.length > 0) {
+      continue;
+    }
+
     target[doc.documentType] = cleanUrl;
     target.documentsSource = "SEBI";
     if (prevUrl !== cleanUrl || target.documentsUpdatedAtMs == null) {
@@ -645,6 +734,8 @@ export function applyOfferDocumentsToBundle(
     foundCounts,
     matchedIds: Array.from(matchedIdSet),
     notMatchedTitles,
-    ambiguous
+    ambiguous,
+    listedSkipped: listedSkippedIds.length,
+    listedSkippedIds
   };
 }

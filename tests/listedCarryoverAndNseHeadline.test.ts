@@ -460,11 +460,13 @@ describe("14-day listed carryover and InvestorGain-only headline subscriptions",
 
     expect(savedFoodlink).toBeDefined();
     expect(isIpoListed(savedFoodlink!, dec4Noon)).toBe(true);
-    expect(savedFoodlink!.totalSubX).toBe(3.1);
+    expect(savedFoodlink!.status).toBe("LISTED");
+    expect(savedFoodlink!.totalSubX).toBeUndefined();
 
     expect(savedShree).toBeDefined();
     expect(isIpoListed(savedShree!, dec4Noon)).toBe(true);
-    expect(savedShree!.totalSubX).toBe(4.5);
+    expect(savedShree!.status).toBe("LISTED");
+    expect(savedShree!.totalSubX).toBeUndefined();
 
     expect(savedOld).toBeUndefined();
 

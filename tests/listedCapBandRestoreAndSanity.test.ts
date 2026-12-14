@@ -249,10 +249,10 @@ describe("2. Band restore for Mother Agri Food (42-42 with stored 40-42 real ban
       normalizedKey: "mother agri food",
       boardType: "SME",
       status: "CLOSED",
-      openDate: "05 Dec 2026",
-      closeDate: "08 Dec 2026",
-      allotmentDate: "09 Dec 2026",
-      listingDate: "11 Dec 2026",
+      openDate: "09 Dec 2026",
+      closeDate: "11 Dec 2026",
+      allotmentDate: "12 Dec 2026",
+      listingDate: "16 Dec 2026",
       priceLow: 42,
       priceHigh: 42,
       lastRealPriceLow: 40,
@@ -261,10 +261,23 @@ describe("2. Band restore for Mother Agri Food (42-42 with stored 40-42 real ban
       issueSizeCr: 25.2
     });
 
-    // 1. Catalog merge when no fresh catalog row returns Mother Agri Food (carried over by 14-day window)
+    // 1. Catalog merge when incoming record gives single price 42-42 (awaiting listing, non-listed)
     const carriedMerge = mergeIpoCatalogWithStats(
       [motherAgriStored],
-      [],
+      [
+        {
+          companyName: "Mother Agri Food",
+          boardType: "SME",
+          source: "investorgain_catalog",
+          openDate: "09 Dec 2026",
+          closeDate: "11 Dec 2026",
+          allotmentDate: "12 Dec 2026",
+          listingDate: "16 Dec 2026",
+          priceLow: 42,
+          priceHigh: 42,
+          lotSize: 3000
+        }
+      ],
       [],
       DEC_14_2026_NOON_IST
     );
@@ -310,10 +323,10 @@ describe("2. Band restore for Mother Agri Food (42-42 with stored 40-42 real ban
               companyName: "Mother Agri Food",
               boardType: "SME",
               source: "investorgain_catalog",
-              openDate: "05 Dec 2026",
-              closeDate: "08 Dec 2026",
-              allotmentDate: "09 Dec 2026",
-              listingDate: "11 Dec 2026",
+              openDate: "09 Dec 2026",
+              closeDate: "11 Dec 2026",
+              allotmentDate: "12 Dec 2026",
+              listingDate: "16 Dec 2026",
               priceLow: 42,
               priceHigh: 42,
               lotSize: 3000

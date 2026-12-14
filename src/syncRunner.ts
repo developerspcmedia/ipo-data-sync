@@ -4,6 +4,7 @@ import {
   DAY_MS,
   getSubscriptionRefreshPhase,
   isIpoListed,
+  isListed,
   isSubscriptionWindowIst,
   parseFlexibleDateMs,
   startOfIstDayMs,
@@ -11,6 +12,7 @@ import {
 } from "./dates.js";
 import type { SyncStore } from "./firestore.js";
 import {
+  applyListedLiteRecords,
   applyPriceOverridesWithStats,
   applyRegistrarOverridesWithStats,
   assertNoDuplicatesBeforeWrite,
@@ -23,6 +25,8 @@ import {
   hasLegacyGmpSourceNames,
   isClosedSubscriptionFrozen,
   isIpoClosedBeforeTodayIst,
+  isItemEffectivelyListed,
+  isListedLiteItemShape,
   MAX_BUNDLE_BYTES,
   mergeIpoCatalogWithStats,
   parseMaxIposActive,
@@ -52,10 +56,14 @@ import {
 } from "./documentOverrides.js";
 import {
   applyOfferDocumentsToBundle,
+  getNeededSebiListTypes,
+  needsOfferDocumentScan,
   SEBI_MAX_NOT_MATCHED_LOG
 } from "./sebiDocuments.js";
 import {
   computeProspectusSummaryCoverage,
+  hasStoredDocumentAndCompleteOverview,
+  needsProspectusOverview,
   type ProspectusEnrichmentResult,
   type ProspectusTextSummaryStats
 } from "./prospectusSummary.js";
@@ -74,6 +82,7 @@ import type {
   RawIpoRecord,
   RawSubscriptionRecord,
   RunMode,
+  SebiListType,
   SebiOfferDocumentFetchResult,
   SelectionStats,
   SourceFetchResult
@@ -304,7 +313,7 @@ export interface RunSyncDependencies {
     phases: SyncPhases,
     context?: FetchSourcesContext
   ) => Promise<SourceFetchResult[]>;
-  fetchOfferDocuments?: () => Promise<SebiOfferDocumentFetchResult>;
+  fetchOfferDocuments?: (listTypes?: readonly SebiListType[]) => Promise<SebiOfferDocumentFetchResult>;
   enrichProspectusSummaries?: (
     items: IpoBundleItem[],
     log?: (line: string) => void,
@@ -411,6 +420,7 @@ export async function runSyncPipeline(
   const needsPostCloseRefresh =
     runMode === "all" &&
     baseList.some((item) => {
+      if (isItemEffectivelyListed(item, nowMs)) return false;
       const phase = getSubscriptionRefreshPhase(item, nowMs);
       if (phase === "post_close_evening") {
         return minutesOfDay >= 17 * 60 + 30 && minutesOfDay <= 20 * 60;
@@ -428,9 +438,13 @@ export async function runSyncPipeline(
   const catalogReason = resolvedPhases.catalogReason;
 
   // Outside subscription hours when catalog is fresh: nothing to fetch,
-  // EXCEPT if existing stored items carried legacy GMP fields, junk, or duplicates, persist the cleaned bundle.
+  // EXCEPT if existing stored items carried legacy GMP fields, junk, duplicates, or non-lite listed items, persist the cleaned bundle.
   if (!phases.runCatalog && !phases.runSubscription) {
+    const hasNonLiteListed = baseList.some(
+      (item) => isItemEffectivelyListed(item, nowMs) && !isListedLiteItemShape(item)
+    );
     const hasRestorablePriceBand = baseList.some((item) => {
+      if (isItemEffectivelyListed(item, nowMs)) return false;
       const { lastRealPriceLow, lastRealPriceHigh } = resolveStoredLastRealBand(item);
       const hasCurrentReal = item.priceLow > 0 && item.priceHigh > item.priceLow;
       return (
@@ -438,7 +452,7 @@ export async function runSyncPipeline(
         (hasCurrentReal && Boolean(item.priceBandIncomplete))
       );
     });
-    const previewPriceOverride = applyPriceOverridesWithStats(baseList, overrides);
+    const previewPriceOverride = applyPriceOverridesWithStats(baseList, overrides, nowMs);
     const hasOverridePriceChange = previewPriceOverride.items.some((next, idx) => {
       const prev = baseList[idx];
       return (
@@ -453,6 +467,7 @@ export async function runSyncPipeline(
       existingHadLegacyGmpFields ||
       baseCleanup.junkPurged > 0 ||
       baseCleanup.duplicatesMerged > 0 ||
+      hasNonLiteListed ||
       hasRestorablePriceBand ||
       hasOverridePriceChange;
 
@@ -468,8 +483,9 @@ export async function runSyncPipeline(
       const cleanedBands = finalizePriceBandsForWrite(baseList, (notice) =>
         cleanupRestored.push(notice)
       );
-      const cleanupPriceOverrides = applyPriceOverridesWithStats(cleanedBands, overrides);
-      const cleanedIpos = cleanupPriceOverrides.items;
+      const cleanupPriceOverrides = applyPriceOverridesWithStats(cleanedBands, overrides, nowMs);
+      const cleanupLiteResult = applyListedLiteRecords(cleanupPriceOverrides.items, nowMs);
+      const cleanedIpos = cleanupLiteResult.items;
       for (const restored of cleanupRestored) {
         log(
           JSON.stringify({
@@ -489,6 +505,12 @@ export async function runSyncPipeline(
           })
         );
       }
+      log(
+        JSON.stringify({
+          event: "listedLiteApplied",
+          count: cleanupLiteResult.count
+        })
+      );
       const sanitizedPrevOk = Array.from(
         new Set((existingBundle.sourcesOk ?? []).map(sanitizeSourceName))
       ).sort();
@@ -575,6 +597,7 @@ export async function runSyncPipeline(
   const liveNseSymbols: LiveNseSymbolTarget[] = baseList
     .filter(
       (item) =>
+        !isItemEffectivelyListed(item, nowMs) &&
         Boolean(item.nseSymbol && item.nseSymbol.trim()) &&
         computeIpoStatus(item, nowMs, item.status) === "LIVE"
     )
@@ -588,6 +611,7 @@ export async function runSyncPipeline(
   const todayIst = startOfIstDayMs(nowMs);
   const dailySubTargets: InvestorGainDailyTarget[] = baseList
     .filter((item) => {
+      if (isItemEffectivelyListed(item, nowMs)) return false;
       if (!item.subscriptionPagePath || !item.subscriptionPagePath.trim()) return false;
       const status = computeIpoStatus(item, nowMs, item.status);
       if (status === "LIVE") return true;
@@ -755,11 +779,12 @@ export async function runSyncPipeline(
   const finalizedBands = finalizePriceBandsForWrite(mergeResult.ipos, (notice) =>
     finalizeBandRestored.push(notice)
   );
-  const priceOverrideResult = applyPriceOverridesWithStats(finalizedBands, overrides);
+  const priceOverrideResult = applyPriceOverridesWithStats(finalizedBands, overrides, nowMs);
   const registrarResult = applyRegistrarOverridesWithStats(
     priceOverrideResult.items,
     overrides,
-    fileRegistrarOverrides
+    fileRegistrarOverrides,
+    nowMs
   );
   const issueSizeReconciled = reconcileIssueSizeChanges({
     previousItems: baseList,
@@ -769,10 +794,26 @@ export async function runSyncPipeline(
     subRecords: allSubRecords,
     nowMs
   });
+  const activeBeforeDocs = issueSizeReconciled.items.filter((item) => !isListed(item, nowMs));
+  const docScanCandidates = activeBeforeDocs.filter((item) => needsOfferDocumentScan(item, nowMs));
+  const neededSebiListTypes = getNeededSebiListTypes(docScanCandidates, nowMs);
+  const fetchPlanNeedDocuments = docScanCandidates.length;
+  const fetchPlanNeedBandOrLot = activeBeforeDocs.filter(
+    (item) =>
+      item.priceBandIncomplete === true ||
+      !(item.priceLow > 0 && item.priceHigh > item.priceLow) ||
+      !(item.lotSize > 0)
+  ).length;
+  const fetchPlanSkippedAlreadyComplete = activeBeforeDocs.filter(
+    (item) => !needsOfferDocumentScan(item, nowMs) && hasStoredDocumentAndCompleteOverview(item, nowMs)
+  ).length;
+
   let fetchedOfferDocs: SebiOfferDocumentFetchResult | null = null;
-  if (phases.runCatalog && deps.fetchOfferDocuments) {
+  let documentScanSent = 0;
+  if (phases.runCatalog && deps.fetchOfferDocuments && docScanCandidates.length > 0) {
+    documentScanSent = docScanCandidates.length;
     try {
-      fetchedOfferDocs = await deps.fetchOfferDocuments();
+      fetchedOfferDocs = await deps.fetchOfferDocuments(neededSebiListTypes);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       log(
@@ -836,12 +877,14 @@ export async function runSyncPipeline(
   const totalJunkPurged = baseCleanup.junkPurged;
   const totalDuplicatesMerged = baseCleanup.duplicatesMerged + mergeResult.duplicatesMerged;
 
+  const listedLiteResult = applyListedLiteRecords(docOverridesResult.items, nowMs);
+
   const firstCandidateDoc: Omit<IpoLiveBundleDoc, "updatedAt"> = {
     version: 1,
     lastSuccessAt: new Date(nowMs).toISOString(),
     sourcesOk,
     sourcesFailed,
-    ipos: docOverridesResult.items
+    ipos: listedLiteResult.items
   };
   const firstTrimmedDoc = trimBundleToByteLimit(firstCandidateDoc, nowMs, maxBundleBytes);
 
@@ -926,9 +969,10 @@ export async function runSyncPipeline(
     existingBundle !== null &&
     baseList.some(
       (item) =>
-        typeof item.lastSeenAtMs !== "number" ||
-        !Number.isFinite(item.lastSeenAtMs) ||
-        nowMs - item.lastSeenAtMs >= LAST_SEEN_REFRESH_INTERVAL_MS
+        !isItemEffectivelyListed(item, nowMs) &&
+        (typeof item.lastSeenAtMs !== "number" ||
+          !Number.isFinite(item.lastSeenAtMs) ||
+          nowMs - item.lastSeenAtMs >= LAST_SEEN_REFRESH_INTERVAL_MS)
     );
 
   // 1. WRITE THE BUNDLE FIRST: write ipo_live_bundle/current as soon as catalog + subscription merge
@@ -952,6 +996,10 @@ export async function runSyncPipeline(
   let finalTrimmedDoc = firstTrimmedDoc;
   let finalHash = firstHash;
   let wroteSecondBundle = false;
+
+  const fetchPlanNeedOverview = firstTrimmedDoc.ipos.filter(
+    (item) => !isListed(item, nowMs) && needsProspectusOverview(item, nowMs)
+  ).length;
 
   if (phases.runCatalog && deps.enrichProspectusSummaries) {
     try {
@@ -1255,11 +1303,13 @@ export async function runSyncPipeline(
   );
 
   // ONE registrar_summary event per run: overridesApplied count, resolved count, and company names with no registrar (max 30)
-  const registrarResolvedCount = finalizedIpos.filter((item) =>
-    Boolean(item.registrarUrl.trim())
+  // Listed items use the lite record (no registrar fields) and are excluded from registrar coverage.
+  const nonListedFinalized = finalizedIpos.filter((item) => !isItemEffectivelyListed(item, nowMs));
+  const registrarResolvedCount = nonListedFinalized.filter((item) =>
+    Boolean((item.registrarUrl ?? "").trim())
   ).length;
-  const registrarMissingCompanies = finalizedIpos
-    .filter((item) => !item.registrarUrl.trim())
+  const registrarMissingCompanies = nonListedFinalized
+    .filter((item) => !(item.registrarUrl ?? "").trim())
     .map((item) => item.companyName)
     .slice(0, 30);
   log(
@@ -1297,7 +1347,7 @@ export async function runSyncPipeline(
   }
 
   // ONE subscriptionFrozen event per run: count of frozen closed IPOs and their ids
-  const frozenClosedIds = finalizedIpos
+  const frozenClosedIds = nonListedFinalized
     .filter((item) => isClosedSubscriptionFrozen(item, nowMs))
     .map((item) => item.id);
   log(
@@ -1315,7 +1365,7 @@ export async function runSyncPipeline(
       deferredById.set(notice.id, notice.reason);
     }
   }
-  for (const item of finalizedIpos) {
+  for (const item of nonListedFinalized) {
     if (deferredById.has(item.id)) continue;
     if (isIpoClosedBeforeTodayIst(item, nowMs)) {
       const decision = evaluateSubscriptionFreeze(item, nowMs);
@@ -1373,6 +1423,15 @@ export async function runSyncPipeline(
     })
   );
 
+  // ONE listedLiteApplied event per run: count of listed IPOs written in minimal lite record form
+  const listedLiteCount = finalizedIpos.filter((item) => isListedLiteItemShape(item)).length;
+  log(
+    JSON.stringify({
+      event: "listedLiteApplied",
+      count: listedLiteCount
+    })
+  );
+
   // ONE offer_documents_summary event per run: found counts per type, matchedIds, and notMatchedTitles (max 20)
   log(
     JSON.stringify({
@@ -1418,36 +1477,79 @@ export async function runSyncPipeline(
     })
   );
 
+  // ONE fetch_plan event per run
+  log(
+    JSON.stringify({
+      event: "fetch_plan",
+      needDocuments: fetchPlanNeedDocuments,
+      needOverview: fetchPlanNeedOverview,
+      needBandOrLot: fetchPlanNeedBandOrLot,
+      skippedAlreadyComplete: fetchPlanSkippedAlreadyComplete,
+      frozen: frozenClosedIds.length
+    })
+  );
+
+  // ONE enrichment_scope event per run
+  const listedSkippedIdSet = new Set<string>([
+    ...offerDocsResult.listedSkippedIds,
+    ...(prospectusSummaryStats.listedSkippedIds ?? [])
+  ]);
+  const enrichmentActiveCount = finalizedIpos.filter((item) => !isListed(item, nowMs)).length;
+  const enrichmentListedCount = finalizedIpos.filter((item) => isListed(item, nowMs)).length;
+  log(
+    JSON.stringify({
+      event: "enrichment_scope",
+      activeCount: enrichmentActiveCount,
+      listedCount: enrichmentListedCount,
+      documentScanSent,
+      geminiSent: prospectusSummaryStats.geminiCallsUsed,
+      listedSkipped: listedSkippedIdSet.size
+    })
+  );
+
   // Requirement E: ONE compact final_selection log
   log(
     JSON.stringify({
       event: "final_selection",
       count: finalTrimmedDoc.ipos.length,
-      items: finalTrimmedDoc.ipos.map((item) => ({
-        id: item.id,
-        companyName: item.companyName,
-        boardType: item.boardType,
-        status: item.status,
-        openDate: item.openDate,
-        closeDate: item.closeDate,
-        allotmentDate: item.allotmentDate,
-        listingDate: item.listingDate,
-        priceLow: item.priceLow,
-        priceHigh: item.priceHigh,
-        issueSizeCr: item.issueSizeCr,
-        listingPrice: item.listingPrice ?? null,
-        lotSize: item.lotSize,
-        totalSubX: item.totalSubX,
-        qibSubX: item.qibSubX,
-        sNiiSubX: item.sNiiSubX,
-        bNiiSubX: item.bNiiSubX,
-        niiSubX: item.niiSubX,
-        retailSubX: item.retailSubX,
-        subUpdatedAtMs: item.subUpdatedAtMs,
-        subscriptionSource: item.subscriptionSource ?? null,
-        subscriptionScope: item.subscriptionScope ?? null,
-        sources: item.sources
-      }))
+      items: finalTrimmedDoc.ipos.map((item) =>
+        isListedLiteItemShape(item)
+          ? {
+              id: item.id,
+              companyName: item.companyName,
+              boardType: item.boardType,
+              status: item.status,
+              listingDate: item.listingDate,
+              priceHigh: item.priceHigh,
+              listingPrice: item.listingPrice ?? null,
+              sources: item.sources
+            }
+          : {
+              id: item.id,
+              companyName: item.companyName,
+              boardType: item.boardType,
+              status: item.status,
+              openDate: item.openDate,
+              closeDate: item.closeDate,
+              allotmentDate: item.allotmentDate,
+              listingDate: item.listingDate,
+              priceLow: item.priceLow,
+              priceHigh: item.priceHigh,
+              issueSizeCr: item.issueSizeCr,
+              listingPrice: item.listingPrice ?? null,
+              lotSize: item.lotSize,
+              totalSubX: item.totalSubX,
+              qibSubX: item.qibSubX,
+              sNiiSubX: item.sNiiSubX,
+              bNiiSubX: item.bNiiSubX,
+              niiSubX: item.niiSubX,
+              retailSubX: item.retailSubX,
+              subUpdatedAtMs: item.subUpdatedAtMs,
+              subscriptionSource: item.subscriptionSource ?? null,
+              subscriptionScope: item.subscriptionScope ?? null,
+              sources: item.sources
+            }
+      )
     })
   );
 

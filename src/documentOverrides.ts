@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
+import { isIpoListed } from "./dates.js";
 import { canonicalComparisonTokens } from "./normalize.js";
 import type { IpoBundleItem, OfferDocumentField } from "./types.js";
 
@@ -401,6 +402,7 @@ export function applyDocumentOverridesToBundle(
   const appliedEntries: AppliedDocumentOverrideEntry[] = [];
 
   const nextItems = items.map((item) => {
+    if (item.status === "LISTED" || isIpoListed(item, nowMs)) return item;
     const key = canonicalDocumentCompanyKey(item.companyName || item.normalizedKey);
     if (!key) return item;
 

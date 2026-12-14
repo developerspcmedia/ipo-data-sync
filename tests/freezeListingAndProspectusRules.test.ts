@@ -322,21 +322,19 @@ describe("2. Listing price (no distance rejection + canonicalName & listingDate 
       log: (line) => logs.push(line),
       fetchSources: async () => [
         {
-          sourceName: "investorgain_catalog",
+          sourceName: "ipowatch_listed",
           kind: "catalog",
           ok: true,
           ipoRecords: [
-            // Mislinked investorgainId pointing to a completely different company name with a listingPrice
+            // Mislinked ipowatch_listed row pointing to a completely different company name with a listingPrice
             {
               companyName: "Unrelated Plastics Limited",
               boardType: "MAINBOARD",
               investorgainId: "9945",
-              source: "investorgain_catalog",
+              source: "ipowatch_listed",
               listingDate: "10 Dec 2026",
               priceHigh: 657,
-              listingPrice: 410,
-              lotSize: 22,
-              issueSizeCr: 1120
+              listingPrice: 410
             }
           ],
           subscriptionRecords: []
@@ -360,40 +358,40 @@ describe("2. Listing price (no distance rejection + canonicalName & listingDate 
   });
 });
 
-describe("3. Prospectus for recently listed IPOs (within 14 days IST) & unchanged stored overview", () => {
-  it("a listed IPO within 14 days keeps its overview refreshed, while an unchanged document keeps the stored overview untouched", async () => {
+describe("3. Prospectus skips listed IPOs & keeps unchanged stored overview on non-listed IPOs", () => {
+  it("skips listed IPOs for prospectus summaries while refreshing non-listed IPOs and keeping unchanged stored overviews untouched", async () => {
     const dec10Noon = istDateTimeUtcMs(2026, 12, 10, 12, 0);
     const rhpUrl = "https://www.sebi.gov.in/filings/public-issues/dec-2026/encube-rhp.pdf";
     const prospectusUrl =
       "https://www.sebi.gov.in/filings/public-issues/dec-2026/encube-prospectus.pdf";
 
-    // Listed 5 days ago (within 14 days IST), has RHP URL, no overview yet -> MUST be refreshed
-    const recentlyListedMissingOverview = makeItem({
+    // Current/awaiting-listing IPO (listing 15 Dec, not yet listed on 10 Dec), has RHP URL, no overview yet -> MUST be refreshed
+    const activeMissingOverview = makeItem({
       id: "encube-ethicals-mainboard",
       companyName: "Encube Ethicals Limited",
       normalizedKey: "encube ethicals",
       boardType: "MAINBOARD",
       smeExchange: undefined,
       status: "CLOSED",
-      openDate: "01 Dec 2026",
-      closeDate: "03 Dec 2026",
-      allotmentDate: "04 Dec 2026",
-      listingDate: "05 Dec 2026",
+      openDate: "07 Dec 2026",
+      closeDate: "09 Dec 2026",
+      allotmentDate: "11 Dec 2026",
+      listingDate: "15 Dec 2026",
       rhpUrl
     });
 
-    // Listed 3 days ago, already has stored overview for the SAME document -> MUST NOT change or call Gemini
-    const recentlyListedSameDoc = makeItem({
+    // Non-listed IPO with stored overview for the SAME document -> MUST NOT change or call Gemini
+    const activeSameDoc = makeItem({
       id: "already-summarised-mainboard",
       companyName: "Already Summarised Limited",
       normalizedKey: "already summarised",
       boardType: "MAINBOARD",
       smeExchange: undefined,
-      status: "CLOSED",
-      openDate: "02 Dec 2026",
-      closeDate: "04 Dec 2026",
-      allotmentDate: "05 Dec 2026",
-      listingDate: "07 Dec 2026",
+      status: "LIVE",
+      openDate: "09 Dec 2026",
+      closeDate: "11 Dec 2026",
+      allotmentDate: "14 Dec 2026",
+      listingDate: "16 Dec 2026",
       rhpUrl,
       businessOverview: {
         text: "Existing stored overview must remain untouched when source document is unchanged.",
@@ -403,18 +401,18 @@ describe("3. Prospectus for recently listed IPOs (within 14 days IST) & unchange
       }
     });
 
-    // Listed 4 days ago, stored overview came from RHP, now final Prospectus URL arrived -> MUST refresh
-    const recentlyListedDocChanged = makeItem({
+    // Non-listed IPO whose stored overview came from RHP and now final Prospectus URL arrived -> MUST refresh
+    const activeDocChanged = makeItem({
       id: "upgraded-prospectus-mainboard",
       companyName: "Upgraded Prospectus Limited",
       normalizedKey: "upgraded prospectus",
       boardType: "MAINBOARD",
       smeExchange: undefined,
       status: "CLOSED",
-      openDate: "01 Dec 2026",
-      closeDate: "03 Dec 2026",
-      allotmentDate: "04 Dec 2026",
-      listingDate: "06 Dec 2026",
+      openDate: "07 Dec 2026",
+      closeDate: "09 Dec 2026",
+      allotmentDate: "11 Dec 2026",
+      listingDate: "15 Dec 2026",
       rhpUrl,
       prospectusUrl,
       businessOverview: {
@@ -425,23 +423,23 @@ describe("3. Prospectus for recently listed IPOs (within 14 days IST) & unchange
       }
     });
 
-    // Listed 20 days ago (outside 14 days IST) -> ineligible
-    const oldListed = makeItem({
-      id: "old-listed-mainboard",
-      companyName: "Old Listed Limited",
-      normalizedKey: "old listed",
+    // Listed 5 days ago (within 14 days IST) -> MUST be skipped by prospectus summary
+    const recentlyListed = makeItem({
+      id: "recently-listed-mainboard",
+      companyName: "Recently Listed Limited",
+      normalizedKey: "recently listed",
       boardType: "MAINBOARD",
       smeExchange: undefined,
-      status: "CLOSED",
-      openDate: "12 Nov 2026",
-      closeDate: "14 Nov 2026",
-      allotmentDate: "17 Nov 2026",
-      listingDate: "20 Nov 2026",
+      status: "LISTED",
+      openDate: "01 Dec 2026",
+      closeDate: "03 Dec 2026",
+      allotmentDate: "04 Dec 2026",
+      listingDate: "05 Dec 2026",
       rhpUrl
     });
 
-    expect(isEligibleForProspectusSummary(recentlyListedMissingOverview, dec10Noon)).toBe(true);
-    expect(isEligibleForProspectusSummary(oldListed, dec10Noon)).toBe(false);
+    expect(isEligibleForProspectusSummary(activeMissingOverview, dec10Noon)).toBe(true);
+    expect(isEligibleForProspectusSummary(recentlyListed, dec10Noon)).toBe(false);
 
     const samplePages: PdfPageChunk[] = [
       {
@@ -457,10 +455,10 @@ describe("3. Prospectus for recently listed IPOs (within 14 days IST) & unchange
     let geminiCalls = 0;
     const result = await enrichBundleWithProspectusSummaries(
       [
-        recentlyListedMissingOverview,
-        recentlyListedSameDoc,
-        recentlyListedDocChanged,
-        oldListed
+        activeMissingOverview,
+        activeSameDoc,
+        activeDocChanged,
+        recentlyListed
       ],
       {
         nowMs: dec10Noon,
@@ -492,7 +490,7 @@ describe("3. Prospectus for recently listed IPOs (within 14 days IST) & unchange
     });
 
     const outUnchanged = result.items.find((i) => i.id === "already-summarised-mainboard")!;
-    expect(outUnchanged.businessOverview).toEqual(recentlyListedSameDoc.businessOverview);
+    expect(outUnchanged.businessOverview).toEqual(activeSameDoc.businessOverview);
 
     const outUpgraded = result.items.find((i) => i.id === "upgraded-prospectus-mainboard")!;
     expect(outUpgraded.businessOverview).toMatchObject({
@@ -501,8 +499,8 @@ describe("3. Prospectus for recently listed IPOs (within 14 days IST) & unchange
       pageRef: 135
     });
 
-    const outOld = result.items.find((i) => i.id === "old-listed-mainboard")!;
-    expect(outOld.businessOverview).toBeUndefined();
+    const outListed = result.items.find((i) => i.id === "recently-listed-mainboard")!;
+    expect(outListed.businessOverview).toBeUndefined();
   });
 });
 

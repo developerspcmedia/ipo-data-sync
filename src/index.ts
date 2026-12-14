@@ -50,7 +50,8 @@ async function main(): Promise<void> {
         context?.rememberedSmeSeries ?? null,
         context?.dailySubTargets ?? []
       ),
-    fetchOfferDocuments: () => fetchSebiOfferDocuments(httpClient, console.log),
+    fetchOfferDocuments: (listTypes) =>
+      fetchSebiOfferDocuments(httpClient, console.log, listTypes ? { listTypes } : {}),
     enrichProspectusSummaries: (items, log, runNowMs, queuePosition) =>
       enrichBundleWithProspectusSummaries(items, {
         httpClient,

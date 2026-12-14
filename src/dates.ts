@@ -656,27 +656,42 @@ export function addWorkingDaysIst(istStartMs: number, workingDays: number): numb
 export const LISTING_PRICE_REFRESH_DAYS = 3;
 
 /**
+ * Returns true when an IPO's listingDate has arrived in IST:
+ * listingDate strictly before today (IST), OR listingDate is today (IST) at or after 10:00 IST.
+ */
+export function isListingDateArrived(
+  item: Pick<IpoBundleItem, "listingDate"> | string | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  const rawDate = typeof item === "string" ? item : item?.listingDate;
+  const listingMs = parseFlexibleDateMs(rawDate, nowMs);
+  if (listingMs === null) return false;
+  const today = startOfIstDayMs(nowMs);
+  if (listingMs < today) return true;
+  if (listingMs === today) {
+    const parts = toIstParts(nowMs);
+    return parts.hour >= 10;
+  }
+  return false;
+}
+
+/**
  * Determines whether an IPO is already listed by its listingDate (IST), not by status string.
- * - If listingDate is present: listed when listingDate is before today (IST), OR listingDate
- *   is today (IST) at/after 10:00 IST.
+ * - If listingDate is present: listed when isListingDateArrived(item, nowMs) is true
+ *   (listingDate before today IST, or today at/after 10:00 IST).
  * - If listingDate is missing: uses closeDate + 3 working days (IST) and requires today > expectedListing.
  */
 export function isIpoListed(
-  item: Pick<IpoBundleItem, "closeDate" | "listingDate">,
+  item: { listingDate?: string; closeDate?: string },
   nowMs: number = Date.now()
 ): boolean {
-  const today = startOfIstDayMs(nowMs);
   const listingMs = parseFlexibleDateMs(item.listingDate, nowMs);
   if (listingMs !== null) {
-    if (listingMs < today) return true;
-    if (listingMs === today) {
-      const parts = toIstParts(nowMs);
-      return parts.hour >= 10;
-    }
-    return false;
+    return isListingDateArrived(item.listingDate, nowMs);
   }
   const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
   if (closeMs !== null) {
+    const today = startOfIstDayMs(nowMs);
     const expectedListing = addWorkingDaysIst(closeMs, 3);
     return today > expectedListing;
   }
@@ -688,7 +703,7 @@ export function isIpoListed(
  * (or closeDate + 3 working days fallback), or null if neither date is available.
  */
 export function getDaysSinceListingIst(
-  item: Pick<IpoBundleItem, "closeDate" | "listingDate">,
+  item: { listingDate?: string; closeDate?: string },
   nowMs: number = Date.now()
 ): number | null {
   const today = startOfIstDayMs(nowMs);
@@ -706,10 +721,10 @@ export function getDaysSinceListingIst(
 
 /**
  * True when an IPO is already listed and within its first `refreshDays` (default 3) days
- * after listing in IST, so `listingPrice` (decoded `L@price` from InvestorGain) keeps refreshing.
+ * after listing in IST, so `listingPrice` keeps refreshing.
  */
 export function isWithinListingPriceRefreshWindow(
-  item: Pick<IpoBundleItem, "closeDate" | "listingDate">,
+  item: { listingDate?: string; closeDate?: string },
   nowMs: number = Date.now(),
   refreshDays: number = LISTING_PRICE_REFRESH_DAYS
 ): boolean {
@@ -721,11 +736,12 @@ export function isWithinListingPriceRefreshWindow(
 /**
  * Computes canonical status from IST dates:
  * - LIVE if open <= today <= close
+ * - LISTED if listingDate has arrived (IST) (and not an inconsistent earlier listing on LIVE)
  * - UPCOMING if today < open
- * - CLOSED if today > close (or already listed)
+ * - CLOSED if today > close and listingDate has not arrived yet
  */
 export function computeIpoStatus(
-  item: Pick<IpoBundleItem, "openDate" | "closeDate" | "listingDate">,
+  item: { openDate?: string; closeDate?: string; listingDate?: string },
   nowMs: number = Date.now(),
   statusHint?: IpoStatus
 ): IpoStatus {
@@ -735,33 +751,66 @@ export function computeIpoStatus(
 
   if (openMs !== null && closeMs !== null) {
     if (today >= openMs && today <= closeMs) return "LIVE";
+    if (isIpoListed(item, nowMs)) return "LISTED";
     if (today > closeMs) return "CLOSED";
     return "UPCOMING";
   }
 
   if (openMs !== null) {
     if (today === openMs) return "LIVE";
+    if (isIpoListed(item, nowMs)) return "LISTED";
     if (today < openMs) return "UPCOMING";
     return "CLOSED";
   }
 
   if (closeMs !== null) {
-    return today <= closeMs ? "LIVE" : "CLOSED";
+    if (today <= closeMs) return "LIVE";
+    if (isIpoListed(item, nowMs)) return "LISTED";
+    return "CLOSED";
   }
 
-  if (isIpoListed(item, nowMs)) return "CLOSED";
+  if (isIpoListed(item, nowMs)) return "LISTED";
   return statusHint ?? "UPCOMING";
 }
 
 /**
- * Returns true if subscription data should be fetched/applied for this IPO:
- * ONLY IPOs that are LIVE or closed within the last 2 days (IST).
+ * Canonical listed check matching the lite-record rule:
+ * true when status === "LISTED" or when listingDate has arrived in IST
+ * (without an inconsistent earlier-listing LIVE conflict).
  */
-export function isEligibleForSubscription(
-  item: Pick<IpoBundleItem, "status" | "openDate" | "closeDate" | "listingDate">,
+export function isListed(
+  item: {
+    status?: IpoStatus;
+    openDate?: string;
+    closeDate?: string;
+    listingDate?: string;
+  },
   nowMs: number = Date.now()
 ): boolean {
+  if (item.status === "LISTED") return true;
+  if (!isIpoListed(item, nowMs)) return false;
+  const computedStatus = computeIpoStatus(item, nowMs, item.status);
+  if (computedStatus === "LIVE") {
+    const listingMs = parseFlexibleDateMs(item.listingDate, nowMs);
+    const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
+    if (listingMs !== null && closeMs !== null && listingMs < closeMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns true if subscription data should be fetched/applied for this IPO:
+ * ONLY non-listed IPOs that are LIVE or closed within the last 2 days (IST).
+ */
+export function isEligibleForSubscription(
+  item: { status?: IpoStatus; openDate?: string; closeDate?: string; listingDate?: string },
+  nowMs: number = Date.now()
+): boolean {
+  if (item.status === "LISTED") return false;
   const status = computeIpoStatus(item, nowMs, item.status);
+  if (status === "LISTED") return false;
   if (status === "LIVE") return true;
   if (status !== "CLOSED") return false;
 
@@ -794,19 +843,21 @@ export const SUBSCRIPTION_FREEZE_CUTOFF_MINUTES_IST = 17 * 60 + 30; // 17:30 IST
  * - During live bidding (open <= today < close, or closing day before 17:30 IST): `live`.
  */
 export function getSubscriptionRefreshPhase(
-  item: Pick<
-    IpoBundleItem,
-    | "status"
-    | "openDate"
-    | "closeDate"
-    | "listingDate"
-    | "subPostCloseEveningRefreshed"
-    | "subNextMorningRefreshed"
-    | "subFrozen"
-  > & { subUpdatedAtMs?: number | null },
+  item: {
+    status?: IpoStatus;
+    openDate?: string;
+    closeDate?: string;
+    listingDate?: string;
+    subPostCloseEveningRefreshed?: boolean;
+    subNextMorningRefreshed?: boolean;
+    subFrozen?: boolean;
+    subUpdatedAtMs?: number | null;
+  },
   nowMs: number = Date.now()
 ): SubscriptionRefreshPhase {
+  if (item.status === "LISTED") return "ineligible";
   const status = computeIpoStatus(item, nowMs, item.status);
+  if (status === "LISTED") return "ineligible";
   const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
   const today = startOfIstDayMs(nowMs);
   const parts = toIstParts(nowMs);

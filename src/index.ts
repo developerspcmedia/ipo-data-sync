@@ -48,7 +48,8 @@ async function main(): Promise<void> {
         console.log,
         context?.liveNseSymbols ?? [],
         context?.rememberedSmeSeries ?? null,
-        context?.dailySubTargets ?? []
+        context?.dailySubTargets ?? [],
+        context?.existingItems ?? []
       ),
     fetchOfferDocuments: (listTypes) =>
       fetchSebiOfferDocuments(httpClient, console.log, listTypes ? { listTypes } : {}),

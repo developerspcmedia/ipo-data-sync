@@ -1,13 +1,9 @@
 import {
   computeIpoStatus,
-  countTradingDaysInclusiveIst,
-  DAY_MS,
   getSubscriptionRefreshPhase,
   isIpoListed,
   isListed,
   isSubscriptionWindowIst,
-  parseFlexibleDateMs,
-  startOfIstDayMs,
   toIstParts
 } from "./dates.js";
 import type { SyncStore } from "./firestore.js";
@@ -18,6 +14,7 @@ import {
   assertNoDuplicatesBeforeWrite,
   canonicalizeOverridesOnLoad,
   cleanAndDedupeBaseList,
+  computeDetailFetchNeeds,
   computeIposHash,
   evaluateSubscriptionFreeze,
   finalizePriceBandsForWrite,
@@ -305,6 +302,7 @@ export interface FetchSourcesContext {
   liveNseSymbols: LiveNseSymbolTarget[];
   rememberedSmeSeries?: string | null;
   dailySubTargets?: InvestorGainDailyTarget[];
+  existingItems?: readonly IpoBundleItem[];
 }
 
 export interface RunSyncDependencies {
@@ -608,36 +606,29 @@ export async function runSyncPipeline(
       ...(item.smeExchange ? { smeExchange: item.smeExchange } : {})
     }));
 
-  const todayIst = startOfIstDayMs(nowMs);
-  const dailySubTargets: InvestorGainDailyTarget[] = baseList
-    .filter((item) => {
-      if (isItemEffectivelyListed(item, nowMs)) return false;
-      if (!item.subscriptionPagePath || !item.subscriptionPagePath.trim()) return false;
-      const status = computeIpoStatus(item, nowMs, item.status);
-      if (status === "LIVE") return true;
-      if (status !== "CLOSED") return false;
-      const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
-      if (closeMs === null) return false;
-      if (todayIst - closeMs > 10 * DAY_MS) return false;
-      const openMs = parseFlexibleDateMs(item.openDate, nowMs);
-      const expectedDays =
-        openMs !== null && closeMs >= openMs
-          ? Math.min(5, countTradingDaysInclusiveIst(openMs, closeMs))
-          : 3;
-      return (item.dailySubscriptions?.length ?? 0) < expectedDays;
-    })
-    .map((item) => ({
+  const dailySubTargets: InvestorGainDailyTarget[] = [];
+  for (const item of baseList) {
+    if (!item.subscriptionPagePath || !item.subscriptionPagePath.trim()) continue;
+    const needs = computeDetailFetchNeeds(item, nowMs, phases.runSubscription);
+    if (needs.isListed) continue;
+    if (!needs.needDaily && !needs.needEmp && !needs.needAnchor) continue;
+    dailySubTargets.push({
       companyName: item.companyName,
       boardType: item.boardType,
       ...(item.smeExchange ? { smeExchange: item.smeExchange } : {}),
       ...(item.investorgainId ? { investorgainId: item.investorgainId } : {}),
-      subscriptionPagePath: item.subscriptionPagePath!.trim()
-    }));
+      subscriptionPagePath: item.subscriptionPagePath.trim(),
+      needDaily: needs.needDaily,
+      needEmp: needs.needEmp,
+      needAnchor: needs.needAnchor
+    });
+  }
 
   const rawResults = await deps.fetchSources(phases, {
     liveNseSymbols,
     rememberedSmeSeries: existingMeta?.nseSmeSeries ?? null,
-    dailySubTargets
+    dailySubTargets,
+    existingItems: baseList
   });
   const results = rawResults.map((r) => ({
     ...r,
@@ -1355,6 +1346,30 @@ export async function runSyncPipeline(
       event: "subscriptionFrozen",
       count: frozenClosedIds.length,
       ids: frozenClosedIds
+    })
+  );
+
+  // ONE anchorFetched and ONE empFetched event per run for active items populated in this run
+  const activeFinalIdSet = new Set(nonListedFinalized.map((item) => item.id));
+  const anchorFetchedIds = Array.from(new Set(mergeResult.anchorFetchedIds)).filter((id) =>
+    activeFinalIdSet.has(id)
+  );
+  log(
+    JSON.stringify({
+      event: "anchorFetched",
+      count: anchorFetchedIds.length,
+      ids: anchorFetchedIds
+    })
+  );
+
+  const empFetchedIds = Array.from(new Set(mergeResult.empFetchedIds)).filter((id) =>
+    activeFinalIdSet.has(id)
+  );
+  log(
+    JSON.stringify({
+      event: "empFetched",
+      count: empFetchedIds.length,
+      ids: empFetchedIds
     })
   );
 

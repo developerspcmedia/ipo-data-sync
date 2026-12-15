@@ -48,6 +48,14 @@ export const DailySubscriptionEntrySchema = z.object({
   totalX: z.number().finite().nonnegative()
 });
 
+export const AnchorInvestorEntrySchema = z.object({
+  name: z.string().min(1),
+  sharesAllotted: z.number().finite().nonnegative().nullable(),
+  amountCr: z.number().finite().nonnegative().nullable(),
+  pctAllocated: z.number().finite().nonnegative().nullable(),
+  pctOfIssue: z.number().finite().nonnegative().nullable()
+});
+
 export const RawSubscriptionRecordSchema = z.object({
   companyName: z.string().min(2),
   boardType: BoardTypeSchema,
@@ -64,6 +72,10 @@ export const RawSubscriptionRecordSchema = z.object({
   niiSubX: z.number().finite().optional(),
   retailSubX: z.number().finite().optional(),
   employeeSubX: z.number().finite().optional(),
+  empSubX: z.number().finite().nullable().optional(),
+  empShares: z.number().finite().nonnegative().nullable().optional(),
+  empLots: z.number().finite().nonnegative().nullable().optional(),
+  empPctOfTotal: z.number().finite().nonnegative().nullable().optional(),
   totalSubX: z.number().finite().optional(),
   qibBid: z.number().finite().nonnegative().optional(),
   niiBid: z.number().finite().nonnegative().optional(),
@@ -75,7 +87,8 @@ export const RawSubscriptionRecordSchema = z.object({
   closeDate: z.string().optional(),
   subUpdatedAtMs: z.number().finite().nonnegative(),
   hasExplicitTimestamp: z.boolean().optional(),
-  dailySubscriptions: z.array(DailySubscriptionEntrySchema).optional()
+  dailySubscriptions: z.array(DailySubscriptionEntrySchema).optional(),
+  anchorInvestors: z.array(AnchorInvestorEntrySchema).max(60).optional()
 });
 
 export interface ValidationResult<T> {
@@ -187,6 +200,7 @@ export function validateRawSubscriptionRecord(
     ["niiSubX", r.niiSubX],
     ["retailSubX", r.retailSubX],
     ["employeeSubX", r.employeeSubX],
+    ["empSubX", r.empSubX ?? undefined],
     ["totalSubX", r.totalSubX]
   ];
 

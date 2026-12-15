@@ -25,6 +25,7 @@ import {
 } from "../normalize.js";
 import { isBlockedRegistrarUrl } from "../registrars.js";
 import type {
+  AnchorInvestorEntry,
   BoardType,
   BoardTypeConfidence,
   DailySubscriptionEntry,
@@ -39,6 +40,7 @@ import {
   parseInteger,
   parseIssueSizeCr,
   parseLotSize,
+  parseNumericValue,
   parsePriceBand,
   parseSubscriptionX,
   sanitizeHttpUrl
@@ -2358,5 +2360,691 @@ export function parseInvestorGainDetailDailySubscriptionHtml(
   });
 
   return bestRows;
+}
+
+export const MAX_ANCHOR_INVESTORS = 60;
+
+export interface InvestorGainDetailEmpResult {
+  empFound: boolean;
+  empSubX: number | null;
+  empShares: number | null;
+  empLots: number | null;
+  empPctOfTotal: number | null;
+}
+
+export interface AnchorInvestorParseResult {
+  found: boolean;
+  anchorInvestors: AnchorInvestorEntry[];
+  anchorTotalCr: number;
+  anchorCount: number;
+}
+
+export interface InvestorGainDetailPageParseResult {
+  dailySubscriptions: DailySubscriptionEntry[];
+  empFound: boolean;
+  empSubX: number | null;
+  empShares: number | null;
+  empLots: number | null;
+  empPctOfTotal: number | null;
+  anchorFound: boolean;
+  anchorInvestors: AnchorInvestorEntry[];
+  anchorTotalCr: number;
+  anchorCount: number;
+}
+
+function parseDetailCountValue(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned || /^([\-–—]+|na|n\/a|tba|nil|none)$/i.test(cleaned)) return null;
+  if (cleaned.includes("%")) return null;
+  const num = parseNumericValue(cleaned);
+  if (num === undefined || !Number.isFinite(num) || num < 0) return null;
+  if (/\bcr(?:ore)?s?\b/i.test(cleaned)) {
+    return Math.round(num * 10_000_000);
+  }
+  if (/\blakh?s?\b/i.test(cleaned)) {
+    return Math.round(num * 100_000);
+  }
+  return Math.round(num);
+}
+
+function parseDetailPercentValue(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned || /^([\-–—]+|na|n\/a|tba|nil|none)$/i.test(cleaned)) return null;
+  const num = parseNumericValue(cleaned.replace(/%/g, ""));
+  if (num === undefined || !Number.isFinite(num) || num < 0) return null;
+  return roundTwoDecimals(num);
+}
+
+function parseDetailAmountCrValue(raw: string | undefined, headerText: string = ""): number | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned || /^([\-–—]+|na|n\/a|tba|nil|none)$/i.test(cleaned)) return null;
+  const parsed = parseIssueSizeCr(cleaned);
+  if (parsed === undefined || !Number.isFinite(parsed) || parsed < 0) return null;
+  if (!/\b(?:cr|crore|lakh)\b/i.test(cleaned) && /\blakh/i.test(headerText) && !/\bcr\b/i.test(headerText)) {
+    return roundTwoDecimals(parsed / 100);
+  }
+  return roundTwoDecimals(parsed);
+}
+
+function isGmpHeaderOrLabel(raw: string): boolean {
+  const norm = normalizeSubscriptionHeader(raw);
+  return norm.includes("GMP") || norm.includes("GREYMARKET") || norm.includes("GRAYMARKET");
+}
+
+function isEmpCategoryLabel(raw: string): boolean {
+  const cleaned = raw.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return false;
+  if (/^(?:total|grand\s*total|qib|nii|b?nii|s?nii|retail|rii|anchor|market\s*maker)\b/i.test(cleaned)) {
+    return false;
+  }
+  return /\b(?:emp|employees?)\b/i.test(cleaned);
+}
+
+type EmpColKind = "category" | "totalX" | "sharesBid" | "sharesOffered" | "lots" | "pctOfTotal";
+
+function classifyEmpTableHeader(rawHeader: string): EmpColKind | null {
+  if (isGmpHeaderOrLabel(rawHeader)) return null;
+  const rawLower = rawHeader.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+  const norm = normalizeSubscriptionHeader(rawHeader);
+  if (!norm && !rawLower.includes("%")) return null;
+  if (norm.includes("ANCHOR") || norm.includes("DAY") || norm.includes("DATE")) return null;
+
+  // Check % of total FIRST so "Total %" never collides with "totalX"
+  if (
+    norm === "OFTOTAL" ||
+    norm === "PCTOFTOTAL" ||
+    norm === "PERCENTOFTOTAL" ||
+    norm === "TOTALPCT" ||
+    norm === "TOTALPERCENT" ||
+    norm === "PERCENTAGE" ||
+    norm === "SHARESOFTOTAL" ||
+    ((rawLower.includes("%") || norm.includes("PCT") || norm.includes("PERCENT")) &&
+      (norm.includes("TOTAL") || norm.includes("SHARE") || norm.includes("SUB") || rawLower.trim() === "%"))
+  ) {
+    return "pctOfTotal";
+  }
+
+  if (
+    norm === "CATEGORY" ||
+    norm === "INVESTOR" ||
+    norm === "QUOTA" ||
+    norm === "SEGMENT" ||
+    norm === "PARTICULARS" ||
+    norm.includes("INVESTORCATEGORY") ||
+    norm.includes("BIDDERCATEGORY")
+  ) {
+    return "category";
+  }
+
+  if (
+    norm === "LOT" ||
+    norm === "LOTS" ||
+    norm === "NOOFLOTS" ||
+    norm === "TOTALLOTS" ||
+    norm === "BIDLOTS" ||
+    norm.includes("LOTS")
+  ) {
+    return "lots";
+  }
+
+  if (
+    norm === "SHARES" ||
+    norm === "NOOFSHARES" ||
+    norm === "TOTALSHARES" ||
+    norm.includes("SHARESBID") ||
+    norm.includes("SHARESAPPLIED") ||
+    norm.includes("SHARESSUBSCRIBED")
+  ) {
+    return "sharesBid";
+  }
+
+  if (
+    norm.includes("SHARESOFFERED") ||
+    norm.includes("SHARESALLOTTED") ||
+    norm.includes("SHARES")
+  ) {
+    return "sharesOffered";
+  }
+
+  if (
+    !norm.includes("APPLICATION") &&
+    !norm.includes("AMOUNT") &&
+    !norm.includes("OFFER") &&
+    (norm === "TOTAL" ||
+      norm === "TOTALX" ||
+      norm === "SUB" ||
+      norm === "SUBX" ||
+      norm === "SUBSCRIPTION" ||
+      norm === "SUBSCRIPTIONX" ||
+      norm === "SUBSCRIPTIONTIMES" ||
+      norm === "TIMES" ||
+      norm === "MULTIPLE" ||
+      norm.startsWith("TOTAL") ||
+      norm.startsWith("SUBSCRIPTION") ||
+      /\(\s*x\s*\)/i.test(rawLower))
+  ) {
+    return "totalX";
+  }
+
+  return null;
+}
+
+/**
+ * Parses the EMP / Employees row from an InvestorGain per-IPO live subscription detail page.
+ * Reads: totalX (empSubX), shares (empShares), lots (empLots), and % of total (empPctOfTotal).
+ * When the EMP row is absent, returns empFound=false with all 4 numeric fields set to null (never 0).
+ */
+export function parseInvestorGainDetailEmpHtml(html: string): InvestorGainDetailEmpResult {
+  const empty: InvestorGainDetailEmpResult = {
+    empFound: false,
+    empSubX: null,
+    empShares: null,
+    empLots: null,
+    empPctOfTotal: null
+  };
+  if (!html || !html.trim()) return empty;
+  const $ = cheerio.load(html);
+
+  let foundResult: InvestorGainDetailEmpResult | null = null;
+
+  $("table").each((_, tableEl) => {
+    if (foundResult) return;
+    const $table = $(tableEl);
+    const allRows = $table.find("tr").toArray();
+    if (allRows.length < 2) return;
+
+    // 1. Try data-label responsive rows
+    const tbodyRows = $table.find("tbody tr").toArray();
+    const dataLabelRows = (tbodyRows.length > 0 ? tbodyRows : allRows).filter(
+      (rowEl) => $(rowEl).children("td[data-label]").length >= 2
+    );
+
+    if (dataLabelRows.length > 0) {
+      for (const rowEl of dataLabelRows) {
+        const directCells = $(rowEl).children("td").toArray();
+        let catText = "";
+        let totalText: string | undefined;
+        let sharesBidText: string | undefined;
+        let sharesOfferedText: string | undefined;
+        let lotsText: string | undefined;
+        let pctText: string | undefined;
+
+        for (const cell of directCells) {
+          const label = $(cell).attr("data-label")?.trim() ?? "";
+          const kind = classifyEmpTableHeader(label);
+          if (!kind) continue;
+          const text = extractCellTextWithoutGmp($, cell);
+          if (kind === "category" && !catText) catText = text;
+          else if (kind === "totalX" && totalText === undefined) totalText = text;
+          else if (kind === "sharesBid" && sharesBidText === undefined) sharesBidText = text;
+          else if (kind === "sharesOffered" && sharesOfferedText === undefined) sharesOfferedText = text;
+          else if (kind === "lots" && lotsText === undefined) lotsText = text;
+          else if (kind === "pctOfTotal" && pctText === undefined) pctText = text;
+        }
+
+        if (!catText && directCells.length > 0) {
+          catText = extractCellTextWithoutGmp($, directCells[0]);
+        }
+
+        if (
+          isEmpCategoryLabel(catText) &&
+          (totalText !== undefined ||
+            sharesBidText !== undefined ||
+            sharesOfferedText !== undefined ||
+            lotsText !== undefined ||
+            pctText !== undefined)
+        ) {
+          const empSubX = totalText !== undefined ? (parseSubscriptionX(totalText) ?? null) : null;
+          const empShares = parseDetailCountValue(sharesBidText ?? sharesOfferedText);
+          const empLots = parseDetailCountValue(lotsText);
+          const empPctOfTotal = parseDetailPercentValue(pctText);
+          foundResult = {
+            empFound: true,
+            empSubX: empSubX !== null ? roundTwoDecimals(empSubX) : null,
+            empShares,
+            empLots,
+            empPctOfTotal
+          };
+          return;
+        }
+      }
+    }
+
+    // 2. Standard header-based table parsing
+    let headerRowIdx = -1;
+    let colMap: Partial<Record<EmpColKind, number>> = {};
+
+    for (let r = 0; r < Math.min(2, allRows.length); r += 1) {
+      const cells = $(allRows[r]).find("th, td").toArray();
+      if (cells.length < 2) continue;
+      const candidate: Partial<Record<EmpColKind, number>> = {};
+      cells.forEach((cell, idx) => {
+        const text = $(cell).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+        const kind = classifyEmpTableHeader(text);
+        if (kind && candidate[kind] === undefined) {
+          candidate[kind] = idx;
+        }
+      });
+      const metricCols = [
+        candidate.totalX,
+        candidate.sharesBid ?? candidate.sharesOffered,
+        candidate.lots,
+        candidate.pctOfTotal
+      ].filter((v) => v !== undefined).length;
+      if (metricCols >= 2 || (candidate.category !== undefined && metricCols >= 1)) {
+        headerRowIdx = r;
+        colMap = candidate;
+        break;
+      }
+    }
+
+    if (headerRowIdx === -1) return;
+
+    const categoryCol = colMap.category ?? 0;
+    const sharesCol = colMap.sharesBid ?? colMap.sharesOffered;
+    const bodyRows =
+      $table.find("tbody tr").length > 0 && headerRowIdx < $table.find("thead tr").length
+        ? $table.find("tbody tr").toArray()
+        : allRows.slice(headerRowIdx + 1);
+
+    for (const rowEl of bodyRows) {
+      const cells = $(rowEl).find("th, td").toArray();
+      if (cells.length < 2 || categoryCol >= cells.length) continue;
+
+      const labelText = extractCellTextWithoutGmp($, cells[categoryCol]);
+      if (!isEmpCategoryLabel(labelText)) continue;
+
+      const readCol = (idx: number | undefined): string | undefined =>
+        idx !== undefined && idx >= 0 && idx < cells.length
+          ? extractCellTextWithoutGmp($, cells[idx])
+          : undefined;
+
+      const rawSub = readCol(colMap.totalX);
+      const empSubXRaw = rawSub !== undefined ? parseSubscriptionX(rawSub) : undefined;
+      const empSubX = empSubXRaw !== undefined ? roundTwoDecimals(empSubXRaw) : null;
+      const empShares = parseDetailCountValue(readCol(sharesCol));
+      const empLots = parseDetailCountValue(readCol(colMap.lots));
+      const empPctOfTotal = parseDetailPercentValue(readCol(colMap.pctOfTotal));
+
+      foundResult = {
+        empFound: true,
+        empSubX,
+        empShares,
+        empLots,
+        empPctOfTotal
+      };
+      return;
+    }
+  });
+
+  return foundResult ?? empty;
+}
+
+type AnchorColKind =
+  | "srNo"
+  | "name"
+  | "sharesAllotted"
+  | "amountCr"
+  | "pctAllocated"
+  | "pctOfIssue";
+
+function classifyAnchorTableHeader(
+  rawHeader: string,
+  hasAnchorContext: boolean
+): AnchorColKind | null {
+  if (isGmpHeaderOrLabel(rawHeader)) return null;
+  const rawLower = rawHeader.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+  const norm = normalizeSubscriptionHeader(rawHeader);
+  if (!norm && !rawLower.includes("%")) return null;
+
+  if (
+    norm === "SRNO" ||
+    norm === "SNO" ||
+    norm === "SLNO" ||
+    norm === "SERIALNO" ||
+    norm === "NO" ||
+    rawLower === "#"
+  ) {
+    return "srNo";
+  }
+
+  const hasPct = rawLower.includes("%") || norm.includes("PCT") || norm.includes("PERCENT");
+  if (hasPct) {
+    if (norm.includes("ISSUE") || norm.includes("OFFER") || norm.includes("IPO")) {
+      return "pctOfIssue";
+    }
+    if (norm.includes("ALLOC") || norm.includes("ANCHOR") || norm.includes("PORTION")) {
+      return "pctAllocated";
+    }
+    return null;
+  }
+
+  if (norm.includes("ALLOCATED") && !norm.includes("SHARE") && !norm.includes("AMOUNT")) {
+    return "pctAllocated";
+  }
+
+  if (
+    norm.includes("OFISSUE") &&
+    !norm.includes("SHARE") &&
+    !norm.includes("AMOUNT")
+  ) {
+    return "pctOfIssue";
+  }
+
+  if (
+    norm.includes("ANCHORINVESTOR") ||
+    norm.includes("INVESTORNAME") ||
+    norm.includes("NAMEOFINVESTOR") ||
+    norm.includes("NAMEOFANCHOR") ||
+    norm === "INVESTOR" ||
+    norm === "INVESTORS" ||
+    norm === "ANCHORINVESTORS" ||
+    norm === "ANCHORS" ||
+    norm === "ANCHOR" ||
+    (hasAnchorContext &&
+      (norm === "NAME" || norm === "PARTICULARS" || norm === "MUTUALFUND" || norm.includes("FUNDNAME")))
+  ) {
+    return "name";
+  }
+
+  if (
+    norm.includes("SHARE") ||
+    norm.includes("ALLOTTED")
+  ) {
+    return "sharesAllotted";
+  }
+
+  if (
+    (norm.includes("AMOUNT") ||
+      norm.includes("VALUE") ||
+      norm.includes("INCR") ||
+      norm.includes("RSCR") ||
+      norm.includes("CRORE") ||
+      rawLower.includes("₹")) &&
+    !norm.includes("PRICE")
+  ) {
+    return "amountCr";
+  }
+
+  return null;
+}
+
+function getPrecedingTableContextText($: cheerio.CheerioAPI, $table: cheerio.Cheerio<any>): string {
+  const parts: string[] = [];
+  const caption = $table.find("caption").text().trim();
+  if (caption) parts.push(caption);
+
+  const prev = $table.prevAll("h1, h2, h3, h4, h5, h6, p, strong, div.card-header, div.panel-heading").first();
+  if (prev.length > 0) {
+    parts.push(prev.text().trim());
+  }
+  const parentHeading = $table.parent().prevAll("h1, h2, h3, h4, h5, h6").first();
+  if (parentHeading.length > 0) {
+    parts.push(parentHeading.text().trim());
+  }
+  const cardHeading = $table
+    .closest("div.card, section, div.panel")
+    .find("h1, h2, h3, h4, h5, h6, .card-header, .panel-heading")
+    .first();
+  if (cardHeading.length > 0) {
+    parts.push(cardHeading.text().trim());
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+function isSkippedAnchorRowName(name: string): boolean {
+  const trimmed = name.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!trimmed) return true;
+  if (/^([\-–—]+|na|n\/a|tba|nil|none)$/i.test(trimmed)) return true;
+  if (/^(?:total|grand\s*total|sub[\s\-]*total|summary)\b/i.test(trimmed)) return true;
+  if (/^no\s+anchor\b/i.test(trimmed)) return true;
+  const norm = normalizeSubscriptionHeader(trimmed);
+  if (
+    norm === "ANCHORINVESTOR" ||
+    norm === "ANCHORINVESTORS" ||
+    norm === "INVESTORNAME" ||
+    norm === "NAMEOFANCHORINVESTOR"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Parses the Anchor Investor table from an InvestorGain per-IPO subscription detail page.
+ * Extracts up to MAX_ANCHOR_INVESTORS (60) rows: investor name, shares allotted,
+ * amount in Cr, % allocated, % of issue, plus anchorTotalCr and anchorCount.
+ * When missing, returns an empty list [] (never null), anchorTotalCr=0, anchorCount=0.
+ */
+export function parseInvestorGainDetailAnchorInvestorsHtml(
+  html: string
+): AnchorInvestorParseResult {
+  const empty: AnchorInvestorParseResult = {
+    found: false,
+    anchorInvestors: [],
+    anchorTotalCr: 0,
+    anchorCount: 0
+  };
+  if (!html || !html.trim()) return empty;
+  const $ = cheerio.load(html);
+
+  let bestRows: AnchorInvestorEntry[] = [];
+
+  $("table").each((_, tableEl) => {
+    const $table = $(tableEl);
+    const allRows = $table.find("tr").toArray();
+    if (allRows.length < 2) return;
+
+    const contextText = getPrecedingTableContextText($, $table);
+    const hasAnchorContext = /\banchor\b/i.test(contextText);
+
+    // 1. Check data-label rows
+    const tbodyRows = $table.find("tbody tr").toArray();
+    const dataLabelRows = (tbodyRows.length > 0 ? tbodyRows : allRows).filter(
+      (rowEl) => $(rowEl).children("td[data-label]").length >= 2
+    );
+
+    if (dataLabelRows.length > 0) {
+      const sampleLabels = $(dataLabelRows[0])
+        .children("td[data-label]")
+        .toArray()
+        .map((c) => $(c).attr("data-label") ?? "");
+      const looksLikeSubTable = sampleLabels.some((lbl) => {
+        const n = normalizeSubscriptionHeader(lbl);
+        return n === "DAY" || n === "QIB" || n === "SUBSCRIPTION" || n === "TOTALX";
+      });
+      if (!looksLikeSubTable) {
+        const dlKinds = sampleLabels.map((lbl) => classifyAnchorTableHeader(lbl, hasAnchorContext));
+        const hasName = dlKinds.includes("name");
+        const hasMetric = dlKinds.includes("amountCr") || dlKinds.includes("sharesAllotted");
+        if (hasName && hasMetric) {
+          const parsedDlRows: AnchorInvestorEntry[] = [];
+          for (const rowEl of dataLabelRows) {
+            const cells = $(rowEl).children("td").toArray();
+            let name = "";
+            let sharesText: string | undefined;
+            let amountText: string | undefined;
+            let amountHeader = "";
+            let pctAllocText: string | undefined;
+            let pctIssueText: string | undefined;
+
+            for (const cell of cells) {
+              const rawLbl = $(cell).attr("data-label")?.trim() ?? "";
+              const kind = classifyAnchorTableHeader(rawLbl, hasAnchorContext);
+              if (!kind) continue;
+              const text = extractCellTextWithoutGmp($, cell);
+              if (kind === "name" && !name) name = text;
+              else if (kind === "sharesAllotted" && sharesText === undefined) sharesText = text;
+              else if (kind === "amountCr" && amountText === undefined) {
+                amountText = text;
+                amountHeader = rawLbl;
+              } else if (kind === "pctAllocated" && pctAllocText === undefined) pctAllocText = text;
+              else if (kind === "pctOfIssue" && pctIssueText === undefined) pctIssueText = text;
+            }
+
+            if (isSkippedAnchorRowName(name)) continue;
+            const sharesAllotted = parseDetailCountValue(sharesText);
+            const amountCr = parseDetailAmountCrValue(amountText, amountHeader);
+            const pctAllocated = parseDetailPercentValue(pctAllocText);
+            const pctOfIssue = parseDetailPercentValue(pctIssueText);
+            if (
+              sharesAllotted === null &&
+              amountCr === null &&
+              pctAllocated === null &&
+              pctOfIssue === null
+            ) {
+              continue;
+            }
+            parsedDlRows.push({
+              name,
+              sharesAllotted,
+              amountCr,
+              pctAllocated,
+              pctOfIssue
+            });
+          }
+          if (parsedDlRows.length > bestRows.length) {
+            bestRows = parsedDlRows;
+          }
+          return;
+        }
+      }
+    }
+
+    // 2. Standard header-row parsing
+    let headerRowIdx = -1;
+    let headerTexts: string[] = [];
+    let colMap: Partial<Record<AnchorColKind, number>> = {};
+
+    for (let r = 0; r < Math.min(2, allRows.length); r += 1) {
+      const cells = $(allRows[r]).find("th, td").toArray();
+      if (cells.length < 2) continue;
+      const texts = cells.map((cell) =>
+        $(cell).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim()
+      );
+      const looksLikeSubTable = texts.some((t) => {
+        const n = normalizeSubscriptionHeader(t);
+        return (
+          n === "DAY" ||
+          n === "QIB" ||
+          n === "SUBSCRIPTION" ||
+          n === "SUBSCRIPTIONTIMES" ||
+          n === "GMP"
+        );
+      });
+      if (looksLikeSubTable) continue;
+
+      const candidate: Partial<Record<AnchorColKind, number>> = {};
+      texts.forEach((t, idx) => {
+        const kind = classifyAnchorTableHeader(t, hasAnchorContext);
+        if (kind && candidate[kind] === undefined) {
+          candidate[kind] = idx;
+        }
+      });
+
+      const hasAnchorSpecificHeader = texts.some((t) => /\b(?:anchor|investor)\b/i.test(t));
+      const hasNameCol = candidate.name !== undefined;
+      const hasMetricCol =
+        candidate.amountCr !== undefined || candidate.sharesAllotted !== undefined;
+
+      if (hasNameCol && hasMetricCol && (hasAnchorSpecificHeader || hasAnchorContext || candidate.pctAllocated !== undefined)) {
+        headerRowIdx = r;
+        headerTexts = texts;
+        colMap = candidate;
+        break;
+      }
+    }
+
+    if (headerRowIdx === -1 || colMap.name === undefined) return;
+
+    const bodyRows =
+      $table.find("tbody tr").length > 0 && headerRowIdx < $table.find("thead tr").length
+        ? $table.find("tbody tr").toArray()
+        : allRows.slice(headerRowIdx + 1);
+
+    const parsedRows: AnchorInvestorEntry[] = [];
+    const amountHeaderText =
+      colMap.amountCr !== undefined ? headerTexts[colMap.amountCr] ?? "" : "";
+
+    for (const rowEl of bodyRows) {
+      const cells = $(rowEl).find("td, th").toArray();
+      if (cells.length < 2 || colMap.name >= cells.length) continue;
+
+      const name = extractCellTextWithoutGmp($, cells[colMap.name]);
+      if (isSkippedAnchorRowName(name)) continue;
+
+      const readCol = (idx: number | undefined): string | undefined =>
+        idx !== undefined && idx >= 0 && idx < cells.length
+          ? extractCellTextWithoutGmp($, cells[idx])
+          : undefined;
+
+      const sharesAllotted = parseDetailCountValue(readCol(colMap.sharesAllotted));
+      const amountCr = parseDetailAmountCrValue(readCol(colMap.amountCr), amountHeaderText);
+      const pctAllocated = parseDetailPercentValue(readCol(colMap.pctAllocated));
+      const pctOfIssue = parseDetailPercentValue(readCol(colMap.pctOfIssue));
+
+      if (
+        sharesAllotted === null &&
+        amountCr === null &&
+        pctAllocated === null &&
+        pctOfIssue === null
+      ) {
+        continue;
+      }
+
+      parsedRows.push({
+        name,
+        sharesAllotted,
+        amountCr,
+        pctAllocated,
+        pctOfIssue
+      });
+    }
+
+    if (parsedRows.length > bestRows.length) {
+      bestRows = parsedRows;
+    }
+  });
+
+  if (bestRows.length === 0) return empty;
+
+  const capped = bestRows.slice(0, MAX_ANCHOR_INVESTORS);
+  const anchorTotalCr = roundTwoDecimals(
+    capped.reduce((sum, entry) => sum + (entry.amountCr ?? 0), 0)
+  );
+  return {
+    found: true,
+    anchorInvestors: capped,
+    anchorTotalCr,
+    anchorCount: capped.length
+  };
+}
+
+/**
+ * Parses an InvestorGain per-IPO subscription detail page (`/subscription/<slug>/<id>/`)
+ * for Day-Wise subscriptions, EMP row metrics, and Anchor Investor table rows.
+ */
+export function parseInvestorGainDetailPageHtml(
+  html: string,
+  nowMs: number = Date.now()
+): InvestorGainDetailPageParseResult {
+  const dailySubscriptions = parseInvestorGainDetailDailySubscriptionHtml(html, nowMs);
+  const emp = parseInvestorGainDetailEmpHtml(html);
+  const anchor = parseInvestorGainDetailAnchorInvestorsHtml(html);
+  return {
+    dailySubscriptions,
+    empFound: emp.empFound,
+    empSubX: emp.empSubX,
+    empShares: emp.empShares,
+    empLots: emp.empLots,
+    empPctOfTotal: emp.empPctOfTotal,
+    anchorFound: anchor.found,
+    anchorInvestors: anchor.anchorInvestors,
+    anchorTotalCr: anchor.anchorTotalCr,
+    anchorCount: anchor.anchorCount
+  };
 }
 

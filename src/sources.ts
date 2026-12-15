@@ -1,4 +1,4 @@
-import { computeIpoStatus } from "./dates.js";
+import { computeIpoStatus, isIpoListed } from "./dates.js";
 import { GeminiFallbackExtractor } from "./geminiFallback.js";
 import {
   DEFAULT_NSE_BASE_URL,
@@ -6,10 +6,16 @@ import {
   resolveNseBaseUrl
 } from "./http.js";
 import {
+  computeDetailFetchNeeds,
+  isItemEffectivelyListed,
+  sanitizeSourceName
+} from "./merge.js";
+import { areSameCompany } from "./normalize.js";
+import {
   extractInvestorGainSubscriptionPathFromHref,
   hasHtmlTable,
   parseInvestorGainCatalogHtml,
-  parseInvestorGainDetailDailySubscriptionHtml,
+  parseInvestorGainDetailPageHtml,
   parseInvestorGainSubscriptionHtmlWithDebug,
   parseIpoWatchListedHtml,
   parseIpoWatchUpcomingHtml
@@ -22,7 +28,9 @@ import {
 } from "./parsers/nse.js";
 import type {
   InvestorGainDailyTarget,
+  IpoBundleItem,
   LiveNseSymbolTarget,
+  RawIpoRecord,
   RawSubscriptionRecord,
   SourceFetchResult
 } from "./types.js";
@@ -733,13 +741,28 @@ export async function fetchInvestorGainDailySubscriptionsForIpos(
   for (const target of targets) {
     const safePath = extractInvestorGainSubscriptionPathFromHref(target.subscriptionPagePath);
     if (!safePath) continue;
-    if (!uniqueByPath.has(safePath)) {
+    if (
+      target.needDaily === false &&
+      target.needEmp === false &&
+      target.needAnchor === false
+    ) {
+      continue;
+    }
+    const existingTarget = uniqueByPath.get(safePath);
+    if (!existingTarget) {
+      if (uniqueByPath.size >= maxTargets) continue;
       uniqueByPath.set(safePath, {
         ...target,
         subscriptionPagePath: safePath
       });
+    } else {
+      uniqueByPath.set(safePath, {
+        ...existingTarget,
+        needDaily: existingTarget.needDaily !== false || target.needDaily !== false,
+        needEmp: existingTarget.needEmp !== false || target.needEmp !== false,
+        needAnchor: existingTarget.needAnchor !== false || target.needAnchor !== false
+      });
     }
-    if (uniqueByPath.size >= maxTargets) break;
   }
 
   const deduped = Array.from(uniqueByPath.values());
@@ -764,12 +787,23 @@ export async function fetchInvestorGainDailySubscriptionsForIpos(
         continue;
       }
 
-      const dailyEntries = parseInvestorGainDetailDailySubscriptionHtml(res.body, nowMs);
-      if (dailyEntries.length === 0) {
+      const detail = parseInvestorGainDetailPageHtml(res.body, nowMs);
+      const wantDaily = target.needDaily !== false;
+      const wantEmp = target.needEmp !== false;
+      const wantAnchor = target.needAnchor !== false;
+
+      const hasDaily = wantDaily && detail.dailySubscriptions.length > 0;
+      const hasEmp = wantEmp && detail.empFound;
+      const hasAnchorRows = wantAnchor && detail.anchorInvestors.length > 0;
+
+      if (!hasDaily && !hasEmp && !wantAnchor) {
         continue;
       }
 
-      parsedCount += 1;
+      if (hasDaily || hasEmp || hasAnchorRows) {
+        parsedCount += 1;
+      }
+
       records.push({
         companyName: target.companyName,
         boardType: target.boardType,
@@ -778,7 +812,16 @@ export async function fetchInvestorGainDailySubscriptionsForIpos(
         ...(target.investorgainId ? { investorgainId: target.investorgainId } : {}),
         subscriptionPagePath: target.subscriptionPagePath,
         subUpdatedAtMs: nowMs,
-        dailySubscriptions: dailyEntries
+        ...(hasDaily ? { dailySubscriptions: detail.dailySubscriptions } : {}),
+        ...(hasEmp
+          ? {
+              empSubX: detail.empSubX,
+              empShares: detail.empShares,
+              empLots: detail.empLots,
+              empPctOfTotal: detail.empPctOfTotal
+            }
+          : {}),
+        ...(wantAnchor ? { anchorInvestors: detail.anchorInvestors } : {})
       });
     } catch {
       failedCount += 1;
@@ -805,7 +848,8 @@ export async function fetchAllEnabledSources(
   log: (line: string) => void = console.log,
   liveNseSymbols: LiveNseSymbolTarget[] = [],
   rememberedSmeSeries?: string | null,
-  dailySubTargets: InvestorGainDailyTarget[] = []
+  dailySubTargets: InvestorGainDailyTarget[] = [],
+  existingItems: readonly IpoBundleItem[] = []
 ): Promise<SourceFetchResult[]> {
   const tasks: SourceTask[] = [];
 
@@ -913,24 +957,145 @@ export async function fetchAllEnabledSources(
     }
   }
 
-  // Backfill Day-Wise Subscription rows from InvestorGain per-IPO subscription detail pages
-  // for active / recently-closed IPOs missing prior day history (capped politely per run).
-  if (phases.runSubscription) {
-    const combinedDailyTargets: InvestorGainDailyTarget[] = [...dailySubTargets];
+  // Backfill Day-Wise Subscription, EMP row, and Anchor Investor rows from InvestorGain per-IPO
+  // subscription detail pages for active / recently-closed non-listed IPOs (skipping listed and already-fetched items).
+  if (phases.runSubscription || dailySubTargets.length > 0) {
+    const incomingIpoRecords: RawIpoRecord[] = [];
     for (const r of results) {
-      if (!r.ok || r.sourceName !== "investorgain_subscription") continue;
-      for (const sub of r.subscriptionRecords) {
-        if (!sub.subscriptionPagePath) continue;
-        combinedDailyTargets.push({
-          companyName: sub.companyName,
-          boardType: sub.boardType,
-          ...(sub.smeExchange ? { smeExchange: sub.smeExchange } : {}),
-          ...(sub.investorgainId ? { investorgainId: sub.investorgainId } : {}),
-          subscriptionPagePath: sub.subscriptionPagePath
+      if (!r.ok) continue;
+      incomingIpoRecords.push(...r.ipoRecords);
+    }
+
+    const inspectTarget = (candidate: {
+      companyName: string;
+      boardType: InvestorGainDailyTarget["boardType"];
+      investorgainId?: string;
+    }): { listed: boolean; existing?: IpoBundleItem; matchedIpos: RawIpoRecord[] } => {
+      const candidateIgId = candidate.investorgainId?.trim();
+      const existing =
+        (candidateIgId
+          ? existingItems.find((e) => e.investorgainId?.trim() === candidateIgId)
+          : undefined) ??
+        existingItems.find((e) => areSameCompany(e, candidate));
+
+      if (existing && isItemEffectivelyListed(existing, nowMs)) {
+        return { listed: true, existing, matchedIpos: [] };
+      }
+
+      const matchedIpos = incomingIpoRecords.filter((rec) => {
+        if (candidateIgId && rec.investorgainId?.trim() === candidateIgId) return true;
+        return areSameCompany(
+          {
+            companyName: rec.companyName,
+            boardType: rec.boardType
+          },
+          candidate
+        );
+      });
+
+      const incomingListed = matchedIpos.some((rec) => {
+        if (sanitizeSourceName(rec.source) === "ipowatch_listed") return true;
+        if (rec.statusHint === "LISTED") return true;
+        return isIpoListed(
+          {
+            closeDate: rec.closeDate ?? existing?.closeDate ?? "",
+            listingDate: rec.listingDate ?? existing?.listingDate ?? ""
+          },
+          nowMs
+        );
+      });
+
+      return {
+        listed: incomingListed,
+        existing,
+        matchedIpos
+      };
+    };
+
+    const targetsByPath = new Map<string, InvestorGainDailyTarget>();
+    for (const target of dailySubTargets) {
+      const safePath = extractInvestorGainSubscriptionPathFromHref(target.subscriptionPagePath);
+      if (!safePath) continue;
+      const check = inspectTarget(target);
+      if (check.listed) continue;
+      if (
+        target.needDaily === false &&
+        target.needEmp === false &&
+        target.needAnchor === false
+      ) {
+        continue;
+      }
+      if (!targetsByPath.has(safePath)) {
+        targetsByPath.set(safePath, {
+          ...target,
+          subscriptionPagePath: safePath
         });
       }
     }
 
+    if (phases.runSubscription) {
+      for (const r of results) {
+        if (!r.ok || r.sourceName !== "investorgain_subscription") continue;
+        for (const sub of r.subscriptionRecords) {
+          const safePath = extractInvestorGainSubscriptionPathFromHref(sub.subscriptionPagePath);
+          if (!safePath) continue;
+          const check = inspectTarget(sub);
+          if (check.listed) continue;
+
+          if (check.existing) {
+            const needs = computeDetailFetchNeeds(
+              check.existing,
+              nowMs,
+              phases.runSubscription
+            );
+            if (!needs.needDaily && !needs.needEmp && !needs.needAnchor) {
+              continue;
+            }
+            const prev = targetsByPath.get(safePath);
+            targetsByPath.set(safePath, {
+              companyName: prev?.companyName ?? sub.companyName,
+              boardType: prev?.boardType ?? sub.boardType,
+              ...(sub.smeExchange ? { smeExchange: sub.smeExchange } : {}),
+              ...(sub.investorgainId ? { investorgainId: sub.investorgainId } : {}),
+              subscriptionPagePath: safePath,
+              needDaily: Boolean(prev?.needDaily) || needs.needDaily,
+              needEmp: Boolean(prev?.needEmp) || needs.needEmp,
+              needAnchor: Boolean(prev?.needAnchor) || needs.needAnchor
+            });
+          } else {
+            const matchedIpo = check.matchedIpos[0];
+            const inferredStatus = matchedIpo
+              ? computeIpoStatus(
+                  {
+                    openDate: matchedIpo.openDate ?? "",
+                    closeDate: matchedIpo.closeDate ?? "",
+                    listingDate: matchedIpo.listingDate ?? ""
+                  },
+                  nowMs,
+                  matchedIpo.statusHint
+                )
+              : undefined;
+            const needDaily =
+              phases.runSubscription &&
+              inferredStatus !== "UPCOMING" &&
+              inferredStatus !== "PRE_APPLY";
+            const prev = targetsByPath.get(safePath);
+            targetsByPath.set(safePath, {
+              companyName: prev?.companyName ?? sub.companyName,
+              boardType: prev?.boardType ?? sub.boardType,
+              ...(sub.smeExchange ? { smeExchange: sub.smeExchange } : {}),
+              ...(sub.investorgainId ? { investorgainId: sub.investorgainId } : {}),
+              subscriptionPagePath: safePath,
+              needDaily: Boolean(prev?.needDaily) || needDaily,
+              needEmp: true,
+              needAnchor: true
+            });
+          }
+        }
+      }
+    }
+
+    const combinedDailyTargets = Array.from(targetsByPath.values());
     if (combinedDailyTargets.length > 0) {
       const dailyRecords = await fetchInvestorGainDailySubscriptionsForIpos(
         client,

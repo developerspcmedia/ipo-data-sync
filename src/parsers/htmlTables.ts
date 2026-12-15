@@ -1445,6 +1445,7 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
           normalizedKey,
           boardType,
           ...(investorgainId !== undefined ? { investorgainId } : {}),
+          ...(subscriptionPagePath !== undefined ? { subscriptionPagePath } : {}),
           rawCells: row.rawCells,
           parsed: {
             totalSubX,
@@ -1629,6 +1630,7 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
             normalizedKey,
             boardType,
             ...(investorgainId !== undefined ? { investorgainId } : {}),
+            ...(subscriptionPagePath !== undefined ? { subscriptionPagePath } : {}),
             rawCells: truncatedRawCells,
             parsed: { totalSubX }
           });
@@ -1680,6 +1682,7 @@ export function parseInvestorGainSubscriptionHtmlWithDebug(
         normalizedKey,
         boardType,
         ...(investorgainId !== undefined ? { investorgainId } : {}),
+        ...(subscriptionPagePath !== undefined ? { subscriptionPagePath } : {}),
         rawCells: truncatedRawCells,
         parsed: {
           totalSubX,
@@ -2437,11 +2440,18 @@ function isGmpHeaderOrLabel(raw: string): boolean {
 function isEmpCategoryLabel(raw: string): boolean {
   const cleaned = raw.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
   if (!cleaned) return false;
-  if (/^(?:total|grand\s*total|qib|nii|b?nii|s?nii|retail|rii|anchor|market\s*maker)\b/i.test(cleaned)) {
+  if (
+    /\b(?:total|grand\s*total|qib|nii|b?nii|s?nii|s?hni|b?hni|retail|rii|anchor|market\s*maker)\b/i.test(
+      cleaned
+    )
+  ) {
     return false;
   }
   return /\b(?:emp|employees?)\b/i.test(cleaned);
 }
+
+const OTHER_CATEGORY_LABEL_REGEX =
+  /\b(?:qib|nii|b?nii|s?nii|s?hni|b?hni|retail|rii|anchor|market\s*maker)\b/i;
 
 type EmpColKind = "category" | "totalX" | "sharesBid" | "sharesOffered" | "lots" | "pctOfTotal";
 
@@ -2532,10 +2542,151 @@ function classifyEmpTableHeader(rawHeader: string): EmpColKind | null {
   return null;
 }
 
+function parseNonNegativeSubX(raw: string | undefined): number | null {
+  if (raw === undefined) return null;
+  const val = parseSubscriptionX(raw);
+  if (val === undefined || !Number.isFinite(val) || val < 0) return null;
+  return roundTwoDecimals(val);
+}
+
+interface EmpKvPair {
+  label: string;
+  value: string;
+}
+
+function extractEmpFromKvAndText(
+  pairs: EmpKvPair[],
+  cleanText: string
+): InvestorGainDetailEmpResult | null {
+  let empSubX: number | null = null;
+  let sharesBidVal: number | null = null;
+  let sharesOtherVal: number | null = null;
+  let empLots: number | null = null;
+  let empPctOfTotal: number | null = null;
+
+  for (const pair of pairs) {
+    const label = pair.label.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    const val = pair.value.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    if (!label || !val || isGmpHeaderOrLabel(label) || isGmpHeaderOrLabel(val)) continue;
+    if (OTHER_CATEGORY_LABEL_REGEX.test(label)) continue;
+
+    const kind = classifyEmpTableHeader(label);
+    if (kind === "totalX" || /\b(?:sub|subscription|multiple|times)\b/i.test(label) || isEmpCategoryLabel(label)) {
+      if (empSubX === null) {
+        const parsed = parseNonNegativeSubX(val);
+        if (parsed !== null) {
+          empSubX = parsed;
+          continue;
+        }
+      }
+    }
+    if (kind === "sharesBid" || /\bshares?\s*(?:bid(?:\s*for)?|applied|subscribed)\b/i.test(label)) {
+      if (sharesBidVal === null) {
+        const parsed = parseDetailCountValue(val);
+        if (parsed !== null) {
+          sharesBidVal = parsed;
+          continue;
+        }
+      }
+    }
+    if (kind === "sharesOffered" || /\bshares?\b/i.test(label)) {
+      if (sharesOtherVal === null) {
+        const parsed = parseDetailCountValue(val);
+        if (parsed !== null) {
+          sharesOtherVal = parsed;
+          continue;
+        }
+      }
+    }
+    if (kind === "lots" || /\blots?\b/i.test(label)) {
+      if (empLots === null) {
+        const parsed = parseDetailCountValue(val);
+        if (parsed !== null) {
+          empLots = parsed;
+          continue;
+        }
+      }
+    }
+    if (kind === "pctOfTotal" || /(?:%|pct|percent).*total/i.test(label)) {
+      if (empPctOfTotal === null) {
+        const parsed = parseDetailPercentValue(val);
+        if (parsed !== null) {
+          empPctOfTotal = parsed;
+          continue;
+        }
+      }
+    }
+  }
+
+  // Fallback text-pattern extraction on the EMP card block text
+  if (empSubX === null) {
+    const xMatch = cleanText.match(/\b(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:x|times)\b/i);
+    if (xMatch) {
+      empSubX = parseNonNegativeSubX(xMatch[1]);
+    } else {
+      const lblSubMatch = cleanText.match(
+        /\b(?:sub(?:scription)?|multiple|times)\s*[:\-]?\s*(\d+(?:,\d+)*(?:\.\d+)?)\b/i
+      );
+      if (lblSubMatch) {
+        empSubX = parseNonNegativeSubX(lblSubMatch[1]);
+      }
+    }
+  }
+
+  let empShares = sharesBidVal ?? sharesOtherVal;
+  if (empShares === null) {
+    const bidSharesMatch = cleanText.match(
+      /\bshares?\s*(?:bid(?:\s*for)?|applied|subscribed)\s*[:\-]?\s*([\d,]+(?:\.\d+)?(?:\s*(?:cr(?:ore)?s?|lakh?s?))?)/i
+    );
+    if (bidSharesMatch) {
+      empShares = parseDetailCountValue(bidSharesMatch[1]);
+    }
+  }
+  if (empShares === null) {
+    const sharesLabelMatch = cleanText.match(
+      /\bshares?(?:\s*(?:offered|reserved|allotted))?\s*[:\-]?\s*([\d,]+(?:\.\d+)?(?:\s*(?:cr(?:ore)?s?|lakh?s?))?)/i
+    );
+    const sharesSuffixMatch = cleanText.match(
+      /\b([\d,]+(?:\.\d+)?(?:\s*(?:cr(?:ore)?s?|lakh?s?))?)\s*shares?\b/i
+    );
+    empShares = parseDetailCountValue(sharesLabelMatch?.[1] ?? sharesSuffixMatch?.[1]);
+  }
+
+  if (empLots === null) {
+    const lotsLabelMatch = cleanText.match(/\blots?\s*[:\-]?\s*([\d,]+(?:\.\d+)?)\b/i);
+    const lotsSuffixMatch = cleanText.match(/\b([\d,]+(?:\.\d+)?)\s*lots?\b/i);
+    empLots = parseDetailCountValue(lotsLabelMatch?.[1] ?? lotsSuffixMatch?.[1]);
+  }
+
+  if (empPctOfTotal === null) {
+    const pctLabelMatch = cleanText.match(
+      /(?:%\s*of\s*total|\bpct\s*of\s*total|\bpercent(?:age)?\s*of\s*total)\s*[:\-]?\s*([\d,.]+\s*%?)/i
+    );
+    const pctSuffixMatch = cleanText.match(/\b([\d,.]+)\s*%\s*(?:of\s*total)?/i);
+    empPctOfTotal = parseDetailPercentValue(pctLabelMatch?.[1] ?? pctSuffixMatch?.[1]);
+  }
+
+  if (empSubX === null && empShares === null && empLots === null && empPctOfTotal === null) {
+    return null;
+  }
+
+  return {
+    empFound: true,
+    empSubX,
+    empShares,
+    empLots,
+    empPctOfTotal
+  };
+}
+
 /**
- * Parses the EMP / Employees row from an InvestorGain per-IPO live subscription detail page.
- * Reads: totalX (empSubX), shares (empShares), lots (empLots), and % of total (empPctOfTotal).
- * When the EMP row is absent, returns empFound=false with all 4 numeric fields set to null (never 0).
+ * Parses the EMP / Employees row or card from an InvestorGain per-IPO live subscription detail page.
+ * Supports:
+ * 1. `data-label` responsive table rows
+ * 2. Standard horizontal category tables (scanning up to 4 header rows)
+ * 3. 2-column vertical key-value EMP tables inside an EMP card/section
+ * 4. "EMP" card / div / flex / list stat blocks (multiple, shares, lots, optional % of total)
+ * When the EMP row/card is absent, returns empFound=false with all 4 numeric fields set to null (never 0).
  */
 export function parseInvestorGainDetailEmpHtml(html: string): InvestorGainDetailEmpResult {
   const empty: InvestorGainDetailEmpResult = {
@@ -2597,18 +2748,25 @@ export function parseInvestorGainDetailEmpHtml(html: string): InvestorGainDetail
             lotsText !== undefined ||
             pctText !== undefined)
         ) {
-          const empSubX = totalText !== undefined ? (parseSubscriptionX(totalText) ?? null) : null;
+          const empSubX = parseNonNegativeSubX(totalText);
           const empShares = parseDetailCountValue(sharesBidText ?? sharesOfferedText);
           const empLots = parseDetailCountValue(lotsText);
           const empPctOfTotal = parseDetailPercentValue(pctText);
-          foundResult = {
-            empFound: true,
-            empSubX: empSubX !== null ? roundTwoDecimals(empSubX) : null,
-            empShares,
-            empLots,
-            empPctOfTotal
-          };
-          return;
+          if (
+            empSubX !== null ||
+            empShares !== null ||
+            empLots !== null ||
+            empPctOfTotal !== null
+          ) {
+            foundResult = {
+              empFound: true,
+              empSubX,
+              empShares,
+              empLots,
+              empPctOfTotal
+            };
+            return;
+          }
         }
       }
     }
@@ -2617,7 +2775,7 @@ export function parseInvestorGainDetailEmpHtml(html: string): InvestorGainDetail
     let headerRowIdx = -1;
     let colMap: Partial<Record<EmpColKind, number>> = {};
 
-    for (let r = 0; r < Math.min(2, allRows.length); r += 1) {
+    for (let r = 0; r < Math.min(4, allRows.length); r += 1) {
       const cells = $(allRows[r]).find("th, td").toArray();
       if (cells.length < 2) continue;
       const candidate: Partial<Record<EmpColKind, number>> = {};
@@ -2641,42 +2799,166 @@ export function parseInvestorGainDetailEmpHtml(html: string): InvestorGainDetail
       }
     }
 
-    if (headerRowIdx === -1) return;
+    if (headerRowIdx !== -1) {
+      const categoryCol = colMap.category ?? 0;
+      const sharesCol = colMap.sharesBid ?? colMap.sharesOffered;
+      const bodyRows =
+        $table.find("tbody tr").length > 0 && headerRowIdx < $table.find("thead tr").length
+          ? $table.find("tbody tr").toArray()
+          : allRows.slice(headerRowIdx + 1);
 
-    const categoryCol = colMap.category ?? 0;
-    const sharesCol = colMap.sharesBid ?? colMap.sharesOffered;
-    const bodyRows =
-      $table.find("tbody tr").length > 0 && headerRowIdx < $table.find("thead tr").length
-        ? $table.find("tbody tr").toArray()
-        : allRows.slice(headerRowIdx + 1);
+      for (const rowEl of bodyRows) {
+        const cells = $(rowEl).find("th, td").toArray();
+        if (cells.length < 2 || categoryCol >= cells.length) continue;
 
-    for (const rowEl of bodyRows) {
-      const cells = $(rowEl).find("th, td").toArray();
-      if (cells.length < 2 || categoryCol >= cells.length) continue;
+        const labelText = extractCellTextWithoutGmp($, cells[categoryCol]);
+        if (!isEmpCategoryLabel(labelText)) continue;
 
-      const labelText = extractCellTextWithoutGmp($, cells[categoryCol]);
-      if (!isEmpCategoryLabel(labelText)) continue;
+        const readCol = (idx: number | undefined): string | undefined =>
+          idx !== undefined && idx >= 0 && idx < cells.length
+            ? extractCellTextWithoutGmp($, cells[idx])
+            : undefined;
 
-      const readCol = (idx: number | undefined): string | undefined =>
-        idx !== undefined && idx >= 0 && idx < cells.length
-          ? extractCellTextWithoutGmp($, cells[idx])
-          : undefined;
+        const empSubX = parseNonNegativeSubX(readCol(colMap.totalX));
+        const empShares = parseDetailCountValue(readCol(sharesCol));
+        const empLots = parseDetailCountValue(readCol(colMap.lots));
+        const empPctOfTotal = parseDetailPercentValue(readCol(colMap.pctOfTotal));
 
-      const rawSub = readCol(colMap.totalX);
-      const empSubXRaw = rawSub !== undefined ? parseSubscriptionX(rawSub) : undefined;
-      const empSubX = empSubXRaw !== undefined ? roundTwoDecimals(empSubXRaw) : null;
-      const empShares = parseDetailCountValue(readCol(sharesCol));
-      const empLots = parseDetailCountValue(readCol(colMap.lots));
-      const empPctOfTotal = parseDetailPercentValue(readCol(colMap.pctOfTotal));
+        if (
+          empSubX !== null ||
+          empShares !== null ||
+          empLots !== null ||
+          empPctOfTotal !== null
+        ) {
+          foundResult = {
+            empFound: true,
+            empSubX,
+            empShares,
+            empLots,
+            empPctOfTotal
+          };
+          return;
+        }
+      }
+    }
 
-      foundResult = {
-        empFound: true,
-        empSubX,
-        empShares,
-        empLots,
-        empPctOfTotal
-      };
-      return;
+    // 3. 2-column vertical key-value table inside an EMP card/section
+    const captionText = $table.find("caption").text().trim();
+    const firstRowCells = $(allRows[0]).find("th, td").toArray();
+    const firstRowSingleHeader =
+      firstRowCells.length === 1 ? extractCellTextWithoutGmp($, firstRowCells[0]) : "";
+    const tableContextText = [captionText, firstRowSingleHeader, getPrecedingTableContextText($, $table)]
+      .filter(Boolean)
+      .join(" ");
+    if (isEmpCategoryLabel(tableContextText)) {
+      const kvPairs: EmpKvPair[] = [];
+      for (const rowEl of allRows) {
+        const cells = $(rowEl).find("th, td").toArray();
+        if (cells.length !== 2) continue;
+        const label = extractCellTextWithoutGmp($, cells[0]);
+        const value = extractCellTextWithoutGmp($, cells[1]);
+        if (label && value) {
+          kvPairs.push({ label, value });
+        }
+      }
+      if (kvPairs.length > 0) {
+        const kvText = kvPairs.map((p) => `${p.label}: ${p.value}`).join("\n");
+        const parsedKv = extractEmpFromKvAndText(kvPairs, kvText);
+        if (parsedKv) {
+          foundResult = parsedKv;
+        }
+      }
+    }
+  });
+
+  if (foundResult) return foundResult;
+
+  // 4. "EMP" Card / div / flex / list block fallback
+  const titleSelector =
+    "h1, h2, h3, h4, h5, h6, strong, b, span, p, div, th, .card-header, .card-title, .badge";
+  $(titleSelector).each((_, el) => {
+    if (foundResult) return;
+    const $el = $(el);
+    if ($el.children("table, ul, ol").length > 0) return;
+
+    const titleText = extractCellTextWithoutGmp($, el);
+    if (!titleText || titleText.length > 50 || !isEmpCategoryLabel(titleText)) return;
+
+    // Walk up 0..4 ancestor containers to locate the enclosing EMP card
+    let $current = $el;
+    for (let depth = 0; depth <= 4; depth += 1) {
+      if (depth > 0) {
+        const $parent = $current.parent();
+        if ($parent.length === 0) break;
+        const tagName = (($parent.get(0) as { tagName?: string } | undefined)?.tagName ?? "").toLowerCase();
+        if (tagName === "body" || tagName === "html") break;
+        $current = $parent;
+      }
+
+      const $clone = $current.clone();
+      $clone.find("small").each((_, sEl) => {
+        const t = $(sEl).text();
+        if (/\bgmp\b/i.test(t) || /grey\s*market|gray\s*market/i.test(t)) {
+          $(sEl).remove();
+        }
+      });
+      $clone.find("br, li, p, div, tr, dt, dd").after("\n");
+      const rawCardText = stripGmpText(
+        $clone.text().replace(/\u00a0/g, " ").replace(/[ \t]+/g, " ").trim()
+      );
+      if (!rawCardText || rawCardText.length > 600) {
+        if (rawCardText.length > 600) break;
+        continue;
+      }
+      if (OTHER_CATEGORY_LABEL_REGEX.test(rawCardText)) {
+        break;
+      }
+      if (!/\b(?:\d+(?:\.\d+)?\s*(?:x|times)|shares?|lots?)\b/i.test(rawCardText)) {
+        continue;
+      }
+
+      const pairs: EmpKvPair[] = [];
+      $current.find("li, tr, div, p").each((_, rowEl) => {
+        const $row = $(rowEl);
+        if ($row.find("li, tr, div, p").length > 2) return;
+        const directChildren = $row.children().toArray();
+        if (directChildren.length === 2) {
+          const left = extractCellTextWithoutGmp($, directChildren[0]);
+          const right = extractCellTextWithoutGmp($, directChildren[1]);
+          if (left && right) {
+            if (/^\d/.test(left) && !/^\d/.test(right)) {
+              pairs.push({ label: right, value: left });
+            } else {
+              pairs.push({ label: left, value: right });
+            }
+            return;
+          }
+        }
+        const rowText = extractCellTextWithoutGmp($, rowEl);
+        const colonIdx = rowText.indexOf(":");
+        if (colonIdx > 0 && colonIdx < rowText.length - 1) {
+          pairs.push({
+            label: rowText.slice(0, colonIdx).trim(),
+            value: rowText.slice(colonIdx + 1).trim()
+          });
+        }
+      });
+      $current.find("dt").each((_, dtEl) => {
+        const $dd = $(dtEl).next("dd");
+        if ($dd.length > 0) {
+          const label = extractCellTextWithoutGmp($, dtEl);
+          const value = extractCellTextWithoutGmp($, $dd.get(0));
+          if (label && value) {
+            pairs.push({ label, value });
+          }
+        }
+      });
+
+      const parsedCard = extractEmpFromKvAndText(pairs, rawCardText);
+      if (parsedCard) {
+        foundResult = parsedCard;
+        return;
+      }
     }
   });
 

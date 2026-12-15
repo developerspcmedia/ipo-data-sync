@@ -76,6 +76,7 @@ export const RawSubscriptionRecordSchema = z.object({
   empShares: z.number().finite().nonnegative().nullable().optional(),
   empLots: z.number().finite().nonnegative().nullable().optional(),
   empPctOfTotal: z.number().finite().nonnegative().nullable().optional(),
+  empNotFound: z.boolean().optional(),
   totalSubX: z.number().finite().optional(),
   qibBid: z.number().finite().nonnegative().optional(),
   niiBid: z.number().finite().nonnegative().optional(),

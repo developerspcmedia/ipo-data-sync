@@ -859,4 +859,292 @@ describe("EMP subscription and Anchor Investor parsing + sync gates", () => {
     expect(hashWithEmp).not.toBe(hashBefore);
     expect(hashWithAnchors).not.toBe(hashBefore);
   });
+
+  it("includes anchorInvestors, anchorCount, anchorTotalCr (and EMP fields) in final_selection and preserves fetch-once", async () => {
+    const atomberg = makeItem({
+      id: "atomberg-technologies-mainboard",
+      companyName: "Atomberg Technologies Limited",
+      status: "UPCOMING",
+      openDate: "16 Dec 2026",
+      closeDate: "18 Dec 2026",
+      allotmentDate: "19 Dec 2026",
+      listingDate: "22 Dec 2026",
+      investorgainId: "2201"
+    });
+    const store = createMemoryStore({
+      version: 1,
+      updatedAt: "PREV_TS",
+      lastSuccessAt: new Date(DEC_14_2026_NOON_IST - 600_000).toISOString(),
+      sourcesOk: ["investorgain_catalog"],
+      sourcesFailed: [],
+      ipos: [atomberg]
+    });
+
+    // Report 333 lists Atomberg with "-" in subscription cells (upcoming), plus its detail link
+    const report333UpcomingHtml = `
+      <table>
+        <thead>
+          <tr><th>Name</th><th>Total</th><th>QIB</th><th>SHNI</th><th>BHNI</th><th>NII</th><th>RII</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td data-label="Name">
+              <a href="/subscription/atomberg-technologies-ipo/2201/">Atomberg Technologies Limited</a>
+              <span class="badge">IPO</span>
+            </td>
+            <td data-label="Total">-</td>
+            <td data-label="QIB">-</td>
+            <td data-label="SHNI">-</td>
+            <td data-label="BHNI">-</td>
+            <td data-label="NII">-</td>
+            <td data-label="RII">-</td>
+          </tr>
+        </tbody>
+      </table>
+    `;
+
+    let detailFetches = 0;
+    const logsRun1: string[] = [];
+    const client = new PoliteHttpClient({ minHostDelayMs: 0, log: () => {} });
+    vi.spyOn(client, "fetchText").mockImplementation(async (url: string) => {
+      if (url.includes("/report/ipo-subscription-live/333/")) {
+        return { ok: true, status: 200, contentType: "text/html", body: report333UpcomingHtml, attempts: 1 };
+      }
+      if (url.includes("/subscription/atomberg-technologies-ipo/2201/")) {
+        detailFetches += 1;
+        return { ok: true, status: 200, contentType: "text/html", body: SAMPLE_DETAIL_WITH_EMP_AND_ANCHORS, attempts: 1 };
+      }
+      return { ok: false, status: 404, contentType: "text/plain", body: "", attempts: 1, error: "HTTP 404" };
+    });
+    const gemini = new GeminiFallbackExtractor();
+
+    await runSyncPipeline({
+      store,
+      runMode: "subscription",
+      nowMs: DEC_14_2026_NOON_IST,
+      log: (line) => logsRun1.push(line),
+      fetchSources: (phases, context) =>
+        fetchAllEnabledSources(
+          client,
+          gemini,
+          phases,
+          DEC_14_2026_NOON_IST,
+          (line) => logsRun1.push(line),
+          context?.liveNseSymbols ?? [],
+          context?.rememberedSmeSeries ?? null,
+          context?.dailySubTargets ?? [],
+          context?.existingItems ?? []
+        )
+    });
+
+    expect(detailFetches).toBe(1);
+    const saved = store.savedBundle!.ipos.find((i) => i.id === "atomberg-technologies-mainboard")!;
+    expect(saved.anchorCount).toBe(2);
+    expect(saved.anchorTotalCr).toBe(81);
+    expect(saved.anchorInvestors).toHaveLength(2);
+    expect(saved.empSubX).toBe(6.19);
+
+    const finalSelectionEvent = parseJsonLogs(logsRun1).find((e) => e.event === "final_selection");
+    const loggedItems = (finalSelectionEvent?.items ?? []) as Array<Record<string, unknown>>;
+    const loggedAtomberg = loggedItems.find((i) => i.id === "atomberg-technologies-mainboard")!;
+    expect(loggedAtomberg.anchorCount).toBe(2);
+    expect(loggedAtomberg.anchorTotalCr).toBe(81);
+    expect(loggedAtomberg.anchorInvestors).toEqual(saved.anchorInvestors);
+    expect(loggedAtomberg.empSubX).toBe(6.19);
+    expect(loggedAtomberg.empShares).toBe(619000);
+    expect(loggedAtomberg.empLots).toBe(6190);
+
+    // Second run: anchorInvestors & empSubX are already populated -> never re-fetch detail page
+    const logsRun2: string[] = [];
+    await runSyncPipeline({
+      store,
+      runMode: "subscription",
+      nowMs: DEC_14_2026_NOON_IST + 600_000,
+      log: (line) => logsRun2.push(line),
+      fetchSources: (phases, context) =>
+        fetchAllEnabledSources(
+          client,
+          gemini,
+          phases,
+          DEC_14_2026_NOON_IST + 600_000,
+          (line) => logsRun2.push(line),
+          context?.liveNseSymbols ?? [],
+          context?.rememberedSmeSeries ?? null,
+          context?.dailySubTargets ?? [],
+          context?.existingItems ?? []
+        )
+    });
+    expect(detailFetches).toBe(1);
+  });
+
+  it("parses EMP card layout (6.19x, shares, lots) and logs empNotFound when EMP card is missing", async () => {
+    const empCardHtml = `
+      <div class="row">
+        <div class="card">
+          <div class="card-header">QIB</div>
+          <div class="card-body">
+            <div><span>Multiple:</span><span>12.40x</span></div>
+            <div><span>Shares:</span><span>1,24,00,000</span></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">EMP</div>
+          <div class="card-body">
+            <div><span>Sub:</span><span>6.19x</span></div>
+            <div><span>Shares:</span><span>6,19,000</span></div>
+            <div><span>Lots:</span><span>6,190</span></div>
+          </div>
+        </div>
+      </div>
+    `;
+    const parsedCard = parseInvestorGainDetailEmpHtml(empCardHtml);
+    expect(parsedCard).toEqual({
+      empFound: true,
+      empSubX: 6.19,
+      empShares: 619000,
+      empLots: 6190,
+      empPctOfTotal: null
+    });
+
+    // Sync integration: one active item with EMP card, one active item missing EMP card
+    const encubeActive = makeItem({
+      id: "encube-active-mainboard",
+      companyName: "Encube Active Limited",
+      status: "LIVE",
+      investorgainId: "2301",
+      subscriptionPagePath: "/subscription/encube-active-ipo/2301/"
+    });
+    const noEmpActive = makeItem({
+      id: "no-emp-active-mainboard",
+      companyName: "No Emp Active Limited",
+      status: "LIVE",
+      investorgainId: "2302",
+      subscriptionPagePath: "/subscription/no-emp-active-ipo/2302/"
+    });
+    const store = createMemoryStore({
+      version: 1,
+      updatedAt: "PREV_TS",
+      lastSuccessAt: new Date(DEC_14_2026_NOON_IST - 600_000).toISOString(),
+      sourcesOk: ["investorgain_catalog"],
+      sourcesFailed: [],
+      ipos: [encubeActive, noEmpActive]
+    });
+
+    const logs: string[] = [];
+    const client = new PoliteHttpClient({ minHostDelayMs: 0, log: () => {} });
+    vi.spyOn(client, "fetchText").mockImplementation(async (url: string) => {
+      if (url.includes("/subscription/encube-active-ipo/2301/")) {
+        return { ok: true, status: 200, contentType: "text/html", body: empCardHtml, attempts: 1 };
+      }
+      if (url.includes("/subscription/no-emp-active-ipo/2302/")) {
+        return { ok: true, status: 200, contentType: "text/html", body: SAMPLE_DETAIL_WITHOUT_EMP_OR_ANCHORS, attempts: 1 };
+      }
+      return { ok: false, status: 404, contentType: "text/plain", body: "", attempts: 1, error: "HTTP 404" };
+    });
+    const gemini = new GeminiFallbackExtractor();
+
+    await runSyncPipeline({
+      store,
+      runMode: "subscription",
+      nowMs: DEC_14_2026_NOON_IST,
+      log: (line) => logs.push(line),
+      fetchSources: (phases, context) =>
+        fetchAllEnabledSources(
+          client,
+          gemini,
+          phases,
+          DEC_14_2026_NOON_IST,
+          (line) => logs.push(line),
+          context?.liveNseSymbols ?? [],
+          context?.rememberedSmeSeries ?? null,
+          context?.dailySubTargets ?? [],
+          context?.existingItems ?? []
+        )
+    });
+
+    const savedEncube = store.savedBundle!.ipos.find((i) => i.id === "encube-active-mainboard")!;
+    expect(savedEncube.empSubX).toBe(6.19);
+    expect(savedEncube.empShares).toBe(619000);
+    expect(savedEncube.empLots).toBe(6190);
+
+    const savedNoEmp = store.savedBundle!.ipos.find((i) => i.id === "no-emp-active-mainboard")!;
+    expect(savedNoEmp.empSubX).toBeNull();
+    expect(savedNoEmp.empShares).toBeNull();
+    expect(savedNoEmp.empLots).toBeNull();
+    expect(savedNoEmp.empPctOfTotal).toBeNull();
+
+    const events = parseJsonLogs(logs);
+    expect(events.find((e) => e.event === "empFetched")).toEqual({
+      event: "empFetched",
+      count: 1,
+      ids: ["encube-active-mainboard"]
+    });
+    expect(events.filter((e) => e.event === "empNotFound")).toEqual([
+      { event: "empNotFound", id: "no-emp-active-mainboard" }
+    ]);
+  });
+
+  it("removes nse_subscription, nse_bid_details, and other subscription sources from listed items", async () => {
+    const listedWithSubSources = makeItem({
+      id: "listed-clean-sources-mainboard",
+      companyName: "Listed Clean Sources Limited",
+      status: "LISTED",
+      openDate: "6 Dec 2026",
+      closeDate: "8 Dec 2026",
+      allotmentDate: "9 Dec 2026",
+      listingDate: "10 Dec 2026",
+      listingPrice: 145,
+      sources: [
+        "investorgain_catalog",
+        "investorgain_subscription",
+        "investorgain_daily",
+        "ipowatch_listed",
+        "nse_current",
+        "nse_subscription",
+        "nse_bid_details"
+      ]
+    });
+    const store = createMemoryStore({
+      version: 1,
+      updatedAt: "PREV_TS",
+      lastSuccessAt: new Date(DEC_14_2026_NOON_IST - 600_000).toISOString(),
+      sourcesOk: ["investorgain_catalog"],
+      sourcesFailed: [],
+      ipos: [listedWithSubSources]
+    });
+
+    await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs: DEC_14_2026_NOON_IST,
+      log: () => {},
+      fetchSources: async () => [
+        {
+          sourceName: "ipowatch_listed",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Listed Clean Sources Limited",
+              boardType: "MAINBOARD",
+              boardTypeConfidence: "weak_hint",
+              source: "ipowatch_listed",
+              listingDate: "10 Dec 2026",
+              priceHigh: 110,
+              listingPrice: 145
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    const saved = store.savedBundle!.ipos.find((i) => i.id === "listed-clean-sources-mainboard")!;
+    expect(isListedLiteItemShape(saved)).toBe(true);
+    expect(saved.sources).toEqual(["investorgain_catalog", "ipowatch_listed", "nse_current"]);
+    expect(saved.sources).not.toContain("nse_subscription");
+    expect(saved.sources).not.toContain("nse_bid_details");
+    expect(saved.sources).not.toContain("investorgain_subscription");
+    expect(saved.sources).not.toContain("investorgain_daily");
+  });
 });

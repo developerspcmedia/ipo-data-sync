@@ -554,10 +554,26 @@ export function isItemEffectivelyListed(
 }
 
 /**
+ * Returns true for subscription-only sources that must be excluded from listed items' sources.
+ */
+export function isSubscriptionOnlySource(sourceName: string): boolean {
+  const base = sanitizeSourceName(sourceName).split(":")[0].trim().toLowerCase();
+  if (!base) return false;
+  return (
+    base === "nse_subscription" ||
+    base === "nse_bid_details" ||
+    base === "investorgain_subscription" ||
+    base === "investorgain_daily" ||
+    base.endsWith("_subscription")
+  );
+}
+
+/**
  * Converts a listed IPO into the minimal lite record containing ONLY:
  * id, companyName, boardType, status ("LISTED"), listingDate, priceHigh, listingPrice (when positive), sources.
  * Drops all priceLow, issueSizeCr, lotSize, dates (open/close/allotment), subscription,
- * businessOverview, objectsOfIssue, documents, registrar, priceBandIncomplete, and lastReal fields.
+ * businessOverview, objectsOfIssue, documents, registrar, priceBandIncomplete, and lastReal fields,
+ * and strips subscription-only sources (e.g. nse_subscription, nse_bid_details, investorgain_subscription).
  */
 export function toListedLiteItem(
   item: IpoBundleItem,
@@ -586,7 +602,11 @@ export function toListedLiteItem(
       ? item.listingPrice
       : undefined;
   const sources = Array.from(
-    new Set((item.sources ?? []).map(sanitizeSourceName).filter(Boolean))
+    new Set(
+      (item.sources ?? [])
+        .map(sanitizeSourceName)
+        .filter((s) => Boolean(s) && !isSubscriptionOnlySource(s))
+    )
   ).sort();
 
   const lite: ListedLiteIpoItem = {
@@ -2098,7 +2118,8 @@ function mergeSubscriptionsIntoItem(
   nseIgnored?: SubscriptionNseIgnoredNotice[],
   freezeDeferred?: SubscriptionFreezeDeferredNotice[],
   empFetchedIds?: Set<string>,
-  anchorFetchedIds?: Set<string>
+  anchorFetchedIds?: Set<string>,
+  empNotFoundIds?: Set<string>
 ): IpoBundleItem {
   if (isItemEffectivelyListed(rawItem, nowMs)) {
     return rawItem;
@@ -2163,6 +2184,8 @@ function mergeSubscriptionsIntoItem(
         nextEmpLots = toNullableNonNegativeFiniteNumber(empRec.empLots);
         nextEmpPctOfTotal = toNullableNonNegativeFiniteNumber(empRec.empPctOfTotal);
         empNewlyFetched = true;
+      } else if (subRecords.some((r) => r.empNotFound === true)) {
+        empNotFoundIds?.add(base.id);
       }
     }
 
@@ -4432,6 +4455,7 @@ export function patchCatalogWithIncrementalUpdates(
   droppedNonIpo: DroppedNonIpoNotice[];
   empFetchedIds: string[];
   anchorFetchedIds: string[];
+  empNotFoundIds: string[];
   subscriptionRowsMatched: number;
   duplicatesMerged: number;
 } {
@@ -4503,6 +4527,7 @@ export function patchCatalogWithIncrementalUpdates(
   let carriedOverUnchangedCount = 0;
   const empFetchedIdsSet = new Set<string>();
   const anchorFetchedIdsSet = new Set<string>();
+  const empNotFoundIdsSet = new Set<string>();
 
   const resultItems: IpoBundleItem[] = workingList.map((original, idx) => {
     if (isItemEffectivelyListed(original, nowMs)) {
@@ -4534,7 +4559,8 @@ export function patchCatalogWithIncrementalUpdates(
         subscriptionNseIgnored,
         subscriptionFreezeDeferred,
         empFetchedIdsSet,
-        anchorFetchedIdsSet
+        anchorFetchedIdsSet,
+        empNotFoundIdsSet
       );
     }
 
@@ -4616,6 +4642,7 @@ export function patchCatalogWithIncrementalUpdates(
     droppedNonIpo: [],
     empFetchedIds: Array.from(empFetchedIdsSet),
     anchorFetchedIds: Array.from(anchorFetchedIdsSet),
+    empNotFoundIds: Array.from(empNotFoundIdsSet),
     subscriptionRowsMatched,
     duplicatesMerged
   };
@@ -4865,6 +4892,7 @@ export function mergeIpoCatalogWithStats(
   droppedNonIpo: DroppedNonIpoNotice[];
   empFetchedIds: string[];
   anchorFetchedIds: string[];
+  empNotFoundIds: string[];
   subscriptionRowsMatched: number;
   duplicatesMerged: number;
 } {
@@ -5994,6 +6022,7 @@ export function mergeIpoCatalogWithStats(
   // Apply subscription records with InvestorGain-only headlines, NSE informational snapshot & post-close freezing
   const empFetchedIdsSet = new Set<string>();
   const anchorFetchedIdsSet = new Set<string>();
+  const empNotFoundIdsSet = new Set<string>();
   const withSubscriptions = dedupedCandidates.map((item, idx) => {
     if (isItemEffectivelyListed(item, nowMs)) {
       return item;
@@ -6011,7 +6040,8 @@ export function mergeIpoCatalogWithStats(
       subscriptionNseIgnored,
       subscriptionFreezeDeferred,
       empFetchedIdsSet,
-      anchorFetchedIdsSet
+      anchorFetchedIdsSet,
+      empNotFoundIdsSet
     );
   });
 
@@ -6112,6 +6142,7 @@ export function mergeIpoCatalogWithStats(
     droppedNonIpo: selection.droppedNonIpo,
     empFetchedIds: Array.from(empFetchedIdsSet),
     anchorFetchedIds: Array.from(anchorFetchedIdsSet),
+    empNotFoundIds: Array.from(empNotFoundIdsSet),
     subscriptionRowsMatched,
     duplicatesMerged
   };

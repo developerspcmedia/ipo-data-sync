@@ -329,6 +329,8 @@ export interface RawSubscriptionRecord {
   empShares?: number | null;
   empLots?: number | null;
   empPctOfTotal?: number | null;
+  /** True when InvestorGain detail page was fetched for EMP and no EMP row/card was found. */
+  empNotFound?: boolean;
   totalSubX?: number;
   qibBid?: number;
   niiBid?: number;
@@ -516,6 +518,7 @@ export interface SubscriptionDebugRow {
   normalizedKey: string;
   boardType: BoardType;
   investorgainId?: string;
+  subscriptionPagePath?: string;
   rawCells: string[];
   parsed: {
     totalSubX?: number;

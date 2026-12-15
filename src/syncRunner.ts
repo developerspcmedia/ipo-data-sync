@@ -24,6 +24,7 @@ import {
   isIpoClosedBeforeTodayIst,
   isItemEffectivelyListed,
   isListedLiteItemShape,
+  isSubscriptionOnlySource,
   MAX_BUNDLE_BYTES,
   mergeIpoCatalogWithStats,
   parseMaxIposActive,
@@ -438,8 +439,11 @@ export async function runSyncPipeline(
   // Outside subscription hours when catalog is fresh: nothing to fetch,
   // EXCEPT if existing stored items carried legacy GMP fields, junk, duplicates, or non-lite listed items, persist the cleaned bundle.
   if (!phases.runCatalog && !phases.runSubscription) {
-    const hasNonLiteListed = baseList.some(
-      (item) => isItemEffectivelyListed(item, nowMs) && !isListedLiteItemShape(item)
+    const hasNonLiteListed = rawBaseList.some(
+      (item) =>
+        isItemEffectivelyListed(item, nowMs) &&
+        (!isListedLiteItemShape(item) ||
+          (item.sources ?? []).some((s) => isSubscriptionOnlySource(s)))
     );
     const hasRestorablePriceBand = baseList.some((item) => {
       if (isItemEffectivelyListed(item, nowMs)) return false;
@@ -966,11 +970,19 @@ export async function runSyncPipeline(
           nowMs - item.lastSeenAtMs >= LAST_SEEN_REFRESH_INTERVAL_MS)
     );
 
+  const rawHasNonLiteListed = rawBaseList.some(
+    (item) =>
+      isItemEffectivelyListed(item, nowMs) &&
+      (!isListedLiteItemShape(item) ||
+        (item.sources ?? []).some((s) => isSubscriptionOnlySource(s)))
+  );
+
   // 1. WRITE THE BUNDLE FIRST: write ipo_live_bundle/current as soon as catalog + subscription merge
   // completes, BEFORE any prospectus or Gemini step, so prospectus failures/timeouts never block it.
   const shouldSkipFirstWrite = Boolean(
     existingBundle &&
       !existingHadLegacyGmpFields &&
+      !rawHasNonLiteListed &&
       totalJunkPurged === 0 &&
       totalDuplicatesMerged === 0 &&
       prevHash === firstHash &&
@@ -1373,6 +1385,18 @@ export async function runSyncPipeline(
     })
   );
 
+  const empNotFoundIds = Array.from(new Set(mergeResult.empNotFoundIds)).filter((id) =>
+    activeFinalIdSet.has(id)
+  );
+  for (const id of empNotFoundIds) {
+    log(
+      JSON.stringify({
+        event: "empNotFound",
+        id
+      })
+    );
+  }
+
   // Log subscriptionFreezeDeferred for each item whose freeze was deferred (id + reason)
   const deferredById = new Map<string, string>();
   for (const notice of mergeResult.subscriptionFreezeDeferred) {
@@ -1559,6 +1583,13 @@ export async function runSyncPipeline(
               bNiiSubX: item.bNiiSubX,
               niiSubX: item.niiSubX,
               retailSubX: item.retailSubX,
+              empSubX: item.empSubX ?? null,
+              empShares: item.empShares ?? null,
+              empLots: item.empLots ?? null,
+              empPctOfTotal: item.empPctOfTotal ?? null,
+              anchorInvestors: item.anchorInvestors ?? [],
+              anchorCount: item.anchorCount ?? (item.anchorInvestors?.length ?? 0),
+              anchorTotalCr: item.anchorTotalCr ?? 0,
               subUpdatedAtMs: item.subUpdatedAtMs,
               subscriptionSource: item.subscriptionSource ?? null,
               subscriptionScope: item.subscriptionScope ?? null,

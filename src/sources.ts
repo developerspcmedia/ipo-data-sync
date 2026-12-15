@@ -794,9 +794,10 @@ export async function fetchInvestorGainDailySubscriptionsForIpos(
 
       const hasDaily = wantDaily && detail.dailySubscriptions.length > 0;
       const hasEmp = wantEmp && detail.empFound;
+      const empNotFound = wantEmp && !detail.empFound;
       const hasAnchorRows = wantAnchor && detail.anchorInvestors.length > 0;
 
-      if (!hasDaily && !hasEmp && !wantAnchor) {
+      if (!hasDaily && !hasEmp && !wantAnchor && !empNotFound) {
         continue;
       }
 
@@ -821,6 +822,7 @@ export async function fetchInvestorGainDailySubscriptionsForIpos(
               empPctOfTotal: detail.empPctOfTotal
             }
           : {}),
+        ...(empNotFound ? { empNotFound: true } : {}),
         ...(wantAnchor ? { anchorInvestors: detail.anchorInvestors } : {})
       });
     } catch {
@@ -1035,7 +1037,9 @@ export async function fetchAllEnabledSources(
 
     if (phases.runSubscription) {
       for (const r of results) {
-        if (!r.ok || r.sourceName !== "investorgain_subscription") continue;
+        if (r.sourceName !== "investorgain_subscription" || (!r.ok && !r.subscriptionDebug)) {
+          continue;
+        }
         for (const sub of r.subscriptionRecords) {
           const safePath = extractInvestorGainSubscriptionPathFromHref(sub.subscriptionPagePath);
           if (!safePath) continue;
@@ -1087,6 +1091,63 @@ export async function fetchAllEnabledSources(
               ...(sub.investorgainId ? { investorgainId: sub.investorgainId } : {}),
               subscriptionPagePath: safePath,
               needDaily: Boolean(prev?.needDaily) || needDaily,
+              needEmp: true,
+              needAnchor: true
+            });
+          }
+        }
+
+        // Also inspect report 333 debug rows so UPCOMING / pre-open IPOs whose subscription cells
+        // are "-" still get their detail page fetched for anchor investors and EMP.
+        for (const row of r.subscriptionDebug?.rows ?? []) {
+          const safePath = extractInvestorGainSubscriptionPathFromHref(row.subscriptionPagePath);
+          if (!safePath || targetsByPath.has(safePath)) continue;
+          const check = inspectTarget(row);
+          if (check.listed) continue;
+
+          if (check.existing) {
+            const needs = computeDetailFetchNeeds(
+              check.existing,
+              nowMs,
+              phases.runSubscription
+            );
+            if (!needs.needDaily && !needs.needEmp && !needs.needAnchor) {
+              continue;
+            }
+            targetsByPath.set(safePath, {
+              companyName: row.companyName,
+              boardType: row.boardType,
+              ...(check.existing.smeExchange ? { smeExchange: check.existing.smeExchange } : {}),
+              ...(row.investorgainId ? { investorgainId: row.investorgainId } : {}),
+              subscriptionPagePath: safePath,
+              needDaily: needs.needDaily,
+              needEmp: needs.needEmp,
+              needAnchor: needs.needAnchor
+            });
+          } else {
+            const matchedIpo = check.matchedIpos[0];
+            const inferredStatus = matchedIpo
+              ? computeIpoStatus(
+                  {
+                    openDate: matchedIpo.openDate ?? "",
+                    closeDate: matchedIpo.closeDate ?? "",
+                    listingDate: matchedIpo.listingDate ?? ""
+                  },
+                  nowMs,
+                  matchedIpo.statusHint
+                )
+              : undefined;
+            const needDaily =
+              phases.runSubscription &&
+              inferredStatus !== "UPCOMING" &&
+              inferredStatus !== "PRE_APPLY";
+            targetsByPath.set(safePath, {
+              companyName: row.companyName,
+              boardType: row.boardType,
+              ...(matchedIpo?.smeExchange ? { smeExchange: matchedIpo.smeExchange } : {}),
+              ...(row.investorgainId ? { investorgainId: row.investorgainId } : {}),
+              subscriptionPagePath: safePath,
+              needDaily,
               needEmp: true,
               needAnchor: true
             });

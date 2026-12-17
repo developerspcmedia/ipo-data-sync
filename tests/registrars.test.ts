@@ -67,9 +67,9 @@ describe("Registrar map, detectRegistrar, and registrarFromUrl", () => {
       ["Link Intime (MUFG)", "https://in.mpms.mufg.com/Initial_Offer/public-issues.html"],
       ["KFin Technologies", "https://ipostatus.kfintech.com/"],
       ["Bigshare Services", "https://www.bigshareonline.com/ipo_Allotment.html"],
-      ["Skyline Financial", "https://www.skylinerta.com/ipo.php"],
+      ["Skyline Financial Services Private Limited", "https://www.skylinerta.com/ipo.php"],
       ["Maashitla Securities", "https://maashitla.com/allotment-status/public-issues"],
-      ["Cameo Corporate", "https://ipo.cameoindia.com/"],
+      ["Cameo Corporate Services Limited", "https://ipo.cameoindia.com/"],
       ["Purva Sharegistry", "https://www.purvashare.com/investor-service/ipo-query"],
       ["MAS Services", "https://www.masserv.com/ipoallotment.asp"],
       [
@@ -133,11 +133,15 @@ describe("Registrar map, detectRegistrar, and registrarFromUrl", () => {
     expect(registrarFromUrl("https://www.bigshareonline.com/ipo_Allotment.html")?.name).toBe(
       "Bigshare Services"
     );
-    expect(registrarFromUrl("https://www.skylinerta.com/ipo.php")?.name).toBe("Skyline Financial");
+    expect(registrarFromUrl("https://www.skylinerta.com/ipo.php")?.name).toBe(
+      "Skyline Financial Services Private Limited"
+    );
     expect(registrarFromUrl("https://maashitla.com/allotment-status/public-issues")?.name).toBe(
       "Maashitla Securities"
     );
-    expect(registrarFromUrl("https://ipo.cameoindia.com/")?.name).toBe("Cameo Corporate");
+    expect(registrarFromUrl("https://ipo.cameoindia.com/")?.name).toBe(
+      "Cameo Corporate Services Limited"
+    );
     expect(registrarFromUrl("https://www.purvashare.com/investor-service/ipo-query")?.name).toBe(
       "Purva Sharegistry"
     );
@@ -155,6 +159,30 @@ describe("Registrar map, detectRegistrar, and registrarFromUrl", () => {
     expect(registrarFromUrl("https://www.investorgain.com/ipo/acme/")).toBeNull();
     expect(registrarFromUrl("https://ipowatch.in/acme-ipo/")).toBeNull();
     expect(registrarFromUrl("not-a-url")).toBeNull();
+  });
+
+  it("detectRegistrar resolves Cameo and Skyline names and all required aliases", () => {
+    for (const cameoText of [
+      "Cameo Corporate Services Limited",
+      "Cameo Corporate Services",
+      "Cameo Corporate",
+      "Registrar: Cameo Corporate Services Ltd"
+    ]) {
+      const resolved = detectRegistrar(cameoText);
+      expect(resolved?.name).toBe("Cameo Corporate Services Limited");
+      expect(resolved?.portalUrl).toBe("https://ipo.cameoindia.com/");
+    }
+
+    for (const skylineText of [
+      "Skyline Financial Services Private Limited",
+      "Skyline Financial Services",
+      "Skyline Financial Services Pvt. Ltd.",
+      "Registrar: Skyline Financial Services Pvt. Ltd."
+    ]) {
+      const resolved = detectRegistrar(skylineText);
+      expect(resolved?.name).toBe("Skyline Financial Services Private Limited");
+      expect(resolved?.portalUrl).toBe("https://www.skylinerta.com/ipo.php");
+    }
   });
 
   it("isBlockedRegistrarUrl blocks chittorgarh.com, investorgain.com, and ipowatch.in", () => {
@@ -296,7 +324,7 @@ describe("Registrar merge, ipo_overrides precedence, blocked URLs, and registrar
         normalizedKey: "acme solar",
         companyName: "Acme Solar Ltd",
         published: true,
-        registrarName: "Cameo Corporate",
+        registrarName: "Cameo Corporate Services Limited",
         registrarUrl: "https://ipo.cameoindia.com/"
       },
       {
@@ -367,7 +395,7 @@ describe("Registrar merge, ipo_overrides precedence, blocked URLs, and registrar
     expect(summary.wroteBundle).toBe(true);
     const written = store.bundle?.ipos ?? [];
     const acme = written.find((i) => i.companyName === "Acme Solar Ltd")!;
-    expect(acme.registrarName).toBe("Cameo Corporate");
+    expect(acme.registrarName).toBe("Cameo Corporate Services Limited");
     expect(acme.registrarUrl).toBe("https://ipo.cameoindia.com/");
 
     const beta = written.find((i) => i.companyName === "Beta Tech Ltd")!;
@@ -606,9 +634,9 @@ describe("registrars/overrides.json file overrides", () => {
       "Link Intime (MUFG)",
       "KFin Technologies",
       "Bigshare Services",
-      "Skyline Financial",
+      "Skyline Financial Services Private Limited",
       "Maashitla Securities",
-      "Cameo Corporate",
+      "Cameo Corporate Services Limited",
       "Purva Sharegistry",
       "MAS Services",
       "Integrated Registry Management Services"
@@ -618,6 +646,59 @@ describe("registrars/overrides.json file overrides", () => {
     );
     expect(registrarByName("Unknown Registrar")).toBeNull();
     expect(registrarByName("toString")).toBeNull();
+  });
+
+  it("resolves Alps Digital Devices to Cameo and Ecofuel Systems India to Skyline via registrars/overrides.json", async () => {
+    const store = new InMemoryOverrideStore();
+    const summary = await runSyncPipeline({
+      store,
+      runMode: "catalog",
+      nowMs: NOW_MS,
+      log: () => {},
+      fetchSources: async () => [
+        {
+          sourceName: "nse_current",
+          kind: "catalog",
+          ok: true,
+          ipoRecords: [
+            {
+              companyName: "Alps Digital Devices Limited",
+              boardType: "SME",
+              source: "nse_current",
+              isAuthoritative: true,
+              openDate: "25 Nov 2026",
+              closeDate: "27 Nov 2026",
+              priceLow: 100,
+              priceHigh: 110,
+              lotSize: 1000
+            },
+            {
+              companyName: "Ecofuel Systems India Limited",
+              boardType: "SME",
+              source: "nse_current",
+              isAuthoritative: true,
+              openDate: "25 Nov 2026",
+              closeDate: "27 Nov 2026",
+              priceLow: 90,
+              priceHigh: 95,
+              lotSize: 1200
+            }
+          ],
+          subscriptionRecords: []
+        }
+      ]
+    });
+
+    expect(summary.wroteBundle).toBe(true);
+    const alps = store.bundle?.ipos.find((i) => i.companyName.startsWith("Alps Digital Devices"))!;
+    expect(alps.registrarName).toBe("Cameo Corporate Services Limited");
+    expect(alps.registrarUrl).toBe("https://ipo.cameoindia.com/");
+
+    const ecofuel = store.bundle?.ipos.find((i) =>
+      i.companyName.startsWith("Ecofuel Systems India")
+    )!;
+    expect(ecofuel.registrarName).toBe("Skyline Financial Services Private Limited");
+    expect(ecofuel.registrarUrl).toBe("https://www.skylinerta.com/ipo.php");
   });
 
   it('matches "Foodlink F&B Holdings" override to "Foodlink F&B Holdings (India) Limited", beats text detection, skips+logs unknown registrar keys, and leaves unmatched IPOs empty', async () => {

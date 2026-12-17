@@ -913,7 +913,7 @@ export function parseInvestorGainCatalogHtml(
           }
         }
 
-        if (!nameEl || (!openEl && !closeEl && !priceEl && !listingEl && !sizeEl && !lotEl)) {
+        if (!nameEl || (!openEl && !closeEl && !priceEl && !listingEl && !boaEl && !sizeEl && !lotEl)) {
           continue;
         }
 
@@ -955,7 +955,12 @@ export function parseInvestorGainCatalogHtml(
       (h) => h === "listing" || (h.includes("listing") && !h.includes("gain") && !h.includes("price"))
     );
 
-    if (colName === -1 || (colOpen === -1 && colClose === -1 && colPrice === -1)) return;
+    if (
+      colName === -1 ||
+      (colOpen === -1 && colClose === -1 && colPrice === -1 && colListing === -1 && colBoa === -1)
+    ) {
+      return;
+    }
 
     for (const rowEl of bodyRows) {
       const cells = $(rowEl).find("td").toArray();

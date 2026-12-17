@@ -730,7 +730,7 @@ export function isWithinListingPriceRefreshWindow(
  * - CLOSED if today > close and listingDate has not arrived yet
  */
 export function computeIpoStatus(
-  item: { openDate?: string; closeDate?: string; listingDate?: string },
+  item: { openDate?: string; closeDate?: string; allotmentDate?: string; listingDate?: string },
   nowMs: number = Date.now(),
   statusHint?: IpoStatus
 ): IpoStatus {
@@ -759,6 +759,8 @@ export function computeIpoStatus(
   }
 
   if (isIpoListed(item, nowMs)) return "LISTED";
+  const allotMs = parseFlexibleDateMs(item.allotmentDate, nowMs);
+  if (allotMs !== null && today >= allotMs) return "CLOSED";
   return statusHint ?? "UPCOMING";
 }
 

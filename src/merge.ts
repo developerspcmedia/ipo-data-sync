@@ -2186,7 +2186,7 @@ function mergeSubscriptionsIntoItem(
     const storedAnchors = normalizeAnchorInvestorsList(base.anchorInvestors);
     let nextAnchors = storedAnchors;
     let anchorNewlyFetched = false;
-    if (storedAnchors.length === 0) {
+    {
       let bestIncomingAnchors: AnchorInvestorEntry[] = [];
       for (const rec of subRecords) {
         if (!Array.isArray(rec.anchorInvestors)) continue;
@@ -2195,7 +2195,7 @@ function mergeSubscriptionsIntoItem(
           bestIncomingAnchors = normalized;
         }
       }
-      if (bestIncomingAnchors.length > 0) {
+      if (bestIncomingAnchors.length > storedAnchors.length) {
         nextAnchors = bestIncomingAnchors;
         anchorNewlyFetched = true;
       }
@@ -4216,7 +4216,10 @@ export function selectRelevantIpos(
 
     const openMs = parseFlexibleDateMs(rawItem.openDate, nowMs);
     const closeMs = parseFlexibleDateMs(rawItem.closeDate, nowMs);
+    const allotMs = parseFlexibleDateMs(rawItem.allotmentDate, nowMs);
     const listingMs = parseFlexibleDateMs(rawItem.listingDate, nowMs);
+    const hasAnyValidDate =
+      openMs !== null || closeMs !== null || allotMs !== null || listingMs !== null;
     const status = computeIpoStatus(rawItem, nowMs, rawItem.status);
     const item: IpoBundleItem = {
       ...rawItem,
@@ -4256,11 +4259,11 @@ export function selectRelevantIpos(
       continue;
     }
 
-    // 2. LIVE: bidding open today (requires at least openDate or closeDate)
-    if (status === "LIVE" && (openMs !== null || closeMs !== null)) {
+    // 2. LIVE: bidding open today (never dropped for missing lot/issueSize/priceBand if any valid open/close/listing date exists)
+    if (status === "LIVE" && (openMs !== null || closeMs !== null || listingMs !== null)) {
       liveBucket.push({
         item,
-        sortPrimary: closeMs ?? Number.MAX_SAFE_INTEGER,
+        sortPrimary: closeMs ?? listingMs ?? allotMs ?? Number.MAX_SAFE_INTEGER,
         sortSecondary: openMs ?? Number.MAX_SAFE_INTEGER
       });
       continue;
@@ -4282,11 +4285,12 @@ export function selectRelevantIpos(
       continue;
     }
 
-    // 3b. CLOSED allotment-phase item without open/close dates whose listingDate has not arrived yet
-    if (status === "CLOSED" && closeMs === null && openMs === null) {
+    // 3b. CLOSED allotment-phase item without closeDate (e.g. open/allotment/listing date only or carried over)
+    //     whose listingDate has not arrived yet
+    if (status === "CLOSED" && closeMs === null && (hasAnyValidDate || openMs === null)) {
       awaitingBucket.push({
         item: { ...item, status: "CLOSED" },
-        sortPrimary: listingMs ?? Number.MAX_SAFE_INTEGER,
+        sortPrimary: listingMs ?? allotMs ?? Number.MAX_SAFE_INTEGER,
         sortSecondary: Number.MAX_SAFE_INTEGER
       });
       continue;
@@ -6011,6 +6015,26 @@ export function mergeIpoCatalogWithStats(
         status: "CLOSED",
         sources: [...(existing.sources ?? [])].map(sanitizeSourceName).sort()
       });
+      const storedHistory = resolveStoredLastRealBand(carriedClosed);
+      if (
+        !isRealPriceBand(carriedClosed.priceLow, carriedClosed.priceHigh) &&
+        storedHistory.lastRealPriceLow > 0 &&
+        storedHistory.lastRealPriceHigh > storedHistory.lastRealPriceLow
+      ) {
+        const wrongBand = formatBandForLog(carriedClosed.priceLow, carriedClosed.priceHigh);
+        const restoredBand = `${storedHistory.lastRealPriceLow}-${storedHistory.lastRealPriceHigh}`;
+        carriedClosed.priceLow = storedHistory.lastRealPriceLow;
+        carriedClosed.priceHigh = storedHistory.lastRealPriceHigh;
+        carriedClosed.lastRealPriceLow = storedHistory.lastRealPriceLow;
+        carriedClosed.lastRealPriceHigh = storedHistory.lastRealPriceHigh;
+        delete carriedClosed.priceBandIncomplete;
+        bandRestoredFromHistory.push({
+          id: carriedClosed.id,
+          companyName: carriedClosed.companyName,
+          wrongBand,
+          restoredBand
+        });
+      }
       candidateItems.push(carriedClosed);
       rawAllotmentCarriedOverIds.add(carriedClosed.id);
     }

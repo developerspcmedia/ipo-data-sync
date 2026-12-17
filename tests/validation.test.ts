@@ -52,8 +52,8 @@ describe("Validation rules", () => {
     expect(res.errors.some((e) => e.includes("priceHigh"))).toBe(true);
   });
 
-  it("rejects lotSize <= 0", () => {
-    expect(validateRawIpoRecord(validIpo({ lotSize: 0 }), REF_MS).valid).toBe(false);
+  it("accepts lotSize 0 and rejects lotSize < 0", () => {
+    expect(validateRawIpoRecord(validIpo({ lotSize: 0 }), REF_MS).valid).toBe(true);
     expect(validateRawIpoRecord(validIpo({ lotSize: -10 }), REF_MS).valid).toBe(false);
   });
 

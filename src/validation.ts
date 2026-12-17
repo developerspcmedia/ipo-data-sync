@@ -138,9 +138,9 @@ export function validateRawIpoRecord(
     errors.push(`priceHigh (${r.priceHigh}) < priceLow (${r.priceLow})`);
   }
 
-  // Lot size check: whenever lotSize is supplied, it must be > 0
-  if (r.lotSize !== undefined && (!Number.isInteger(r.lotSize) || r.lotSize <= 0)) {
-    errors.push(`Invalid lotSize (must be positive integer): ${r.lotSize}`);
+  // Lot size check: allow 0 (unknown/missing) while rejecting negative or non-integer values
+  if (r.lotSize !== undefined && (!Number.isInteger(r.lotSize) || r.lotSize < 0)) {
+    errors.push(`Invalid lotSize (must be non-negative integer): ${r.lotSize}`);
   }
 
   // Issue size check

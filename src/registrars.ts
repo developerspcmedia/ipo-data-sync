@@ -25,8 +25,14 @@ export const REGISTRARS: readonly RegistrarEntry[] = [
     portalUrl: "https://www.bigshareonline.com/ipo_Allotment.html"
   },
   {
-    name: "Skyline Financial",
-    aliases: ["skyline financial", "skylinerta"],
+    name: "Skyline Financial Services Private Limited",
+    aliases: [
+      "skyline financial services private limited",
+      "skyline financial services",
+      "skyline financial services pvt. ltd.",
+      "skyline financial",
+      "skylinerta"
+    ],
     portalUrl: "https://www.skylinerta.com/ipo.php"
   },
   {
@@ -35,8 +41,13 @@ export const REGISTRARS: readonly RegistrarEntry[] = [
     portalUrl: "https://maashitla.com/allotment-status/public-issues"
   },
   {
-    name: "Cameo Corporate",
-    aliases: ["cameo corporate", "cameoindia"],
+    name: "Cameo Corporate Services Limited",
+    aliases: [
+      "cameo corporate services limited",
+      "cameo corporate services",
+      "cameo corporate",
+      "cameoindia"
+    ],
     portalUrl: "https://ipo.cameoindia.com/"
   },
   {
@@ -86,7 +97,7 @@ const COMPILED_REGISTRARS: readonly CompiledRegistrar[] = REGISTRARS.map((entry)
   entry,
   portalHost: new URL(entry.portalUrl).hostname.toLowerCase(),
   aliasRegexes: entry.aliases.map(
-    (alias) => new RegExp(`\\b${escapeRegex(alias).replace(/\s+/g, "\\s+")}\\b`, "i")
+    (alias) => new RegExp(`(?<!\\w)${escapeRegex(alias).replace(/\s+/g, "\\s+")}(?!\\w)`, "i")
   )
 }));
 

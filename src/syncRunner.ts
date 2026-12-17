@@ -12,6 +12,7 @@ import {
   applyListedLiteRecords,
   applyPriceOverridesWithStats,
   applyRegistrarOverridesWithStats,
+  areCanonicalSameCompanyWithDates,
   assertNoDuplicatesBeforeWrite,
   canonicalizeOverridesOnLoad,
   cleanAndDedupeBaseList,
@@ -28,6 +29,7 @@ import {
   isSubscriptionOnlySource,
   MAX_BUNDLE_BYTES,
   mergeIpoCatalogWithStats,
+  normalizeAnchorInvestorsList,
   parseMaxIposActive,
   parseMaxIposListed,
   patchCatalogWithIncrementalUpdates,
@@ -1362,11 +1364,30 @@ export async function runSyncPipeline(
     })
   );
 
-  // ONE anchorFetched and ONE empFetched event per run for active items populated in this run
+  // ONE anchorFetched and ONE empFetched event per run for active items whose list was written in this run
   const activeFinalIdSet = new Set(nonListedFinalized.map((item) => item.id));
-  const anchorFetchedIds = Array.from(new Set(mergeResult.anchorFetchedIds)).filter((id) =>
-    activeFinalIdSet.has(id)
-  );
+  const mergeAnchorFetchedSet = new Set(mergeResult.anchorFetchedIds);
+  const anchorFetchedIds: string[] = [];
+  for (const item of nonListedFinalized) {
+    const nextAnchors = normalizeAnchorInvestorsList(item.anchorInvestors);
+    if (nextAnchors.length === 0) continue;
+    const prev =
+      baseList.find(
+        (e) =>
+          (item.id && e.id === item.id) ||
+          (Boolean(item.investorgainId) && e.investorgainId?.trim() === item.investorgainId?.trim())
+      ) ??
+      baseList.find((e) => areSameCompany(e, item)) ??
+      baseList.find((e) => areCanonicalSameCompanyWithDates(e, item, nowMs));
+    const prevAnchors = prev ? normalizeAnchorInvestorsList(prev.anchorInvestors) : [];
+    const writtenThisRun =
+      prevAnchors.length === 0 ||
+      JSON.stringify(prevAnchors) !== JSON.stringify(nextAnchors) ||
+      mergeAnchorFetchedSet.has(item.id);
+    if (writtenThisRun) {
+      anchorFetchedIds.push(item.id);
+    }
+  }
   log(
     JSON.stringify({
       event: "anchorFetched",
@@ -1465,6 +1486,30 @@ export async function runSyncPipeline(
           event: "listingDateMissingKept",
           id: item.id,
           listingDate: item.listingDate || ""
+        })
+      );
+    }
+  }
+
+  // Log incompleteItemKept for LIVE/CLOSED IPOs kept in the bundle with missing lot, issue size, or real price band
+  for (const item of nonListedFinalized) {
+    if (item.status !== "LIVE" && item.status !== "CLOSED") continue;
+    const missingFields: string[] = [];
+    if (!(item.lotSize > 0)) missingFields.push("lotSize");
+    if (!(item.issueSizeCr > 0)) missingFields.push("issueSizeCr");
+    if (
+      !(item.priceLow > 0 && item.priceHigh >= item.priceLow) ||
+      Boolean(item.priceBandIncomplete)
+    ) {
+      missingFields.push("priceBand");
+    }
+    if (missingFields.length > 0) {
+      log(
+        JSON.stringify({
+          event: "incompleteItemKept",
+          id: item.id,
+          status: item.status,
+          missingFields
         })
       );
     }

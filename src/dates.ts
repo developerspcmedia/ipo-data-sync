@@ -677,9 +677,9 @@ export function isListingDateArrived(
 
 /**
  * Determines whether an IPO is already listed by its listingDate (IST), not by status string.
- * - If listingDate is present: listed when isListingDateArrived(item, nowMs) is true
+ * - If listingDate is present and parseable: listed when isListingDateArrived(item, nowMs) is true
  *   (listingDate before today IST, or today at/after 10:00 IST).
- * - If listingDate is missing: uses closeDate + 3 working days (IST) and requires today > expectedListing.
+ * - If listingDate is missing or "TBA": NEVER marks the item listed from closeDate alone.
  */
 export function isIpoListed(
   item: { listingDate?: string; closeDate?: string },
@@ -689,18 +689,12 @@ export function isIpoListed(
   if (listingMs !== null) {
     return isListingDateArrived(item.listingDate, nowMs);
   }
-  const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
-  if (closeMs !== null) {
-    const today = startOfIstDayMs(nowMs);
-    const expectedListing = addWorkingDaysIst(closeMs, 3);
-    return today > expectedListing;
-  }
   return false;
 }
 
 /**
- * Returns the number of calendar days (IST) elapsed since the IPO's listing date
- * (or closeDate + 3 working days fallback), or null if neither date is available.
+ * Returns the number of calendar days (IST) elapsed since the IPO's listing date,
+ * or null if no real listingDate is available.
  */
 export function getDaysSinceListingIst(
   item: { listingDate?: string; closeDate?: string },
@@ -710,11 +704,6 @@ export function getDaysSinceListingIst(
   const listingMs = parseFlexibleDateMs(item.listingDate, nowMs);
   if (listingMs !== null) {
     return Math.round((today - listingMs) / DAY_MS);
-  }
-  const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
-  if (closeMs !== null) {
-    const expectedListing = addWorkingDaysIst(closeMs, 3);
-    return Math.round((today - expectedListing) / DAY_MS);
   }
   return null;
 }

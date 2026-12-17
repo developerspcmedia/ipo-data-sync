@@ -4,6 +4,7 @@ import {
   isIpoListed,
   isListed,
   isSubscriptionWindowIst,
+  parseFlexibleDateMs,
   toIstParts
 } from "./dates.js";
 import type { SyncStore } from "./firestore.js";
@@ -1443,6 +1444,31 @@ export async function runSyncPipeline(
       ids: mergeResult.carriedByListingWindow
     })
   );
+
+  // ONE allotmentCarriedOver event per run: ids of CLOSED allotment-phase IPOs carried over without a fresh source
+  log(
+    JSON.stringify({
+      event: "allotmentCarriedOver",
+      count: mergeResult.allotmentCarriedOver.length,
+      ids: mergeResult.allotmentCarriedOver
+    })
+  );
+
+  // Log listingDateMissingKept for CLOSED IPOs kept as CLOSED because listingDate is missing or "TBA"
+  for (const item of nonListedFinalized) {
+    if (
+      computeIpoStatus(item, nowMs, item.status) === "CLOSED" &&
+      parseFlexibleDateMs(item.listingDate, nowMs) === null
+    ) {
+      log(
+        JSON.stringify({
+          event: "listingDateMissingKept",
+          id: item.id,
+          listingDate: item.listingDate || ""
+        })
+      );
+    }
+  }
 
   // ONE listedFromIpowatch event per run: ids of recently listed IPOs restored/sourced from IPOWatch listed table
   log(

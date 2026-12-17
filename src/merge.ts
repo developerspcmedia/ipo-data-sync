@@ -583,13 +583,7 @@ export function toListedLiteItem(
   const normalizedKey = item.normalizedKey || normalizeCompanyKey(cleanedName);
   const id = item.id || makeIpoId(normalizedKey, item.boardType);
 
-  let listingDate = typeof item.listingDate === "string" ? item.listingDate.trim() : "";
-  if (!listingDate && item.closeDate) {
-    const closeMs = parseFlexibleDateMs(item.closeDate, nowMs);
-    if (closeMs !== null) {
-      listingDate = formatIstShortDate(addWorkingDaysIst(closeMs, 3));
-    }
-  }
+  const listingDate = typeof item.listingDate === "string" ? item.listingDate.trim() : "";
 
   const priceHigh =
     typeof item.priceHigh === "number" && Number.isFinite(item.priceHigh) && item.priceHigh > 0
@@ -4241,26 +4235,22 @@ export function selectRelevantIpos(
       listingMs < closeMs;
 
     // 1. Recently listed by listingDate (IST), not by status string:
-    //    listingDate before today, or today at/after 10:00 IST (or T+3 fallback if listingDate missing).
+    //    listingDate before today, or today at/after 10:00 IST.
     //    Within last 14 days -> Listed group (capped at MAX_IPOS_LISTED=16), never counts toward active cap.
-    if (listed && !hasInconsistentEarlierListingOnLive) {
-      const effectiveListingMs =
-        listingMs ?? (closeMs !== null ? addWorkingDaysIst(closeMs, 3) : null);
-      if (effectiveListingMs !== null) {
-        const daysSinceListing = Math.round((today - effectiveListingMs) / DAY_MS);
-        if (daysSinceListing >= 0 && daysSinceListing <= RECENTLY_LISTED_WINDOW_DAYS) {
-          recentlyListedBucket.push({
-            item: {
-              ...item,
-              status: "LISTED",
-              listingDate:
-                (item.listingDate ?? "").trim() || formatIstShortDate(effectiveListingMs)
-            },
-            sortPrimary: effectiveListingMs,
-            sortSecondary: closeMs ?? effectiveListingMs
-          });
-          continue;
-        }
+    if (listed && !hasInconsistentEarlierListingOnLive && listingMs !== null) {
+      const daysSinceListing = Math.round((today - listingMs) / DAY_MS);
+      if (daysSinceListing >= 0 && daysSinceListing <= RECENTLY_LISTED_WINDOW_DAYS) {
+        recentlyListedBucket.push({
+          item: {
+            ...item,
+            status: "LISTED",
+            listingDate:
+              (item.listingDate ?? "").trim() || formatIstShortDate(listingMs)
+          },
+          sortPrimary: listingMs,
+          sortSecondary: closeMs ?? listingMs
+        });
+        continue;
       }
       droppedByReason.tooOld += 1;
       continue;
@@ -4289,6 +4279,16 @@ export function selectRelevantIpos(
         continue;
       }
       droppedByReason.tooOld += 1;
+      continue;
+    }
+
+    // 3b. CLOSED allotment-phase item without open/close dates whose listingDate has not arrived yet
+    if (status === "CLOSED" && closeMs === null && openMs === null) {
+      awaitingBucket.push({
+        item: { ...item, status: "CLOSED" },
+        sortPrimary: listingMs ?? Number.MAX_SAFE_INTEGER,
+        sortSecondary: Number.MAX_SAFE_INTEGER
+      });
       continue;
     }
 
@@ -4451,6 +4451,7 @@ export function patchCatalogWithIncrementalUpdates(
   listingPriceSuspectIds: string[];
   listedCapDroppedIds: string[];
   carriedByListingWindow: string[];
+  allotmentCarriedOver: string[];
   listedFromIpowatch: string[];
   droppedNonIpo: DroppedNonIpoNotice[];
   empFetchedIds: string[];
@@ -4638,6 +4639,7 @@ export function patchCatalogWithIncrementalUpdates(
     listingPriceSuspectIds: [],
     listedCapDroppedIds: [],
     carriedByListingWindow: [],
+    allotmentCarriedOver: [],
     listedFromIpowatch: [],
     droppedNonIpo: [],
     empFetchedIds: Array.from(empFetchedIdsSet),
@@ -4888,6 +4890,7 @@ export function mergeIpoCatalogWithStats(
   listingPriceSuspectIds: string[];
   listedCapDroppedIds: string[];
   carriedByListingWindow: string[];
+  allotmentCarriedOver: string[];
   listedFromIpowatch: string[];
   droppedNonIpo: DroppedNonIpoNotice[];
   empFetchedIds: string[];
@@ -5922,9 +5925,18 @@ export function mergeIpoCatalogWithStats(
   }
 
   // Carry over stored listed IPOs whose listingDate is within the last 14 days (IST)
-  // even if no source listed them in the last 24 hours.
+  // AND stored CLOSED allotment-phase IPOs whose listingDate has not arrived yet,
+  // even if no source listed them in the current run.
   const todayIst = startOfIstDayMs(nowMs);
   const rawCarriedByListingWindowIds = new Set<string>();
+  const rawAllotmentCarriedOverIds = new Set<string>();
+  const withdrawnExistingKeys = groups
+    .filter((g) => g.hasWithdrawn)
+    .map((g) => ({
+      normalizedKey: g.normalizedKey,
+      companyName: g.representativeName
+    }));
+
   for (const existing of existingItems) {
     const cleanedName = cleanCompanyName(existing.companyName);
     const normalizedKey = existing.normalizedKey || normalizeCompanyKey(cleanedName);
@@ -5937,11 +5949,15 @@ export function mergeIpoCatalogWithStats(
       continue;
     }
 
-    const listingMs = parseFlexibleDateMs(existing.listingDate, nowMs);
-    if (listingMs === null) continue;
-    if (!isIpoListed(existing, nowMs)) continue;
-    const daysSinceListing = Math.round((todayIst - listingMs) / DAY_MS);
-    if (daysSinceListing < 0 || daysSinceListing > RECENTLY_LISTED_WINDOW_DAYS) continue;
+    const isMarkedWithdrawnByIncoming = withdrawnExistingKeys.some((w) =>
+      areSameCompanyName(
+        { companyName: cleanedName, normalizedKey },
+        { companyName: w.companyName, normalizedKey: w.normalizedKey }
+      )
+    );
+    if (isMarkedWithdrawnByIncoming) {
+      continue;
+    }
 
     const alreadyPresent = candidateItems.some((cand) => {
       if (cand.id && existing.id && cand.id === existing.id) return true;
@@ -5959,19 +5975,45 @@ export function mergeIpoCatalogWithStats(
     });
     if (alreadyPresent) continue;
 
-    const carried = toListedLiteItem(
-      {
-        ...existing,
+    const listingMs = parseFlexibleDateMs(existing.listingDate, nowMs);
+    if (listingMs !== null && isIpoListed(existing, nowMs)) {
+      const daysSinceListing = Math.round((todayIst - listingMs) / DAY_MS);
+      if (daysSinceListing < 0 || daysSinceListing > RECENTLY_LISTED_WINDOW_DAYS) continue;
+
+      const carried = toListedLiteItem(
+        {
+          ...existing,
+          companyName: cleanedName,
+          normalizedKey,
+          id: existing.id || makeIpoId(normalizedKey, existing.boardType),
+          status: "LISTED",
+          sources: [...(existing.sources ?? [])].map(sanitizeSourceName).sort()
+        },
+        nowMs
+      );
+      candidateItems.push(carried);
+      rawCarriedByListingWindowIds.add(carried.id);
+      continue;
+    }
+
+    const effectiveStatus = computeIpoStatus(existing, nowMs, existing.status);
+    if (
+      (existing.status === "CLOSED" || effectiveStatus === "CLOSED") &&
+      !isIpoListed(existing, nowMs) &&
+      existing.status !== "LISTED"
+    ) {
+      const normalizedExisting = normalizeStoredSubscriptionFields(existing);
+      const carriedClosed: IpoBundleItem = stripLegacyGmpFields({
+        ...normalizedExisting,
+        id: existing.id || makeIpoId(normalizedKey, existing.boardType),
         companyName: cleanedName,
         normalizedKey,
-        id: existing.id || makeIpoId(normalizedKey, existing.boardType),
-        status: "LISTED",
+        status: "CLOSED",
         sources: [...(existing.sources ?? [])].map(sanitizeSourceName).sort()
-      },
-      nowMs
-    );
-    candidateItems.push(carried);
-    rawCarriedByListingWindowIds.add(carried.id);
+      });
+      candidateItems.push(carriedClosed);
+      rawAllotmentCarriedOverIds.add(carriedClosed.id);
+    }
   }
 
   // Collapse any remaining canonical duplicates among candidate items before matching subscriptions
@@ -6080,6 +6122,9 @@ export function mergeIpoCatalogWithStats(
   const carriedByListingWindow = selectedIpos
     .filter((item) => rawCarriedByListingWindowIds.has(item.id))
     .map((item) => item.id);
+  const allotmentCarriedOver = selectedIpos
+    .filter((item) => rawAllotmentCarriedOverIds.has(item.id))
+    .map((item) => item.id);
   const hasIncomingIpoWatchListed = newIpoRecords.some(
     (r) => sanitizeSourceName(r.source) === "ipowatch_listed"
   );
@@ -6138,6 +6183,7 @@ export function mergeIpoCatalogWithStats(
     listingPriceSuspectIds,
     listedCapDroppedIds: selection.listedCapDroppedIds,
     carriedByListingWindow,
+    allotmentCarriedOver,
     listedFromIpowatch,
     droppedNonIpo: selection.droppedNonIpo,
     empFetchedIds: Array.from(empFetchedIdsSet),

@@ -131,6 +131,25 @@ describe("BSE SME URL validation & classification", () => {
     expect(
       validateOfferDocumentUrl("https://www.bseindia.com/other/RHPANDGID_171220262003.zip")
     ).toEqual({ ok: false, reason: "disallowed_zip_path" });
+    expect(
+      validateOfferDocumentUrl("https://nsearchives.nseindia.com/content/ipo/RHP_HARITIND.zip")
+    ).toEqual({
+      ok: true,
+      url: "https://nsearchives.nseindia.com/content/ipo/RHP_HARITIND.zip",
+      source: "NSE"
+    });
+    expect(
+      validateOfferDocumentUrl("https://nsearchives.nseindia.com/corporate/RHP_HARITIND.zip")
+    ).toEqual({ ok: false, reason: "disallowed_zip_path" });
+    expect(
+      validateOfferDocumentUrl("https://nsearchives.nseindia.com/content/ipo/../secret/RHP.zip")
+    ).toEqual({ ok: false, reason: "disallowed_zip_path" });
+    expect(
+      validateOfferDocumentUrl("https://www.bsesme.com/downloads/ipo/RHP.zip")
+    ).toEqual({ ok: false, reason: "disallowed_zip_path" });
+    expect(
+      validateOfferDocumentUrl("https://www.sebi.gov.in/downloads/ipo/RHP.zip")
+    ).toEqual({ ok: false, reason: "disallowed_zip_path" });
   });
 
   it("rejects .zip outside /downloads/ipo/, path traversal, non-https, userinfo, custom ports, and disallowed hosts", () => {
@@ -333,6 +352,52 @@ describe("fetchBseSmeDocuments bot-blocked handling & syncRunner resilience", ()
       ]);
     }
   );
+
+  it("logs error code/message (first 120 chars) on status 0 fetch failures", async () => {
+    const thrownLogs: string[] = [];
+    const thrownErr = Object.assign(new Error(`fetch failed ${"x".repeat(150)}`), {
+      code: "ENOTFOUND"
+    });
+    const throwingClient: BseTextFetcher = {
+      async fetchText() {
+        throw thrownErr;
+      }
+    };
+    const thrownRes = await fetchBseSmeDocuments(throwingClient, (line) => thrownLogs.push(line));
+    expect(thrownRes.ok).toBe(false);
+    expect(thrownRes.status).toBe(0);
+    const thrownEvent = JSON.parse(thrownLogs[0]) as Record<string, unknown>;
+    expect(thrownEvent.event).toBe("bse_sme_documents");
+    expect(thrownEvent.ok).toBe(false);
+    expect(thrownEvent.status).toBe(0);
+    expect(typeof thrownEvent.error).toBe("string");
+    expect((thrownEvent.error as string).startsWith("ENOTFOUND:")).toBe(true);
+    expect((thrownEvent.error as string).length).toBeLessThanOrEqual(120);
+
+    const returnedLogs: string[] = [];
+    const longError = `ECONNRESET socket hang up ${"y".repeat(140)}`;
+    const returnedClient: BseTextFetcher = {
+      async fetchText() {
+        return {
+          ok: false,
+          status: 0,
+          body: "",
+          contentType: "",
+          error: longError
+        };
+      }
+    };
+    const returnedRes = await fetchBseSmeDocuments(returnedClient, (line) => returnedLogs.push(line));
+    expect(returnedRes.ok).toBe(false);
+    expect(returnedRes.status).toBe(0);
+    expect(JSON.parse(returnedLogs[0])).toEqual({
+      event: "bse_sme_documents",
+      ok: false,
+      status: 0,
+      first200chars: "",
+      error: longError.slice(0, 120)
+    });
+  });
 
   it("continues sync pipeline cleanly when BSE returns bot-blocked and saves docFormat when BSE succeeds", async () => {
     const fetchSources = async (): Promise<SourceFetchResult[]> => [

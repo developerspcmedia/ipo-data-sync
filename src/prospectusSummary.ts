@@ -1669,23 +1669,6 @@ export async function enrichBundleWithProspectusSummaries(
       });
     }
 
-    let loggedPageRefOrderWarning = false;
-    if (
-      businessPageRef !== null &&
-      objectsPageRef !== null &&
-      objectsPageRef < businessPageRef
-    ) {
-      loggedPageRefOrderWarning = true;
-      log(
-        JSON.stringify({
-          event: "pageRefOrderWarning",
-          id: item.id,
-          businessOverviewPageRef: businessPageRef,
-          objectsOfIssuePageRef: objectsPageRef
-        })
-      );
-    }
-
     if (!sections.combinedText.trim()) {
       const reason = "sections_not_found";
       rejected.push({ id: item.id, reason });
@@ -1811,28 +1794,6 @@ export async function enrichBundleWithProspectusSummaries(
       rejected.push({ id: item.id, reason: validation.reason });
       logKeptStoredIfPresent(item, validation.reason);
       continue;
-    }
-
-    // Warn if resolved objectsOfIssuePageRef < businessOverviewPageRef without blocking the write
-    const resolvedOverviewPageRef = validation.businessOverview?.pageRef ?? businessPageRef;
-    const resolvedObjectsPageRef =
-      validation.objectsOfIssue.length > 0
-        ? Math.min(...validation.objectsOfIssue.map((o) => o.pageRef))
-        : objectsPageRef;
-    if (
-      !loggedPageRefOrderWarning &&
-      resolvedOverviewPageRef !== null &&
-      resolvedObjectsPageRef !== null &&
-      resolvedObjectsPageRef < resolvedOverviewPageRef
-    ) {
-      log(
-        JSON.stringify({
-          event: "pageRefOrderWarning",
-          id: item.id,
-          businessOverviewPageRef: resolvedOverviewPageRef,
-          objectsOfIssuePageRef: resolvedObjectsPageRef
-        })
-      );
     }
 
     // Never overwrite a good stored value with null/empty on failure; never alter documentsSource

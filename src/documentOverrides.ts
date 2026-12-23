@@ -128,15 +128,17 @@ export function validateOfferDocumentUrl(raw: unknown): DocumentUrlValidationRes
     return { ok: false, reason: "disallowed_host" };
   }
 
-  // For BSE .zip documents, strictly require path inside /downloads/ipo/ without traversal
+  // Host-specific allow-rule for .zip documents (reject traversal and all other hosts)
   const lowerPath = parsed.pathname.toLowerCase();
   if (lowerPath.endsWith(".zip")) {
-    if (
-      source !== "BSE" ||
-      !lowerPath.startsWith("/downloads/ipo/") ||
-      lowerPath.includes("..") ||
-      /%2e%2e/i.test(trimmed)
-    ) {
+    const hasTraversal = lowerPath.includes("..") || /%2e%2e/i.test(trimmed);
+    const allowedBseZip =
+      (host === "bseindia.com" || host === "www.bseindia.com") &&
+      lowerPath.startsWith("/downloads/ipo/");
+    const allowedNseZip =
+      host === "nsearchives.nseindia.com" &&
+      lowerPath.startsWith("/content/ipo/");
+    if (hasTraversal || (!allowedBseZip && !allowedNseZip)) {
       return { ok: false, reason: "disallowed_zip_path" };
     }
   }

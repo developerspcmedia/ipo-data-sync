@@ -524,13 +524,13 @@ describe("Listed group classification by listingDate (IST) and listedByDate logg
     expect(after10.stats.listedCount).toBe(1);
   });
 
-  it("logs listedByDate and listedCapApplied in runSyncPipeline and enforces MAX_IPOS_LISTED=16", async () => {
+  it("logs listedByDate and listedCapApplied in runSyncPipeline and enforces MAX_IPOS_LISTED=30", async () => {
     const store = new InMemoryStore();
     const logs: string[] = [];
 
-    // 18 listed IPOs within 14 days + 1 active IPO -> 16 listed kept (most recent first), 2 dropped, 1 active kept
-    const listedRecords: RawIpoRecord[] = Array.from({ length: 18 }, (_, idx) => {
-      const daysAgo = idx === 0 ? 1 : Math.min(14, Math.floor(((idx - 1) * 12) / 16) + 2);
+    // 32 listed IPOs within 14 days + 1 active IPO -> 30 listed kept (most recent first), 2 dropped, 1 active kept
+    const listedRecords: RawIpoRecord[] = Array.from({ length: 32 }, (_, idx) => {
+      const daysAgo = idx === 0 ? 1 : Math.min(14, Math.floor(((idx - 1) * 12) / 30) + 2);
       const listMs = DEC_03_2026_0900_IST - daysAgo * DAY_MS;
       const num = String(idx + 1).padStart(2, "0");
       return {
@@ -594,7 +594,7 @@ describe("Listed group classification by listingDate (IST) and listedByDate logg
     expect(listedLogs).toHaveLength(1);
     expect(listedLogs[0].count).toBe(DEFAULT_MAX_IPOS_LISTED);
     const loggedIds = listedLogs[0].ids as string[];
-    expect(loggedIds).toHaveLength(16);
+    expect(loggedIds).toHaveLength(30);
     expect(loggedIds[0]).toBe("shree-siddhivinayak-greentech-industries-sme");
     expect(loggedIds).not.toContain("live-active-corp-mainboard");
 

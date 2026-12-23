@@ -558,9 +558,9 @@ describe("Two-group selection caps (MAX_IPOS_ACTIVE & MAX_IPOS_LISTED) and listi
   });
 
   it("drops a listing older than 14 days under droppedByReason.tooOld and caps recently listed at MAX_IPOS_LISTED (most recent first)", () => {
-    // 18 recently listed within 14 days + 1 listing older than 14 days (-15d)
-    const listedItems: IpoBundleItem[] = Array.from({ length: 18 }, (_, idx) => {
-      const daysAgo = Math.min(14, Math.floor((idx * 13) / 17) + 1); // spread within 1..14 days ago
+    // 32 recently listed within 14 days + 1 listing older than 14 days (-15d)
+    const listedItems: IpoBundleItem[] = Array.from({ length: 32 }, (_, idx) => {
+      const daysAgo = Math.min(14, Math.floor((idx * 13) / 31) + 1); // spread within 1..14 days ago
       const listMs = DEC_04_2026_NOON_IST - daysAgo * DAY_MS;
       const num = String(idx + 1).padStart(2, "0");
       return makeItem({
@@ -592,16 +592,16 @@ describe("Two-group selection caps (MAX_IPOS_ACTIVE & MAX_IPOS_LISTED) and listi
       DEC_04_2026_NOON_IST
     );
 
-    expect(ipos).toHaveLength(16);
+    expect(ipos).toHaveLength(30);
     expect(ipos.some((i) => i.id === "old-listed-15d-mainboard")).toBe(false);
     expect(stats.activeCount).toBe(0);
-    expect(stats.listedCount).toBe(16);
-    expect(stats.listedBeforeCap).toBe(18);
+    expect(stats.listedCount).toBe(30);
+    expect(stats.listedBeforeCap).toBe(32);
     expect(stats.droppedByReason.tooOld).toBe(1);
     expect(stats.droppedByReason.overListedCap).toBe(2);
     expect(stats.droppedByReason.overActiveCap).toBe(0);
     expect(stats.droppedByReason.overCap).toBe(2);
-    expect(listedCapDroppedIds).toEqual(["listed-17-mainboard", "listed-18-mainboard"]);
+    expect(listedCapDroppedIds).toEqual(["listed-31-mainboard", "listed-32-mainboard"]);
   });
 
   it("supports overriding both MAX_IPOS_ACTIVE and MAX_IPOS_LISTED via env variables", () => {

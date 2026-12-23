@@ -258,11 +258,46 @@ export function parseBseSmeDocumentTableHtml(
   return documents;
 }
 
+function extractFetchErrorSummary(err: unknown): string {
+  if (err && typeof err === "object") {
+    const record = err as { code?: unknown; cause?: unknown; message?: unknown };
+    const cause =
+      record.cause && typeof record.cause === "object"
+        ? (record.cause as { code?: unknown; message?: unknown })
+        : null;
+    const code =
+      typeof record.code === "string" && record.code.trim()
+        ? record.code.trim()
+        : typeof cause?.code === "string" && cause.code.trim()
+          ? cause.code.trim()
+          : "";
+    const message =
+      err instanceof Error
+        ? err.message.trim()
+        : typeof record.message === "string"
+          ? record.message.trim()
+          : String(err).trim();
+    const causeMessage =
+      typeof cause?.message === "string" && cause.message.trim()
+        ? cause.message.trim()
+        : "";
+    const combined = code
+      ? message && message !== code
+        ? `${code}: ${message}`
+        : code
+      : causeMessage && causeMessage !== message
+        ? `${message} (${causeMessage})`
+        : message;
+    return combined.slice(0, 120);
+  }
+  return String(err).slice(0, 120);
+}
+
 /**
  * Fetches BSE SME document links strictly via plain polite HTTP GET (no bypass, proxy, or spoofing).
  * Treats 403 / 429 / challenge pages / empty tables / network errors as bot-blocked,
- * logs `{ event: "bse_sme_documents", ok: false, status, first200chars }`, and returns cleanly
- * without throwing so the sync run continues safely.
+ * logs `{ event: "bse_sme_documents", ok: false, status, first200chars }` (plus `error` on status 0),
+ * and returns cleanly without throwing so the sync run continues safely.
  */
 export async function fetchBseSmeDocuments(
   client: BseTextFetcher,
@@ -282,13 +317,15 @@ export async function fetchBseSmeDocuments(
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const error = extractFetchErrorSummary(err);
     const first200chars = message.slice(0, 200);
     log(
       JSON.stringify({
         event: "bse_sme_documents",
         ok: false,
         status: 0,
-        first200chars
+        first200chars,
+        error
       })
     );
     return {
@@ -303,12 +340,14 @@ export async function fetchBseSmeDocuments(
   const first200chars = (res.body ?? "").slice(0, 200);
 
   if (res.status === 403 || res.status === 429 || !res.ok || !res.body.trim()) {
+    const error = res.status === 0 && res.error ? res.error.slice(0, 120) : undefined;
     log(
       JSON.stringify({
         event: "bse_sme_documents",
         ok: false,
         status: res.status,
-        first200chars
+        first200chars,
+        ...(error ? { error } : {})
       })
     );
     return {

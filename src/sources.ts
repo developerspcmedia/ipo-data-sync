@@ -673,7 +673,10 @@ export async function fetchNseIpoDetailsForActiveIpos(
         symbol: sym,
         companyName: target.companyName,
         boardType: target.boardType,
-        smeExchange: target.smeExchange
+        smeExchange: target.smeExchange,
+        ...(typeof target.priceHigh === "number" && target.priceHigh > 0
+          ? { priceHigh: target.priceHigh }
+          : {})
       });
     }
   }
@@ -745,7 +748,10 @@ export async function fetchNseIpoDetailsForActiveIpos(
               series,
               companyName: target.companyName,
               boardType: target.boardType,
-              smeExchange: target.smeExchange
+              smeExchange: target.smeExchange,
+              ...(typeof target.priceHigh === "number" && target.priceHigh > 0
+                ? { priceHigh: target.priceHigh }
+                : {})
             },
             log
           );
@@ -1196,11 +1202,18 @@ export async function fetchAllEnabledSources(
       if (existing && isItemEffectivelyListed(existing, nowMs)) return;
       if (hasCompleteNseOfferFacts(existing)) return;
       if (!detailTargetMap.has(sym)) {
+        const resolvedPriceHigh =
+          typeof target.priceHigh === "number" && target.priceHigh > 0
+            ? target.priceHigh
+            : typeof existing?.priceHigh === "number" && existing.priceHigh > 0
+              ? existing.priceHigh
+              : undefined;
         detailTargetMap.set(sym, {
           symbol: sym,
           companyName: target.companyName,
           boardType: target.boardType ?? existing?.boardType,
-          smeExchange: target.smeExchange ?? existing?.smeExchange
+          smeExchange: target.smeExchange ?? existing?.smeExchange,
+          ...(resolvedPriceHigh !== undefined ? { priceHigh: resolvedPriceHigh } : {})
         });
       }
     };
@@ -1235,7 +1248,10 @@ export async function fetchAllEnabledSources(
             symbol: ipo.nseSymbol,
             companyName: ipo.companyName,
             boardType: ipo.boardType,
-            smeExchange: ipo.smeExchange
+            smeExchange: ipo.smeExchange,
+            ...(typeof ipo.priceHigh === "number" && ipo.priceHigh > 0
+              ? { priceHigh: ipo.priceHigh }
+              : {})
           },
           listed
         );

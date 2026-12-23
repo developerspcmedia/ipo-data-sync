@@ -41,6 +41,8 @@ import {
   deriveOfferDocumentSourceFromUrls,
   sanitizeAllowedOfferDocumentUrl
 } from "./documentOverrides.js";
+import { sanitizeStoredLogoUrl } from "./logoOverrides.js";
+import { parseNseIssueSizeSplit } from "./parsers/nse.js";
 import type {
   AnchorInvestorEntry,
   BandRestoredNotice,
@@ -83,7 +85,7 @@ import {
 } from "./validation.js";
 
 export const DEFAULT_MAX_IPOS_ACTIVE = 30;
-export const DEFAULT_MAX_IPOS_LISTED = 16;
+export const DEFAULT_MAX_IPOS_LISTED = 30;
 export const DEFAULT_MAX_IPOS = DEFAULT_MAX_IPOS_ACTIVE;
 export const MAX_UNDATED_PRICE_BAND_IPOS = 3;
 export const UPCOMING_OPEN_WINDOW_DAYS = 30;
@@ -524,6 +526,7 @@ export const LISTED_LITE_ALLOWED_KEYS = [
   "listingDate",
   "priceHigh",
   "listingPrice",
+  "logoUrl",
   "sources"
 ] as const;
 
@@ -604,6 +607,8 @@ export function toListedLiteItem(
     )
   ).sort();
 
+  const logoUrl = sanitizeStoredLogoUrl(item.logoUrl);
+
   const lite: ListedLiteIpoItem = {
     id,
     companyName: cleanedName,
@@ -612,6 +617,7 @@ export function toListedLiteItem(
     listingDate,
     priceHigh,
     ...(listingPrice !== undefined ? { listingPrice } : {}),
+    ...(logoUrl ? { logoUrl } : {}),
     sources
   };
   return lite as unknown as IpoBundleItem;
@@ -816,7 +822,7 @@ export function parseMaxIposActive(
 }
 
 /**
- * Parses MAX_IPOS_LISTED from an env/config value, falling back to DEFAULT_MAX_IPOS_LISTED (16).
+ * Parses MAX_IPOS_LISTED from an env/config value, falling back to DEFAULT_MAX_IPOS_LISTED (30).
  */
 export function parseMaxIposListed(
   raw: string | number | undefined = process.env.MAX_IPOS_LISTED
@@ -3215,6 +3221,8 @@ export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleIt
         ...(secondary.sources ?? []).map(sanitizeSourceName)
       ])
     ).sort();
+    const resolvedLogoUrl =
+      sanitizeStoredLogoUrl(primary.logoUrl) ?? sanitizeStoredLogoUrl(secondary.logoUrl);
     return toListedLiteItem({
       ...primary,
       id: primary.id || secondary.id,
@@ -3224,6 +3232,7 @@ export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleIt
       listingDate: (primary.listingDate ?? "").trim() || (secondary.listingDate ?? "").trim(),
       priceHigh: primary.priceHigh > 0 ? primary.priceHigh : secondary.priceHigh,
       ...(resolvedListingPrice !== undefined ? { listingPrice: resolvedListingPrice } : {}),
+      ...(resolvedLogoUrl ? { logoUrl: resolvedLogoUrl } : {}),
       sources: mergedLiteSources
     });
   }
@@ -3511,6 +3520,13 @@ export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleIt
     merged.upiCutoffTimeIst = primary.upiCutoffTimeIst.trim();
   } else if (secondary.upiCutoffTimeIst?.trim()) {
     merged.upiCutoffTimeIst = secondary.upiCutoffTimeIst.trim();
+  }
+  const mergedLogoUrl =
+    sanitizeStoredLogoUrl(primary.logoUrl) ?? sanitizeStoredLogoUrl(secondary.logoUrl);
+  if (mergedLogoUrl) {
+    merged.logoUrl = mergedLogoUrl;
+  } else {
+    delete merged.logoUrl;
   }
   if (!mergedHasAnySubMetric) {
     delete merged.subTotalSource;
@@ -4023,6 +4039,7 @@ function canonicalItemPayload(item: IpoBundleItem): string {
       listingDate: item.listingDate ?? "",
       priceHigh: item.priceHigh ?? 0,
       listingPrice: item.listingPrice ?? 0,
+      logoUrl: item.logoUrl ?? "",
       sources: [...(item.sources ?? [])].map(sanitizeSourceName).sort()
     });
   }
@@ -4074,6 +4091,7 @@ function canonicalItemPayload(item: IpoBundleItem): string {
     nseSymbol: item.nseSymbol ?? "",
     investorgainId: item.investorgainId ?? "",
     subscriptionPagePath: item.subscriptionPagePath ?? "",
+    logoUrl: item.logoUrl ?? "",
     sources: [...(item.sources ?? [])].map(sanitizeSourceName).sort()
   });
 }
@@ -4842,6 +4860,7 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
           listingDate: item.listingDate ?? "",
           priceHigh: item.priceHigh ?? 0,
           listingPrice: item.listingPrice ?? 0,
+          logoUrl: item.logoUrl ?? "",
           sources: [...(item.sources ?? [])].map(sanitizeSourceName).sort()
         };
       }
@@ -4906,6 +4925,7 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
         upiCutoffTimeIst: item.upiCutoffTimeIst ?? "",
         businessOverview: item.businessOverview ?? null,
         objectsOfIssue: item.objectsOfIssue ?? [],
+        logoUrl: item.logoUrl ?? "",
         sources: [...(item.sources ?? [])].map(sanitizeSourceName).sort()
       };
     });
@@ -5450,6 +5470,10 @@ export function mergeIpoCatalogWithStats(
         }
         if (matchedExisting.upiCutoffTimeIst?.trim()) {
           target.upiCutoffTimeIst = matchedExisting.upiCutoffTimeIst.trim();
+        }
+        const existingLogoUrl = sanitizeStoredLogoUrl(matchedExisting.logoUrl);
+        if (existingLogoUrl) {
+          target.logoUrl = existingLogoUrl;
         }
       }
     }
@@ -6500,7 +6524,7 @@ export interface ApplyNseIpoDetailsResult {
  * - NSE ipo-detail (official) wins over aggregator values for `faceValue`, `freshIssueCr`,
  *   `ofsCr`, `brlms`, `bidCloseTimeIst`, and `upiCutoffTimeIst`, logging `offerFactsFromNse`
  *   whenever a value changes.
- * - For `freshIssueCr` + `ofsCr`, enforces ±1% sanity check against `item.issueSizeCr` when
+ * - For `freshIssueCr` + `ofsCr`, enforces ±2% sanity check against `item.issueSizeCr` when
  *   `item.issueSizeCr > 0`; on mismatch, logs `nse_ipo_detail_issue_size_mismatch` and sets
  *   both to `null`.
  * - Registrar is verification-only: NEVER overwrites override/confirmed registrar; logs
@@ -6560,11 +6584,17 @@ export function applyNseIpoDetailsToBundle(
       }
     }
 
-    if (detail.issueSizeParsed) {
-      const sumCr = (detail.freshIssueCr ?? 0) + (detail.ofsCr ?? 0);
+    const resolvedSplit = detail.issueSizeRaw
+      ? parseNseIssueSizeSplit(detail.issueSizeRaw, item.priceHigh)
+      : detail.issueSizeParsed
+        ? { freshIssueCr: detail.freshIssueCr, ofsCr: detail.ofsCr, parsed: true }
+        : { freshIssueCr: null, ofsCr: null, parsed: false };
+
+    if (resolvedSplit.parsed) {
+      const sumCr = (resolvedSplit.freshIssueCr ?? 0) + (resolvedSplit.ofsCr ?? 0);
       const hasBaseline = typeof item.issueSizeCr === "number" && Number.isFinite(item.issueSizeCr) && item.issueSizeCr > 0;
       const withinTolerance =
-        !hasBaseline || Math.abs(sumCr - item.issueSizeCr) / item.issueSizeCr <= 0.01;
+        !hasBaseline || Math.abs(sumCr - item.issueSizeCr) / item.issueSizeCr <= 0.02;
 
       if (!withinTolerance) {
         log?.(
@@ -6573,8 +6603,8 @@ export function applyNseIpoDetailsToBundle(
             id: item.id,
             companyName: item.companyName,
             symbol: detail.symbol,
-            freshIssueCr: detail.freshIssueCr,
-            ofsCr: detail.ofsCr,
+            freshIssueCr: resolvedSplit.freshIssueCr,
+            ofsCr: resolvedSplit.ofsCr,
             sumCr: Math.round(sumCr * 10000) / 10000,
             issueSizeCr: item.issueSizeCr
           })
@@ -6585,8 +6615,8 @@ export function applyNseIpoDetailsToBundle(
           changed = true;
         }
       } else {
-        const nextFresh = detail.freshIssueCr;
-        const nextOfs = detail.ofsCr;
+        const nextFresh = resolvedSplit.freshIssueCr;
+        const nextOfs = resolvedSplit.ofsCr;
         if (next.freshIssueCr !== nextFresh || next.ofsCr !== nextOfs) {
           next.freshIssueCr = nextFresh;
           next.ofsCr = nextOfs;

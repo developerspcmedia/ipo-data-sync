@@ -661,12 +661,12 @@ describe("MAX_IPOS cap & priority ordering", () => {
     ];
 
     // Total eligible = 17 active (4 LIVE + 5 awaiting + 8 upcoming) + 7 recently listed = 24
-    // With two-group caps (MAX_IPOS_ACTIVE=30, MAX_IPOS_LISTED=16), all 17 active AND all 7 listed are kept.
+    // With two-group caps (MAX_IPOS_ACTIVE=30, MAX_IPOS_LISTED=30), all 17 active AND all 7 listed are kept.
     const { ipos, stats } = selectRelevantIpos(items, NOW_MS);
     expect(ipos).toHaveLength(24);
     expect(stats.maxIpos).toBe(30);
     expect(stats.maxIposActive).toBe(30);
-    expect(stats.maxIposListed).toBe(16);
+    expect(stats.maxIposListed).toBe(30);
     expect(stats.beforeCap).toBe(24);
     expect(stats.afterCap).toBe(24);
     expect(stats.activeCount).toBe(17);
@@ -988,7 +988,7 @@ describe("Pipeline: replacement write, selection JSON logging, byte cap, hash sk
       disabledSources: [...DISABLED_SOURCES],
       maxIpos: 20,
       maxIposActive: 20,
-      maxIposListed: 16,
+      maxIposListed: 30,
       beforeCap: 2,
       afterCap: 2,
       activeBeforeCap: 2,

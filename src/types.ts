@@ -58,6 +58,7 @@ export interface ListedLiteIpoItem {
   listingDate: string;
   priceHigh: number;
   listingPrice?: number;
+  logoUrl?: string;
   sources: string[];
 }
 
@@ -124,6 +125,7 @@ export interface IpoBundleItem {
   upiCutoffTimeIst?: string;
   businessOverview?: ProspectusBusinessOverview;
   objectsOfIssue?: ProspectusObjectOfIssue[];
+  logoUrl?: string;
 }
 
 export type ProspectusDocumentSource = "RHP" | "Prospectus";
@@ -377,6 +379,7 @@ export interface LiveNseSymbolTarget {
   companyName: string;
   boardType?: BoardType;
   smeExchange?: SmeExchange;
+  priceHigh?: number;
 }
 
 export interface InvestorGainDailyTarget {

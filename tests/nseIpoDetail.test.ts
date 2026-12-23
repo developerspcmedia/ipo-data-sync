@@ -115,7 +115,7 @@ describe("parseNseIpoDetailJson", () => {
     expect(parsed!.faceValue).toBe(10);
     expect(parsed!.issueSizeParsed).toBe(true);
     expect(parsed!.freshIssueCr).toBeCloseTo(69.9984, 4);
-    expect(parsed!.ofsCr).toBeNull();
+    expect(parsed!.ofsCr).toBe(0);
     expect(parsed!.brlms).toEqual(["Indorient Financial Services Limited"]);
     expect(parsed!.detectedRegistrarName).toBe("Bigshare Services");
     expect(parsed!.bidCloseTimeIst).toBe("16:00");
@@ -171,7 +171,7 @@ describe("parseNseIpoDetailJson", () => {
       "Offer for Sale of Equity Shares aggregating up to Rs. 1,450.25 Crores"
     );
     expect(ofsOnly).toEqual({
-      freshIssueCr: null,
+      freshIssueCr: 0,
       ofsCr: 1450.25,
       parsed: true
     });
@@ -579,9 +579,9 @@ describe("BRLM quotes, million/mn issue size, unparsed log, and active cap 30", 
     ]);
   });
 
-  it("keeps 30 of 31 active IPOs (DEFAULT_MAX_IPOS_ACTIVE=30, listed=16) and never drops LIVE or CLOSED-not-listed", () => {
+  it("keeps 30 of 31 active IPOs (DEFAULT_MAX_IPOS_ACTIVE=30, listed=30) and never drops LIVE or CLOSED-not-listed", () => {
     expect(DEFAULT_MAX_IPOS_ACTIVE).toBe(30);
-    expect(DEFAULT_MAX_IPOS_LISTED).toBe(16);
+    expect(DEFAULT_MAX_IPOS_LISTED).toBe(30);
 
     // 10 LIVE + 5 CLOSED-not-listed + 16 UPCOMING = 31 active
     const liveItems = Array.from({ length: 10 }, (_, idx) =>
@@ -672,3 +672,185 @@ describe("BRLM quotes, million/mn issue size, unparsed log, and active cap 30", 
     }
   });
 });
+
+describe("Fresh/OFS conversion from Equity Shares using priceHigh & 2% sanity", () => {
+  it("parses Eco Fuel (60,02,400 x 108 = 64.826, OFS 0)", () => {
+    const res = parseNseIssueSizeSplit(
+      "Fresh Issue of up to 60,02,400 Equity Shares",
+      108
+    );
+    expect(res.parsed).toBe(true);
+    expect(res.freshIssueCr).toBeCloseTo(64.826, 3);
+    expect(res.ofsCr).toBe(0);
+  });
+
+  it("parses Krishna (90,00,000 and 9,00,000 x 136 = 122.4 + 12.24) ignoring bracket anchor shares", () => {
+    const res = parseNseIssueSizeSplit(
+      "Fresh Issue of up to 90,00,000 Equity Shares and offer for sale of up to 9,00,000 Equity Shares (including Anchor Allocation portion of 29,70,000 Equity Shares)",
+      136
+    );
+    expect(res).toEqual({
+      freshIssueCr: 122.4,
+      ofsCr: 12.24,
+      parsed: true
+    });
+  });
+
+  it("parses APPL (western commas in both Fresh and OFS)", () => {
+    const res = parseNseIssueSizeSplit(
+      "Fresh Issue aggregating up to 1,200,000 Equity Shares and Offer for Sale of up to 300,000 Equity Shares",
+      250
+    );
+    expect(res).toEqual({
+      freshIssueCr: 30,
+      ofsCr: 7.5,
+      parsed: true
+    });
+  });
+
+  it("parses Carlsberg (OFS only -> fresh 0, ofs 3672.80)", () => {
+    const res = parseNseIssueSizeSplit(
+      "Offer for Sale of up to 4,59,10,000 Equity Shares (including Anchor Allocation portion of 1,37,73,000 Equity Shares)",
+      800
+    );
+    expect(res).toEqual({
+      freshIssueCr: 0,
+      ofsCr: 3672.8,
+      parsed: true
+    });
+  });
+
+  it("parses Ujin (mixed ₹ amount on one marker and shares on the other)", () => {
+    const res = parseNseIssueSizeSplit(
+      "Fresh Issue aggregating up to Rs. 45 Crore and Offer for Sale of up to 5,00,000 Equity Shares",
+      100
+    );
+    expect(res).toEqual({
+      freshIssueCr: 45,
+      ofsCr: 5,
+      parsed: true
+    });
+  });
+
+  it("never counts anchor shares inside brackets and skips conversion when priceHigh <= 0", () => {
+    const onlyBracketShares = parseNseIssueSizeSplit(
+      "Fresh Issue of Equity Shares (including Anchor Allocation portion of 15,00,000 Equity Shares)",
+      120
+    );
+    expect(onlyBracketShares).toEqual({
+      freshIssueCr: null,
+      ofsCr: null,
+      parsed: false
+    });
+
+    const missingPrice = parseNseIssueSizeSplit(
+      "Fresh Issue of up to 60,02,400 Equity Shares",
+      0
+    );
+    expect(missingPrice).toEqual({
+      freshIssueCr: null,
+      ofsCr: null,
+      parsed: false
+    });
+
+    const mixedWithoutPrice = parseNseIssueSizeSplit(
+      "Fresh Issue aggregating up to Rs. 45 Crore and Offer for Sale of up to 5,00,000 Equity Shares",
+      undefined
+    );
+    expect(mixedWithoutPrice).toEqual({
+      freshIssueCr: 45,
+      ofsCr: null,
+      parsed: true
+    });
+  });
+
+  it("resolves share-based issueSizeRaw via item.priceHigh in applyNseIpoDetailsToBundle and enforces ±2% sanity", () => {
+    const ecoFuel = makeActiveItem({
+      id: "eco-fuel-sme",
+      companyName: "Eco Fuel Systems (India) Limited",
+      nseSymbol: "ECOFUEL",
+      priceLow: 102,
+      priceHigh: 108,
+      issueSizeCr: 64.83
+    });
+
+    const withinTwoPct = makeActiveItem({
+      id: "within-2pct-mainboard",
+      companyName: "Within Two Pct Ltd",
+      boardType: "MAINBOARD",
+      nseSymbol: "WITHIN2",
+      priceLow: 95,
+      priceHigh: 100,
+      issueSizeCr: 100
+    });
+
+    const outsideTwoPct = makeActiveItem({
+      id: "outside-2pct-mainboard",
+      companyName: "Outside Two Pct Ltd",
+      boardType: "MAINBOARD",
+      nseSymbol: "OUT2",
+      priceLow: 95,
+      priceHigh: 100,
+      issueSizeCr: 100,
+      freshIssueCr: 80,
+      ofsCr: 20
+    });
+
+    const logs: string[] = [];
+    const res = applyNseIpoDetailsToBundle(
+      [ecoFuel, withinTwoPct, outsideTwoPct],
+      [
+        {
+          symbol: "ECOFUEL",
+          series: "SM",
+          companyName: "Eco Fuel Systems (India) Limited",
+          boardType: "SME",
+          issueSizeRaw: "Fresh Issue of up to 60,02,400 Equity Shares",
+          issueSizeParsed: false,
+          freshIssueCr: null,
+          ofsCr: null,
+          rhpArchiveFound: false
+        },
+        {
+          symbol: "WITHIN2",
+          series: "EQ",
+          companyName: "Within Two Pct Ltd",
+          boardType: "MAINBOARD",
+          issueSizeRaw: "Fresh Issue aggregating up to Rs. 101.5 Crore",
+          issueSizeParsed: true,
+          freshIssueCr: 101.5,
+          ofsCr: 0,
+          rhpArchiveFound: false
+        },
+        {
+          symbol: "OUT2",
+          series: "EQ",
+          companyName: "Outside Two Pct Ltd",
+          boardType: "MAINBOARD",
+          issueSizeRaw: "Fresh Issue aggregating up to Rs. 103 Crore",
+          issueSizeParsed: true,
+          freshIssueCr: 103,
+          ofsCr: 0,
+          rhpArchiveFound: false
+        }
+      ],
+      [],
+      undefined,
+      NOW_MS,
+      (line) => logs.push(line)
+    );
+
+    const updatedEco = res.items.find((i) => i.id === "eco-fuel-sme")!;
+    expect(updatedEco.freshIssueCr).toBeCloseTo(64.826, 3);
+    expect(updatedEco.ofsCr).toBe(0);
+
+    const updatedWithin = res.items.find((i) => i.id === "within-2pct-mainboard")!;
+    expect(updatedWithin.freshIssueCr).toBe(101.5);
+    expect(updatedWithin.ofsCr).toBe(0);
+
+    const updatedOutside = res.items.find((i) => i.id === "outside-2pct-mainboard")!;
+    expect(updatedOutside.freshIssueCr).toBeNull();
+    expect(updatedOutside.ofsCr).toBeNull();
+  });
+});
+

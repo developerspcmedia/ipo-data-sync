@@ -791,7 +791,34 @@ function parseAmountToCr(segment: string): number | null {
   return null;
 }
 
-export function parseNseIssueSizeSplit(rawValue: string): {
+function stripParentheticals(input: string): string {
+  let prev = input;
+  while (true) {
+    const next = prev.replace(/\([^()]*\)/g, " ");
+    if (next === prev) return next;
+    prev = next;
+  }
+}
+
+function parseSharesToCr(segmentWithoutParens: string, priceHigh?: number | null): number | null {
+  if (typeof priceHigh !== "number" || !Number.isFinite(priceHigh) || priceHigh <= 0) {
+    return null;
+  }
+  const withPrefix = segmentWithoutParens.match(
+    /(?:aggregating\s+(?:up\s*to|upto)|up\s*to|upto|of)\s+([\d,]+)\s+equity\s+shares\b/i
+  );
+  const match =
+    withPrefix ?? segmentWithoutParens.match(/([\d,]+)\s+equity\s+shares\b/i);
+  if (!match) return null;
+  const shares = Number.parseInt(match[1].replace(/,/g, ""), 10);
+  if (!Number.isFinite(shares) || shares <= 0) return null;
+  return roundTo4((shares * priceHigh) / 1e7);
+}
+
+export function parseNseIssueSizeSplit(
+  rawValue: string,
+  priceHigh?: number | null
+): {
   freshIssueCr: number | null;
   ofsCr: number | null;
   parsed: boolean;
@@ -816,6 +843,8 @@ export function parseNseIssueSizeSplit(rawValue: string): {
   }
 
   markers.sort((a, b) => a.index - b.index);
+  const hasFreshMarker = markers.some((mk) => mk.kind === "fresh");
+  const hasOfsMarker = markers.some((mk) => mk.kind === "ofs");
 
   let freshIssueCr: number | null = null;
   let ofsCr: number | null = null;
@@ -824,13 +853,21 @@ export function parseNseIssueSizeSplit(rawValue: string): {
     const start = markers[i].index;
     const end = i + 1 < markers.length ? markers[i + 1].index : text.length;
     const slice = text.slice(start, end);
-    const amountCr = parseAmountToCr(slice);
+    const amountCr =
+      parseAmountToCr(slice) ??
+      parseSharesToCr(stripParentheticals(slice), priceHigh);
     if (amountCr === null) continue;
     if (markers[i].kind === "fresh" && freshIssueCr === null) {
       freshIssueCr = amountCr;
     } else if (markers[i].kind === "ofs" && ofsCr === null) {
       ofsCr = amountCr;
     }
+  }
+
+  if (freshIssueCr !== null && ofsCr === null && !hasOfsMarker) {
+    ofsCr = 0;
+  } else if (ofsCr !== null && freshIssueCr === null && !hasFreshMarker) {
+    freshIssueCr = 0;
   }
 
   return {
@@ -935,6 +972,7 @@ export function parseNseIpoDetailJson(
     companyName: string;
     boardType?: BoardType;
     smeExchange?: SmeExchange;
+    priceHigh?: number | null;
   },
   log?: (line: string) => void
 ): NseIpoDetailRecord | null {
@@ -990,7 +1028,7 @@ export function parseNseIpoDetailJson(
     if (rawTitle.includes("issue size")) {
       matchedAnyTitle = true;
       issueSizeRaw = rawValue;
-      const split = parseNseIssueSizeSplit(rawValue);
+      const split = parseNseIssueSizeSplit(rawValue, target.priceHigh);
       freshIssueCr = split.freshIssueCr;
       ofsCr = split.ofsCr;
       issueSizeParsed = split.parsed;

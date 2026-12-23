@@ -58,6 +58,14 @@ import {
   type RawDocumentOverridesFile
 } from "./documentOverrides.js";
 import {
+  applyLogoOverridesToBundle,
+  isLoadedLogoOverrides,
+  loadLogoOverridesFromFile,
+  parseLogoOverrides,
+  type LoadedLogoOverrides,
+  type RawLogoOverridesFile
+} from "./logoOverrides.js";
+import {
   applyOfferDocumentsToBundle,
   getNeededSebiListTypes,
   needsOfferDocumentScan,
@@ -339,6 +347,8 @@ export interface RunSyncDependencies {
   registrarOverridesPath?: string;
   documentOverrides?: RawDocumentOverridesFile | LoadedDocumentOverrides;
   documentOverridesPath?: string;
+  logoOverrides?: RawLogoOverridesFile | LoadedLogoOverrides;
+  logoOverridesPath?: string;
   log?: (line: string) => void;
 }
 
@@ -904,6 +914,17 @@ export async function runSyncPipeline(
       nowMs
     );
   }
+  const loadedLogoOverrides: LoadedLogoOverrides =
+    deps.logoOverrides !== undefined
+      ? isLoadedLogoOverrides(deps.logoOverrides)
+        ? deps.logoOverrides
+        : parseLogoOverrides(deps.logoOverrides, log)
+      : loadLogoOverridesFromFile(deps.logoOverridesPath, log);
+  const logoOverridesResult = applyLogoOverridesToBundle(
+    docOverridesResult.items,
+    loadedLogoOverrides,
+    nowMs
+  );
   const existingProspectusQueuePosition =
     typeof existingMeta?.prospectusQueuePosition === "number" &&
     Number.isInteger(existingMeta.prospectusQueuePosition) &&
@@ -928,7 +949,7 @@ export async function runSyncPipeline(
   const totalJunkPurged = baseCleanup.junkPurged;
   const totalDuplicatesMerged = baseCleanup.duplicatesMerged + mergeResult.duplicatesMerged;
 
-  const listedLiteResult = applyListedLiteRecords(docOverridesResult.items, nowMs);
+  const listedLiteResult = applyListedLiteRecords(logoOverridesResult.items, nowMs);
 
   const firstCandidateDoc: Omit<IpoLiveBundleDoc, "updatedAt"> = {
     version: 1,
@@ -1627,6 +1648,23 @@ export async function runSyncPipeline(
       })
     );
   }
+
+  // ONE logo_summary event per run (both catalog and subscription)
+  const appliedLogoIdSet = new Set(logoOverridesResult.appliedIds);
+  const appliedLogoIds = finalizedIpos
+    .filter((item) => appliedLogoIdSet.has(item.id))
+    .map((item) => item.id);
+  const missingActiveLogos = finalizedIpos
+    .filter((item) => !isListed(item, nowMs) && !item.logoUrl?.trim())
+    .map((item) => item.companyName);
+  log(
+    JSON.stringify({
+      event: "logo_summary",
+      applied: appliedLogoIds,
+      rejected: loadedLogoOverrides.rejectedCount,
+      missingActive: missingActiveLogos
+    })
+  );
 
   // ONE prospectus_text_summary event per run
   log(

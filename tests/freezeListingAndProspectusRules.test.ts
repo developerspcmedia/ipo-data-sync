@@ -504,8 +504,8 @@ describe("3. Prospectus skips listed IPOs & keeps unchanged stored overview on n
   });
 });
 
-describe("4. Overview page sanity (pageRefOrderWarning without blocking write)", () => {
-  it("an objects page number lower than the overview page number logs pageRefOrderWarning and still writes both", async () => {
+describe("4. Overview page order (no pageRefOrderWarning, never blocks write)", () => {
+  it("an objects page number lower than the overview page number logs no pageRefOrderWarning and still writes both", async () => {
     const dec10Noon = istDateTimeUtcMs(2026, 12, 10, 12, 0);
     const rhpUrl = "https://www.sebi.gov.in/filings/public-issues/dec-2026/gujarat-victory-rhp.pdf";
 
@@ -563,16 +563,11 @@ describe("4. Overview page sanity (pageRefOrderWarning without blocking write)",
       }
     ]);
 
-    // Warning MUST be logged with id and both page numbers
+    // pageRefOrderWarning must NOT be logged (objects preceding overview is normal)
     const warningLog = parseJsonLogs(logs).find(
       (e) =>
         e.event === "pageRefOrderWarning" && e.id === "gujarat-victory-forgings-mainboard"
     );
-    expect(warningLog).toEqual({
-      event: "pageRefOrderWarning",
-      id: "gujarat-victory-forgings-mainboard",
-      businessOverviewPageRef: 118,
-      objectsOfIssuePageRef: 117
-    });
+    expect(warningLog).toBeUndefined();
   });
 });

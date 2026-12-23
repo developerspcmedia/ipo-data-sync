@@ -83,9 +83,9 @@ function parseJsonLogs(logs: string[]): Array<Record<string, unknown>> {
     .filter((obj): obj is Record<string, unknown> => obj !== null);
 }
 
-describe("1. Raised listed cap (MAX_IPOS_LISTED=16, MAX_IPOS_ACTIVE=30) and listedCapApplied", () => {
+describe("1. Raised listed cap (MAX_IPOS_LISTED=30, MAX_IPOS_ACTIVE=30) and listedCapApplied", () => {
   it("14 listed IPOs within 14 days produce 14 listed items (and keeps MAX_IPOS_ACTIVE=30)", async () => {
-    expect(DEFAULT_MAX_IPOS_LISTED).toBe(16);
+    expect(DEFAULT_MAX_IPOS_LISTED).toBe(30);
     expect(DEFAULT_MAX_IPOS_ACTIVE).toBe(30);
 
     const names = [
@@ -121,7 +121,7 @@ describe("1. Raised listed cap (MAX_IPOS_LISTED=16, MAX_IPOS_ACTIVE=30) and list
     });
 
     const selection = selectRelevantIpos(fourteenListed, DEC_14_2026_NOON_IST);
-    expect(selection.stats.maxIposListed).toBe(16);
+    expect(selection.stats.maxIposListed).toBe(30);
     expect(selection.stats.maxIposActive).toBe(30);
     expect(selection.stats.listedCount).toBe(14);
     expect(selection.ipos).toHaveLength(14);
@@ -192,12 +192,12 @@ describe("1. Raised listed cap (MAX_IPOS_LISTED=16, MAX_IPOS_ACTIVE=30) and list
     });
   });
 
-  it("logs listedCapApplied with count and dropped ids when more than 16 listed IPOs exist within 14 days", async () => {
+  it("logs listedCapApplied with count and dropped ids when more than 30 listed IPOs exist within 14 days", async () => {
     const store = new InMemoryStore();
     const logs: string[] = [];
 
-    const incoming: RawIpoRecord[] = Array.from({ length: 18 }, (_, idx) => {
-      const daysAgo = Math.min(14, Math.floor((idx * 13) / 17) + 1);
+    const incoming: RawIpoRecord[] = Array.from({ length: 32 }, (_, idx) => {
+      const daysAgo = Math.min(14, Math.floor((idx * 13) / 31) + 1);
       const listMs = DEC_14_2026_NOON_IST - daysAgo * DAY_MS;
       const num = String(idx + 1).padStart(2, "0");
       return {
@@ -231,12 +231,12 @@ describe("1. Raised listed cap (MAX_IPOS_LISTED=16, MAX_IPOS_ACTIVE=30) and list
       ]
     });
 
-    expect(store.bundle?.ipos).toHaveLength(16);
+    expect(store.bundle?.ipos).toHaveLength(30);
     const capLog = parseJsonLogs(logs).find((e) => e.event === "listedCapApplied");
     expect(capLog).toEqual({
       event: "listedCapApplied",
       count: 2,
-      ids: ["listed-cap-17-mainboard", "listed-cap-18-mainboard"]
+      ids: ["listed-cap-31-mainboard", "listed-cap-32-mainboard"]
     });
   });
 });

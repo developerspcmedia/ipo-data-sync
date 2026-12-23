@@ -115,6 +115,13 @@ export interface IpoBundleItem {
   prospectusUrl?: string;
   documentsSource?: string;
   documentsUpdatedAtMs?: number | null;
+  docFormat?: OfferDocumentFormat;
+  faceValue?: number;
+  freshIssueCr?: number | null;
+  ofsCr?: number | null;
+  brlms?: string[];
+  bidCloseTimeIst?: string;
+  upiCutoffTimeIst?: string;
   businessOverview?: ProspectusBusinessOverview;
   objectsOfIssue?: ProspectusObjectOfIssue[];
 }
@@ -137,7 +144,26 @@ export interface ProspectusObjectOfIssue {
 
 export type OfferDocumentField = "drhpUrl" | "rhpUrl" | "prospectusUrl";
 
+export type OfferDocumentFormat = "pdf" | "zip";
+
 export type SebiListType = "draft" | "rhp" | "final";
+
+export interface BseSmeDocumentRecord {
+  documentType: OfferDocumentField;
+  docFormat: OfferDocumentFormat;
+  title: string;
+  companyName: string;
+  canonicalKey: string;
+  url: string;
+}
+
+export interface BseSmeDocumentFetchResult {
+  ok: boolean;
+  status: number;
+  documents: BseSmeDocumentRecord[];
+  first200chars?: string;
+  reason?: string;
+}
 
 export interface SebiOfferDocumentRecord {
   listType: SebiListType;
@@ -541,6 +567,26 @@ export interface SubscriptionColumnsDebugInfo {
   rows: SubscriptionDebugRow[];
 }
 
+export interface NseIpoDetailRecord {
+  symbol: string;
+  series: string;
+  companyName: string;
+  boardType?: BoardType;
+  smeExchange?: SmeExchange;
+  faceValue?: number;
+  issueSizeRaw?: string;
+  issueSizeParsed: boolean;
+  freshIssueCr: number | null;
+  ofsCr: number | null;
+  brlms?: string[];
+  registrarRaw?: string;
+  detectedRegistrarName?: string;
+  bidCloseTimeIst?: string;
+  upiCutoffTimeIst?: string;
+  rhpArchiveFound: boolean;
+  rhpArchiveHost?: string;
+}
+
 export interface SourceFetchResult {
   sourceName: string;
   kind: "catalog" | "subscription";
@@ -550,6 +596,7 @@ export interface SourceFetchResult {
   httpStatus?: number;
   ipoRecords: RawIpoRecord[];
   subscriptionRecords: RawSubscriptionRecord[];
+  nseIpoDetails?: NseIpoDetailRecord[];
   error?: string;
   usedGeminiFallback?: boolean;
   subscriptionDebug?: SubscriptionColumnsDebugInfo;

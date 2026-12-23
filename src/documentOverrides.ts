@@ -13,7 +13,9 @@ export const ALLOWED_OFFER_DOCUMENT_HOSTS: ReadonlySet<string> = new Set<string>
   "www.nseindia.com",
   "www.nseindia.in",
   "www.bseindia.com",
-  "bseindia.com"
+  "bseindia.com",
+  "bsesme.com",
+  "www.bsesme.com"
 ]);
 
 /** Primary path: `documents/overrides.json` at the `ipo-data-sync` repo root. */
@@ -65,7 +67,14 @@ export function deriveOfferDocumentSource(urlOrHost: string | null | undefined):
   ) {
     return "NSE";
   }
-  if (host === "www.bseindia.com" || host === "bseindia.com") return "BSE";
+  if (
+    host === "www.bseindia.com" ||
+    host === "bseindia.com" ||
+    host === "bsesme.com" ||
+    host === "www.bsesme.com"
+  ) {
+    return "BSE";
+  }
   return "";
 }
 
@@ -117,6 +126,19 @@ export function validateOfferDocumentUrl(raw: unknown): DocumentUrlValidationRes
   const source = deriveOfferDocumentSource(host);
   if (!source) {
     return { ok: false, reason: "disallowed_host" };
+  }
+
+  // For BSE .zip documents, strictly require path inside /downloads/ipo/ without traversal
+  const lowerPath = parsed.pathname.toLowerCase();
+  if (lowerPath.endsWith(".zip")) {
+    if (
+      source !== "BSE" ||
+      !lowerPath.startsWith("/downloads/ipo/") ||
+      lowerPath.includes("..") ||
+      /%2e%2e/i.test(trimmed)
+    ) {
+      return { ok: false, reason: "disallowed_zip_path" };
+    }
   }
 
   return { ok: true, url: trimmed, source };

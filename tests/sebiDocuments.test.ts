@@ -134,6 +134,27 @@ describe("SEBI offer document classification & URL validation", () => {
     expect(
       classifySebiDocumentTitle("draft", "Acme Solar Limited - Draft Red Herring Prospectus")
     ).toBe("drhpUrl");
+
+    expect(
+      classifySebiDocumentTitle(
+        "draft",
+        "Maharashtra State Electricity Distribution Company Limited - DRHP - Draft Abridged Prospectus"
+      )
+    ).toBe("drhpUrl");
+
+    expect(
+      classifySebiDocumentTitle("draft", "ECO FUEL SYSTEMS (INDIA) LIMITED - RHP")
+    ).toBe("rhpUrl");
+
+    expect(
+      canonicalOfferDocKey(
+        extractCompanyNameFromSebiTitle("ECO FUEL SYSTEMS (INDIA) LIMITED - RHP")
+      )
+    ).toBe(canonicalOfferDocKey("Eco Fuel Systems (India) Limited"));
+
+    expect(
+      classifySebiDocumentTitle("draft", "ECO FUEL SYSTEMS (INDIA) LIMITED - Addendum to RHP")
+    ).toBeNull();
   });
 
   it("rejects Corrigendum, Addendum, Notice, and Price Band titles", () => {

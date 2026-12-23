@@ -58,6 +58,7 @@ import type {
   ItemSourceCounts,
   KeptStoredValueField,
   KeptStoredValueNotice,
+  NseIpoDetailRecord,
   ListedLiteIpoItem,
   ListingPriceNameMismatchNotice,
   MergeConflict,
@@ -3459,6 +3460,14 @@ export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleIt
       })
     : "";
   merged.documentsUpdatedAtMs = hasAnyDoc ? mergedDocsUpdatedAt : null;
+  if (hasAnyDoc) {
+    const mergedDocFormat = primary.docFormat ?? secondary.docFormat;
+    if (mergedDocFormat === "pdf" || mergedDocFormat === "zip") {
+      merged.docFormat = mergedDocFormat;
+    }
+  } else {
+    delete merged.docFormat;
+  }
   if (primary.businessOverview?.text?.trim()) {
     merged.businessOverview = primary.businessOverview;
   } else if (secondary.businessOverview?.text?.trim()) {
@@ -3472,6 +3481,36 @@ export function mergeDuplicateBundleItems(rawA: IpoBundleItem, rawB: IpoBundleIt
     merged.objectsOfIssue = primary.objectsOfIssue;
   } else if (Array.isArray(secondary.objectsOfIssue)) {
     merged.objectsOfIssue = secondary.objectsOfIssue;
+  }
+  if (primary.faceValue !== undefined) {
+    merged.faceValue = primary.faceValue;
+  } else if (secondary.faceValue !== undefined) {
+    merged.faceValue = secondary.faceValue;
+  }
+  if (primary.freshIssueCr !== undefined) {
+    merged.freshIssueCr = primary.freshIssueCr;
+  } else if (secondary.freshIssueCr !== undefined) {
+    merged.freshIssueCr = secondary.freshIssueCr;
+  }
+  if (primary.ofsCr !== undefined) {
+    merged.ofsCr = primary.ofsCr;
+  } else if (secondary.ofsCr !== undefined) {
+    merged.ofsCr = secondary.ofsCr;
+  }
+  if (primary.brlms && primary.brlms.length > 0) {
+    merged.brlms = primary.brlms;
+  } else if (secondary.brlms && secondary.brlms.length > 0) {
+    merged.brlms = secondary.brlms;
+  }
+  if (primary.bidCloseTimeIst?.trim()) {
+    merged.bidCloseTimeIst = primary.bidCloseTimeIst.trim();
+  } else if (secondary.bidCloseTimeIst?.trim()) {
+    merged.bidCloseTimeIst = secondary.bidCloseTimeIst.trim();
+  }
+  if (primary.upiCutoffTimeIst?.trim()) {
+    merged.upiCutoffTimeIst = primary.upiCutoffTimeIst.trim();
+  } else if (secondary.upiCutoffTimeIst?.trim()) {
+    merged.upiCutoffTimeIst = secondary.upiCutoffTimeIst.trim();
   }
   if (!mergedHasAnySubMetric) {
     delete merged.subTotalSource;
@@ -4845,6 +4884,13 @@ export function computeIposHash(ipos: IpoBundleItem[]): string {
         rhpUrl: item.rhpUrl ?? "",
         prospectusUrl: item.prospectusUrl ?? "",
         documentsSource: item.documentsSource ?? "",
+        docFormat: item.docFormat ?? "",
+        faceValue: item.faceValue ?? null,
+        freshIssueCr: item.freshIssueCr ?? null,
+        ofsCr: item.ofsCr ?? null,
+        brlms: item.brlms ?? [],
+        bidCloseTimeIst: item.bidCloseTimeIst ?? "",
+        upiCutoffTimeIst: item.upiCutoffTimeIst ?? "",
         businessOverview: item.businessOverview ?? null,
         objectsOfIssue: item.objectsOfIssue ?? [],
         sources: [...(item.sources ?? [])].map(sanitizeSourceName).sort()
@@ -5363,12 +5409,33 @@ export function mergeIpoCatalogWithStats(
             Number.isFinite(matchedExisting.documentsUpdatedAtMs)
               ? matchedExisting.documentsUpdatedAtMs
               : null;
+          if (matchedExisting.docFormat === "pdf" || matchedExisting.docFormat === "zip") {
+            target.docFormat = matchedExisting.docFormat;
+          }
         }
         if (matchedExisting.businessOverview?.text?.trim()) {
           target.businessOverview = matchedExisting.businessOverview;
         }
         if (Array.isArray(matchedExisting.objectsOfIssue)) {
           target.objectsOfIssue = matchedExisting.objectsOfIssue;
+        }
+        if (typeof matchedExisting.faceValue === "number" && matchedExisting.faceValue > 0) {
+          target.faceValue = matchedExisting.faceValue;
+        }
+        if (matchedExisting.freshIssueCr !== undefined) {
+          target.freshIssueCr = matchedExisting.freshIssueCr;
+        }
+        if (matchedExisting.ofsCr !== undefined) {
+          target.ofsCr = matchedExisting.ofsCr;
+        }
+        if (Array.isArray(matchedExisting.brlms) && matchedExisting.brlms.length > 0) {
+          target.brlms = matchedExisting.brlms;
+        }
+        if (matchedExisting.bidCloseTimeIst?.trim()) {
+          target.bidCloseTimeIst = matchedExisting.bidCloseTimeIst.trim();
+        }
+        if (matchedExisting.upiCutoffTimeIst?.trim()) {
+          target.upiCutoffTimeIst = matchedExisting.upiCutoffTimeIst.trim();
         }
       }
     }
@@ -6402,4 +6469,222 @@ export function mergeIpoCatalog(
     maxIposListed,
     overrides
   ).ipos;
+}
+
+export interface ApplyNseIpoDetailsResult {
+  items: IpoBundleItem[];
+  appliedIds: string[];
+  registrarMismatchCount: number;
+}
+
+/**
+ * Applies official NSE `/api/ipo-detail` offer facts to active (non-listed) IPO items.
+ *
+ * Precedence:
+ * - Admin overrides (registrar overrides / confirmed registrar) ALWAYS win.
+ * - NSE ipo-detail (official) wins over aggregator values for `faceValue`, `freshIssueCr`,
+ *   `ofsCr`, `brlms`, `bidCloseTimeIst`, and `upiCutoffTimeIst`, logging `offerFactsFromNse`
+ *   whenever a value changes.
+ * - For `freshIssueCr` + `ofsCr`, enforces ±1% sanity check against `item.issueSizeCr` when
+ *   `item.issueSizeCr > 0`; on mismatch, logs `nse_ipo_detail_issue_size_mismatch` and sets
+ *   both to `null`.
+ * - Registrar is verification-only: NEVER overwrites override/confirmed registrar; logs
+ *   `registrarMismatch` if NSE differs from current/override registrar.
+ * - NEVER writes any RHP archive URL into the bundle.
+ */
+export function applyNseIpoDetailsToBundle(
+  items: IpoBundleItem[],
+  details: readonly NseIpoDetailRecord[],
+  overrides: readonly IpoOverrideRecord[] = [],
+  fileOverrides?: LoadedRegistrarOverrides,
+  nowMs: number = Date.now(),
+  log?: (line: string) => void
+): ApplyNseIpoDetailsResult {
+  if (!details || details.length === 0) {
+    return { items, appliedIds: [], registrarMismatchCount: 0 };
+  }
+
+  const lookup = buildOverrideLookup(overrides);
+  const bySymbol = new Map<string, NseIpoDetailRecord>();
+  for (const d of details) {
+    const sym = d.symbol.trim().toUpperCase();
+    if (sym && !bySymbol.has(sym)) {
+      bySymbol.set(sym, d);
+    }
+  }
+
+  const appliedIds: string[] = [];
+  let registrarMismatchCount = 0;
+
+  const updated = items.map((item) => {
+    if (isItemEffectivelyListed(item, nowMs)) {
+      return item;
+    }
+
+    const itemSym = item.nseSymbol?.trim().toUpperCase();
+    const detail =
+      (itemSym ? bySymbol.get(itemSym) : undefined) ??
+      details.find((d) =>
+        areSameCompany(
+          {
+            companyName: d.companyName,
+            boardType: d.boardType ?? item.boardType
+          },
+          item
+        )
+      );
+    if (!detail) return item;
+
+    let changed = false;
+    const next: IpoBundleItem = { ...item };
+
+    const logOfferFact = (field: string, oldValue: unknown, newValue: unknown): void => {
+      log?.(
+        JSON.stringify({
+          event: "offerFactsFromNse",
+          id: item.id,
+          companyName: item.companyName,
+          symbol: detail.symbol,
+          field,
+          oldValue: oldValue ?? null,
+          newValue: newValue ?? null
+        })
+      );
+    };
+
+    if (typeof detail.faceValue === "number" && Number.isFinite(detail.faceValue) && detail.faceValue > 0) {
+      if (next.faceValue !== detail.faceValue) {
+        logOfferFact("faceValue", next.faceValue, detail.faceValue);
+        next.faceValue = detail.faceValue;
+        changed = true;
+      }
+    }
+
+    if (detail.issueSizeParsed) {
+      const sumCr = (detail.freshIssueCr ?? 0) + (detail.ofsCr ?? 0);
+      const hasBaseline = typeof item.issueSizeCr === "number" && Number.isFinite(item.issueSizeCr) && item.issueSizeCr > 0;
+      const withinTolerance =
+        !hasBaseline || Math.abs(sumCr - item.issueSizeCr) / item.issueSizeCr <= 0.01;
+
+      if (!withinTolerance) {
+        log?.(
+          JSON.stringify({
+            event: "nse_ipo_detail_issue_size_mismatch",
+            id: item.id,
+            companyName: item.companyName,
+            symbol: detail.symbol,
+            freshIssueCr: detail.freshIssueCr,
+            ofsCr: detail.ofsCr,
+            sumCr: Math.round(sumCr * 10000) / 10000,
+            issueSizeCr: item.issueSizeCr
+          })
+        );
+        if (next.freshIssueCr !== null || next.ofsCr !== null) {
+          logOfferFact("issueSizeSplit", { freshIssueCr: next.freshIssueCr ?? null, ofsCr: next.ofsCr ?? null }, { freshIssueCr: null, ofsCr: null });
+          next.freshIssueCr = null;
+          next.ofsCr = null;
+          changed = true;
+        }
+      } else {
+        const nextFresh = detail.freshIssueCr;
+        const nextOfs = detail.ofsCr;
+        if (next.freshIssueCr !== nextFresh || next.ofsCr !== nextOfs) {
+          logOfferFact(
+            "issueSizeSplit",
+            { freshIssueCr: next.freshIssueCr ?? null, ofsCr: next.ofsCr ?? null },
+            { freshIssueCr: nextFresh, ofsCr: nextOfs }
+          );
+          next.freshIssueCr = nextFresh;
+          next.ofsCr = nextOfs;
+          changed = true;
+        }
+      }
+    }
+
+    if (Array.isArray(detail.brlms) && detail.brlms.length > 0) {
+      const prevJson = JSON.stringify(next.brlms ?? []);
+      const nextJson = JSON.stringify(detail.brlms);
+      if (prevJson !== nextJson) {
+        logOfferFact("brlms", next.brlms ?? [], detail.brlms);
+        next.brlms = [...detail.brlms];
+        changed = true;
+      }
+    }
+
+    if (detail.bidCloseTimeIst?.trim()) {
+      const val = detail.bidCloseTimeIst.trim();
+      if (next.bidCloseTimeIst !== val) {
+        logOfferFact("bidCloseTimeIst", next.bidCloseTimeIst, val);
+        next.bidCloseTimeIst = val;
+        changed = true;
+      }
+    }
+
+    if (detail.upiCutoffTimeIst?.trim()) {
+      const val = detail.upiCutoffTimeIst.trim();
+      if (next.upiCutoffTimeIst !== val) {
+        logOfferFact("upiCutoffTimeIst", next.upiCutoffTimeIst, val);
+        next.upiCutoffTimeIst = val;
+        changed = true;
+      }
+    }
+
+    // Registrar verification ONLY — never overwrite override or stored confirmed registrar!
+    if (detail.detectedRegistrarName) {
+      const itemCanonical = canonicalComparisonName(item.companyName || item.normalizedKey);
+      const fileMatched =
+        fileOverrides && fileOverrides.byCanonicalName.size > 0 && itemCanonical
+          ? fileOverrides.byCanonicalName.get(itemCanonical)
+          : undefined;
+
+      const matchedOverride = findMatchingOverride(item, lookup);
+      const overrideName = matchedOverride?.registrarName?.trim() ?? "";
+      const rawOverrideUrl = matchedOverride?.registrarUrl?.trim() ?? "";
+      const overrideUrl =
+        rawOverrideUrl && !isBlockedRegistrarUrl(rawOverrideUrl) ? rawOverrideUrl : "";
+      const firestoreMatched =
+        overrideName || overrideUrl
+          ? (overrideName ? registrarByName(overrideName) : null) ??
+            (overrideUrl ? registrarFromUrl(overrideUrl) : null) ??
+            (overrideName ? detectRegistrar(overrideName) : null)
+          : null;
+
+      const isOverride = Boolean(fileMatched || firestoreMatched);
+      const currentRegistrarName =
+        fileMatched?.name ??
+        firestoreMatched?.name ??
+        (item.registrarName?.trim() || "");
+
+      if (
+        currentRegistrarName &&
+        currentRegistrarName.toLowerCase() !== detail.detectedRegistrarName.toLowerCase()
+      ) {
+        registrarMismatchCount += 1;
+        log?.(
+          JSON.stringify({
+            event: "registrarMismatch",
+            id: item.id,
+            companyName: item.companyName,
+            symbol: detail.symbol,
+            nseRegistrar: detail.detectedRegistrarName,
+            ...(detail.registrarRaw ? { nseRegistrarRaw: detail.registrarRaw } : {}),
+            currentRegistrar: currentRegistrarName,
+            isOverride
+          })
+        );
+      }
+    }
+
+    if (changed) {
+      appliedIds.push(item.id);
+      return next;
+    }
+    return item;
+  });
+
+  return {
+    items: updated,
+    appliedIds,
+    registrarMismatchCount
+  };
 }

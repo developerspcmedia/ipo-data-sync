@@ -23,6 +23,7 @@ import {
 import {
   extractNseBidDetailsLayout,
   parseNseBidDetailsPayload,
+  parseNseIpoDetailJson,
   parseNseIpoJson,
   parseNseSubscriptionJson
 } from "./parsers/nse.js";
@@ -30,6 +31,7 @@ import type {
   InvestorGainDailyTarget,
   IpoBundleItem,
   LiveNseSymbolTarget,
+  NseIpoDetailRecord,
   RawIpoRecord,
   RawSubscriptionRecord,
   SourceFetchResult
@@ -114,6 +116,36 @@ export function buildNseBidDetailsReferer(
   baseUrl?: string
 ): string {
   return `${resolveNseBaseUrl(baseUrl)}/market-data/issue-information?symbol=${encodeURIComponent(symbol)}&series=${encodeURIComponent(series)}&type=Active`;
+}
+
+export const MAX_NSE_IPO_DETAIL_CALLS_PER_RUN = 15;
+
+export function buildNseIpoDetailUrl(
+  symbol: string,
+  series: string,
+  baseUrl?: string
+): string {
+  return `${resolveNseBaseUrl(baseUrl)}/api/ipo-detail?symbol=${encodeURIComponent(symbol)}&series=${encodeURIComponent(series)}`;
+}
+
+export function buildNseIpoDetailReferer(
+  symbol: string,
+  series: string,
+  baseUrl?: string
+): string {
+  return `${resolveNseBaseUrl(baseUrl)}/market-data/issue-information?symbol=${encodeURIComponent(symbol)}&series=${encodeURIComponent(series)}&type=Active`;
+}
+
+export function hasCompleteNseOfferFacts(item: IpoBundleItem | undefined): boolean {
+  if (!item) return false;
+  const hasFaceValue = typeof item.faceValue === "number" && Number.isFinite(item.faceValue) && item.faceValue > 0;
+  const hasIssueSizeSplit =
+    (typeof item.freshIssueCr === "number" && Number.isFinite(item.freshIssueCr) && item.freshIssueCr > 0) ||
+    (typeof item.ofsCr === "number" && Number.isFinite(item.ofsCr) && item.ofsCr > 0);
+  const hasBrlms = Array.isArray(item.brlms) && item.brlms.length > 0;
+  const hasBidCloseTime = Boolean(item.bidCloseTimeIst?.trim());
+  const hasUpiCutoffTime = Boolean(item.upiCutoffTimeIst?.trim());
+  return hasFaceValue && hasIssueSizeSplit && hasBrlms && hasBidCloseTime && hasUpiCutoffTime;
 }
 
 interface SourceTask {
@@ -607,6 +639,179 @@ export async function fetchNseBidDetailsForLiveIpos(
   return results;
 }
 
+/**
+ * Fetches NSE official issue facts (`GET /api/ipo-detail?symbol=<SYMBOL>&series=<SERIES>`)
+ * for active (non-listed) NSE IPOs on catalog runs only, capped at 15 HTTP calls per run.
+ * - Reuses the same warm-up, cookie jar, headers, retry, polite delay, and block guard.
+ * - MAINBOARD uses `series=EQ`; SME uses remembered series then `SM -> SME -> EQ`.
+ * - Skips `BSE_SME`-only IPOs.
+ * - Emits ONE structured `nse_ipo_detail` summary event with counts and field coverage.
+ * - Logs status + first 200 chars of body on failure (never cookies); individual failures do not abort.
+ */
+export async function fetchNseIpoDetailsForActiveIpos(
+  client: PoliteHttpClient,
+  targets: LiveNseSymbolTarget[],
+  log: (line: string) => void = console.log,
+  initialRememberedSmeSeries?: string | null,
+  maxCalls: number = MAX_NSE_IPO_DETAIL_CALLS_PER_RUN
+): Promise<NseIpoDetailRecord[]> {
+  if (client.isNseBlocked?.()) {
+    return [];
+  }
+
+  if (initialRememberedSmeSeries !== undefined && initialRememberedSmeSeries !== null) {
+    setRememberedNseSmeSeries(initialRememberedSmeSeries);
+  }
+
+  const dedupedTargets = new Map<string, LiveNseSymbolTarget>();
+  for (const target of targets) {
+    const sym = target.symbol.trim().toUpperCase();
+    if (!sym) continue;
+    if (target.boardType === "SME" && target.smeExchange === "BSE_SME") continue;
+    if (!dedupedTargets.has(sym)) {
+      dedupedTargets.set(sym, {
+        symbol: sym,
+        companyName: target.companyName,
+        boardType: target.boardType,
+        smeExchange: target.smeExchange
+      });
+    }
+  }
+
+  const results: NseIpoDetailRecord[] = [];
+  const callCap = Math.max(0, Math.floor(maxCalls));
+  let callsMade = 0;
+  let attempted = 0;
+  let ok = 0;
+  let failed = 0;
+  const fieldCoverage = {
+    faceValue: 0,
+    issueSize: 0,
+    brlm: 0,
+    registrar: 0,
+    timings: 0,
+    rhp: 0
+  };
+
+  for (const target of dedupedTargets.values()) {
+    if (client.isNseBlocked?.() || callsMade >= callCap) {
+      break;
+    }
+
+    const isSme = target.boardType === "SME";
+    const seriesOrder: string[] = isSme
+      ? rememberedNseSmeSeries
+        ? [
+            rememberedNseSmeSeries,
+            ...NSE_SME_SERIES_FALLBACK.filter((s) => s !== rememberedNseSmeSeries)
+          ]
+        : [...NSE_SME_SERIES_FALLBACK]
+      : ["EQ"];
+
+    attempted += 1;
+    let succeeded = false;
+    let blockedDuringTarget = false;
+    let lastAttempt:
+      | { series: string; status: number; body: string; error?: string }
+      | undefined;
+
+    for (const series of seriesOrder) {
+      if (client.isNseBlocked?.()) {
+        blockedDuringTarget = true;
+        break;
+      }
+      if (callsMade >= callCap) {
+        break;
+      }
+
+      callsMade += 1;
+      const activeBaseUrl = client.getNseBaseUrl?.() ?? resolveNseBaseUrl();
+      const url = buildNseIpoDetailUrl(target.symbol, series, activeBaseUrl);
+      const referer = buildNseIpoDetailReferer(target.symbol, series, activeBaseUrl);
+
+      try {
+        const res = await client.fetchNseJson(url, referer, log);
+        if (res.blocked || client.isNseBlocked?.()) {
+          blockedDuringTarget = true;
+          break;
+        }
+        lastAttempt = { series, status: res.status, body: res.body, error: res.error };
+
+        if (res.ok && res.body) {
+          const parsed = parseNseIpoDetailJson(res.body, {
+            symbol: target.symbol,
+            series,
+            companyName: target.companyName,
+            boardType: target.boardType,
+            smeExchange: target.smeExchange
+          });
+          if (parsed) {
+            if (isSme) {
+              setRememberedNseSmeSeries(series);
+            }
+            results.push(parsed);
+            succeeded = true;
+            ok += 1;
+            if (parsed.faceValue !== undefined) fieldCoverage.faceValue += 1;
+            if (parsed.issueSizeParsed) fieldCoverage.issueSize += 1;
+            if (parsed.brlms && parsed.brlms.length > 0) fieldCoverage.brlm += 1;
+            if (parsed.detectedRegistrarName || parsed.registrarRaw) fieldCoverage.registrar += 1;
+            if (parsed.bidCloseTimeIst || parsed.upiCutoffTimeIst) fieldCoverage.timings += 1;
+            if (parsed.rhpArchiveFound) fieldCoverage.rhp += 1;
+            if (parsed.rhpArchiveHost || parsed.rhpArchiveFound) {
+              log(
+                JSON.stringify({
+                  event: "nse_ipo_detail_rhp",
+                  symbol: parsed.symbol,
+                  series: parsed.series,
+                  rhpArchiveFound: parsed.rhpArchiveFound,
+                  host: parsed.rhpArchiveHost ?? ""
+                })
+              );
+            }
+            break;
+          }
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        lastAttempt = { series, status: 0, body: "", error: message.slice(0, 120) };
+      }
+    }
+
+    if (blockedDuringTarget) {
+      break;
+    }
+
+    if (!succeeded) {
+      failed += 1;
+      if (lastAttempt) {
+        log(
+          JSON.stringify({
+            event: "nse_ipo_detail_failed",
+            symbol: target.symbol,
+            series: lastAttempt.series,
+            status: lastAttempt.status,
+            bodySample: lastAttempt.body.slice(0, 200),
+            ...(lastAttempt.error ? { error: lastAttempt.error.slice(0, 120) } : {})
+          })
+        );
+      }
+    }
+  }
+
+  log(
+    JSON.stringify({
+      event: "nse_ipo_detail",
+      attempted,
+      ok,
+      failed,
+      fieldCoverage
+    })
+  );
+
+  return results;
+}
+
 function buildNseTask(
   client: PoliteHttpClient,
   sourceName: string,
@@ -954,6 +1159,106 @@ export async function fetchAllEnabledSources(
           httpStatus: 200,
           ipoRecords: [],
           subscriptionRecords: bidDetailRecords
+        });
+      }
+    }
+  }
+
+  // Fetch NSE official offer facts (`GET /api/ipo-detail`) ONLY on catalog runs for active
+  // (non-listed) NSE IPOs missing offer facts, capped at 15 HTTP calls per run.
+  if (phases.runCatalog && !client.isNseBlocked?.()) {
+    const existingBySymbol = new Map<string, IpoBundleItem>();
+    for (const item of existingItems) {
+      const sym = item.nseSymbol?.trim().toUpperCase();
+      if (sym && !existingBySymbol.has(sym)) {
+        existingBySymbol.set(sym, item);
+      }
+    }
+
+    const detailTargetMap = new Map<string, LiveNseSymbolTarget>();
+    const considerTarget = (target: LiveNseSymbolTarget, listedHint: boolean): void => {
+      if (listedHint) return;
+      const sym = target.symbol.trim().toUpperCase();
+      if (!sym) return;
+      if (target.boardType === "SME" && target.smeExchange === "BSE_SME") return;
+      const existing =
+        existingBySymbol.get(sym) ??
+        existingItems.find((e) =>
+          areSameCompany(e, {
+            companyName: target.companyName,
+            boardType: target.boardType ?? e.boardType
+          })
+        );
+      if (existing && isItemEffectivelyListed(existing, nowMs)) return;
+      if (hasCompleteNseOfferFacts(existing)) return;
+      if (!detailTargetMap.has(sym)) {
+        detailTargetMap.set(sym, {
+          symbol: sym,
+          companyName: target.companyName,
+          boardType: target.boardType ?? existing?.boardType,
+          smeExchange: target.smeExchange ?? existing?.smeExchange
+        });
+      }
+    };
+
+    for (const item of existingItems) {
+      if (!item.nseSymbol?.trim()) continue;
+      considerTarget(
+        {
+          symbol: item.nseSymbol,
+          companyName: item.companyName,
+          boardType: item.boardType,
+          smeExchange: item.smeExchange
+        },
+        isItemEffectivelyListed(item, nowMs)
+      );
+    }
+    for (const r of results) {
+      if (!r.ok || r.sourceName !== "nse_current") continue;
+      for (const ipo of r.ipoRecords) {
+        if (!ipo.nseSymbol?.trim()) continue;
+        const listed =
+          ipo.statusHint === "LISTED" ||
+          isIpoListed(
+            {
+              closeDate: ipo.closeDate ?? "",
+              listingDate: ipo.listingDate ?? ""
+            },
+            nowMs
+          );
+        considerTarget(
+          {
+            symbol: ipo.nseSymbol,
+            companyName: ipo.companyName,
+            boardType: ipo.boardType,
+            smeExchange: ipo.smeExchange
+          },
+          listed
+        );
+      }
+    }
+    for (const t of liveNseSymbols) {
+      considerTarget(t, false);
+    }
+
+    const detailTargets = Array.from(detailTargetMap.values());
+    if (detailTargets.length > 0 && !client.isNseBlocked?.()) {
+      const detailRecords = await fetchNseIpoDetailsForActiveIpos(
+        client,
+        detailTargets,
+        log,
+        rememberedSmeSeries,
+        MAX_NSE_IPO_DETAIL_CALLS_PER_RUN
+      );
+      if (detailRecords.length > 0) {
+        results.push({
+          sourceName: "nse_ipo_detail",
+          kind: "catalog",
+          ok: true,
+          httpStatus: 200,
+          ipoRecords: [],
+          subscriptionRecords: [],
+          nseIpoDetails: detailRecords
         });
       }
     }

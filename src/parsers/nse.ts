@@ -5,9 +5,11 @@ import {
   isPlaceholderCompanyName,
   isWithdrawnOrCancelled
 } from "../normalize.js";
+import { detectRegistrar } from "../registrars.js";
 import type {
   BoardType,
   IpoStatus,
+  NseIpoDetailRecord,
   RawIpoRecord,
   RawSubscriptionRecord,
   SmeExchange
@@ -741,4 +743,313 @@ export function parseNseBidDetailsJson(
   nowMs: number = Date.now()
 ): RawSubscriptionRecord | null {
   return parseNseBidDetailsPayload(jsonText, target, sourceName, nowMs)?.record ?? null;
+}
+
+const ALLOWED_NSE_ARCHIVE_HOST = "nsearchives.nseindia.com";
+
+function normalizeTimeTo24h(hourStr: string, minStr: string, meridiemRaw: string): string | undefined {
+  const hour12 = Number.parseInt(hourStr, 10);
+  const minute = Number.parseInt(minStr, 10);
+  if (!Number.isInteger(hour12) || hour12 < 1 || hour12 > 12) return undefined;
+  if (!Number.isInteger(minute) || minute < 0 || minute > 59) return undefined;
+  const meridiem = meridiemRaw.replace(/[.\s]/g, "").toUpperCase();
+  let hour24 = hour12;
+  if (meridiem === "AM") {
+    hour24 = hour12 === 12 ? 0 : hour12;
+  } else if (meridiem === "PM") {
+    hour24 = hour12 === 12 ? 12 : hour12 + 12;
+  } else {
+    return undefined;
+  }
+  return `${String(hour24).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+function roundTo4(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
+function parseAmountToCr(segment: string): number | null {
+  const withCurrency = segment.match(
+    /(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?|crs?)\b/i
+  );
+  const match =
+    withCurrency ?? segment.match(/([\d,]+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?|crs?)\b/i);
+  if (!match) return null;
+  const rawNum = Number.parseFloat(match[1].replace(/,/g, ""));
+  if (!Number.isFinite(rawNum) || rawNum <= 0) return null;
+  const unit = match[2].toLowerCase();
+  if (unit.startsWith("lakh") || unit.startsWith("lac")) {
+    return roundTo4(rawNum / 100);
+  }
+  if (unit.startsWith("crore") || unit.startsWith("cr")) {
+    return roundTo4(rawNum);
+  }
+  return null;
+}
+
+export function parseNseIssueSizeSplit(rawValue: string): {
+  freshIssueCr: number | null;
+  ofsCr: number | null;
+  parsed: boolean;
+} {
+  const text = rawValue.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return { freshIssueCr: null, ofsCr: null, parsed: false };
+
+  const markers: Array<{ kind: "fresh" | "ofs"; index: number }> = [];
+  const freshRegex = /\bfresh\s+issue\b/gi;
+  const ofsRegex = /\boffer\s+for\s+sale\b|\bofs\b/gi;
+
+  let m: RegExpExecArray | null;
+  while ((m = freshRegex.exec(text)) !== null) {
+    markers.push({ kind: "fresh", index: m.index });
+  }
+  while ((m = ofsRegex.exec(text)) !== null) {
+    markers.push({ kind: "ofs", index: m.index });
+  }
+
+  if (markers.length === 0) {
+    return { freshIssueCr: null, ofsCr: null, parsed: false };
+  }
+
+  markers.sort((a, b) => a.index - b.index);
+
+  let freshIssueCr: number | null = null;
+  let ofsCr: number | null = null;
+
+  for (let i = 0; i < markers.length; i++) {
+    const start = markers[i].index;
+    const end = i + 1 < markers.length ? markers[i + 1].index : text.length;
+    const slice = text.slice(start, end);
+    const amountCr = parseAmountToCr(slice);
+    if (amountCr === null) continue;
+    if (markers[i].kind === "fresh" && freshIssueCr === null) {
+      freshIssueCr = amountCr;
+    } else if (markers[i].kind === "ofs" && ofsCr === null) {
+      ofsCr = amountCr;
+    }
+  }
+
+  return {
+    freshIssueCr,
+    ofsCr,
+    parsed: freshIssueCr !== null || ofsCr !== null
+  };
+}
+
+function parseNseFaceValue(rawValue: string): number | undefined {
+  const text = rawValue.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return undefined;
+  const match = text.match(/(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)/i);
+  if (!match) return undefined;
+  const parsed = Number.parseFloat(match[1].replace(/,/g, ""));
+  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
+  return parsed;
+}
+
+function parseNseBrlms(rawValue: string): string[] {
+  const text = stripHtml(rawValue).replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return [];
+  const parts = text.split(/[,;]|\s+and\s+/i);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const cleaned = part.trim().replace(/\.+$/, "").trim();
+    if (!cleaned) continue;
+    const lower = cleaned.toLowerCase();
+    if (lower === "-" || lower === "na" || lower === "n/a" || lower === "nil" || lower === "none") {
+      continue;
+    }
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function parseNseBidCloseTimeIst(rawValue: string): string | undefined {
+  const text = rawValue.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return undefined;
+  const match = text.match(
+    /bidding\s+timings?\s+on\s+issue\s+closure\s+(?:up\s*to|upto|till|until)\s+(\d{1,2})\s*[:.]\s*(\d{2})\s*(a\.?\s*m\.?|p\.?\s*m\.?)/i
+  );
+  if (!match) return undefined;
+  return normalizeTimeTo24h(match[1], match[2], match[3]);
+}
+
+function parseNseUpiCutoffTimeIst(rawValue: string): string | undefined {
+  const text = rawValue.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return undefined;
+  const match = text.match(/(\d{1,2})\s*[:.]\s*(\d{2})\s*(a\.?\s*m\.?|p\.?\s*m\.?)/i);
+  if (!match) return undefined;
+  return normalizeTimeTo24h(match[1], match[2], match[3]);
+}
+
+function inspectNseRhpArchiveValue(rawValue: string): {
+  rhpArchiveFound: boolean;
+  rhpArchiveHost?: string;
+} {
+  const text = rawValue.replace(/\u00a0/g, " ").trim();
+  if (!text) return { rhpArchiveFound: false };
+  const urlMatch = text.match(/https?:\/\/[^\s"'<>]+/i);
+  const candidate = urlMatch ? urlMatch[0] : text;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:") {
+      return { rhpArchiveFound: false, rhpArchiveHost: parsed.hostname.toLowerCase() };
+    }
+    if (parsed.username || parsed.password || parsed.port) {
+      return { rhpArchiveFound: false, rhpArchiveHost: parsed.hostname.toLowerCase() };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === ALLOWED_NSE_ARCHIVE_HOST) {
+      return { rhpArchiveFound: true, rhpArchiveHost: host };
+    }
+    return { rhpArchiveFound: false, rhpArchiveHost: host };
+  } catch {
+    return { rhpArchiveFound: false };
+  }
+}
+
+/**
+ * Parses NSE `GET /api/ipo-detail?symbol=<SYMBOL>&series=<SERIES>` JSON (`issueInfo.dataList`).
+ * Matches `title` by trim+lowercase, never throws on missing/null values, and NEVER returns the
+ * raw Red Herring Prospectus URL (only host + boolean `rhpArchiveFound`).
+ */
+export function parseNseIpoDetailJson(
+  jsonText: string,
+  target: {
+    symbol: string;
+    series: string;
+    companyName: string;
+    boardType?: BoardType;
+    smeExchange?: SmeExchange;
+  }
+): NseIpoDetailRecord | null {
+  if (!jsonText || !jsonText.trim()) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return null;
+  }
+
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const root = parsed as Record<string, unknown>;
+  const issueInfo =
+    typeof root.issueInfo === "object" && root.issueInfo !== null
+      ? (root.issueInfo as Record<string, unknown>)
+      : null;
+  const dataList = issueInfo && Array.isArray(issueInfo.dataList) ? issueInfo.dataList : null;
+  if (!dataList || dataList.length === 0) return null;
+
+  const symbol = sanitizeNseSymbol(target.symbol) ?? target.symbol.trim().toUpperCase();
+  const series = target.series.trim().toUpperCase();
+  if (!symbol || !series) return null;
+
+  let faceValue: number | undefined;
+  let issueSizeRaw: string | undefined;
+  let issueSizeParsed = false;
+  let freshIssueCr: number | null = null;
+  let ofsCr: number | null = null;
+  let brlms: string[] | undefined;
+  let registrarRaw: string | undefined;
+  let detectedRegistrarName: string | undefined;
+  let bidCloseTimeIst: string | undefined;
+  let upiCutoffTimeIst: string | undefined;
+  let rhpArchiveFound = false;
+  let rhpArchiveHost: string | undefined;
+  let matchedAnyTitle = false;
+
+  for (const entry of dataList) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const row = entry as Record<string, unknown>;
+    const rawTitle = typeof row.title === "string" ? row.title.trim().toLowerCase() : "";
+    const rawValue = typeof row.value === "string" ? row.value.trim() : "";
+    if (!rawTitle || !rawValue) continue;
+
+    if (rawTitle.includes("face value")) {
+      matchedAnyTitle = true;
+      const fv = parseNseFaceValue(rawValue);
+      if (fv !== undefined) faceValue = fv;
+      continue;
+    }
+
+    if (rawTitle.includes("issue size")) {
+      matchedAnyTitle = true;
+      issueSizeRaw = rawValue;
+      const split = parseNseIssueSizeSplit(rawValue);
+      freshIssueCr = split.freshIssueCr;
+      ofsCr = split.ofsCr;
+      issueSizeParsed = split.parsed;
+      continue;
+    }
+
+    if (rawTitle.includes("book running lead manager") || rawTitle === "brlm") {
+      matchedAnyTitle = true;
+      const parsedBrlms = parseNseBrlms(rawValue);
+      if (parsedBrlms.length > 0) brlms = parsedBrlms;
+      continue;
+    }
+
+    if (rawTitle.includes("name of the registrar") || rawTitle === "registrar") {
+      matchedAnyTitle = true;
+      const cleanedReg = stripHtml(rawValue).replace(/\s+/g, " ").trim();
+      if (cleanedReg && cleanedReg !== "-" && cleanedReg.toLowerCase() !== "n/a") {
+        registrarRaw = cleanedReg;
+        const detected = detectRegistrar(cleanedReg);
+        if (detected) {
+          detectedRegistrarName = detected.name;
+        }
+      }
+      continue;
+    }
+
+    if (rawTitle.includes("ipo market timings") || rawTitle.includes("market timings")) {
+      matchedAnyTitle = true;
+      const closeTime = parseNseBidCloseTimeIst(rawValue);
+      if (closeTime) bidCloseTimeIst = closeTime;
+      continue;
+    }
+
+    if (
+      rawTitle.includes("cut-off time for upi mandate") ||
+      rawTitle.includes("cutoff time for upi mandate") ||
+      rawTitle.includes("upi mandate confirmation")
+    ) {
+      matchedAnyTitle = true;
+      const upiTime = parseNseUpiCutoffTimeIst(rawValue);
+      if (upiTime) upiCutoffTimeIst = upiTime;
+      continue;
+    }
+
+    if (rawTitle.includes("red herring prospectus")) {
+      matchedAnyTitle = true;
+      const archive = inspectNseRhpArchiveValue(rawValue);
+      rhpArchiveFound = archive.rhpArchiveFound;
+      rhpArchiveHost = archive.rhpArchiveHost;
+      continue;
+    }
+  }
+
+  if (!matchedAnyTitle) return null;
+
+  return {
+    symbol,
+    series,
+    companyName: target.companyName,
+    ...(target.boardType ? { boardType: target.boardType } : {}),
+    ...(target.smeExchange ? { smeExchange: target.smeExchange } : {}),
+    ...(faceValue !== undefined ? { faceValue } : {}),
+    ...(issueSizeRaw !== undefined ? { issueSizeRaw } : {}),
+    issueSizeParsed,
+    freshIssueCr,
+    ofsCr,
+    ...(brlms !== undefined ? { brlms } : {}),
+    ...(registrarRaw !== undefined ? { registrarRaw } : {}),
+    ...(detectedRegistrarName !== undefined ? { detectedRegistrarName } : {}),
+    ...(bidCloseTimeIst !== undefined ? { bidCloseTimeIst } : {}),
+    ...(upiCutoffTimeIst !== undefined ? { upiCutoffTimeIst } : {}),
+    rhpArchiveFound,
+    ...(rhpArchiveHost !== undefined ? { rhpArchiveHost } : {})
+  };
 }

@@ -1,3 +1,4 @@
+import { applyBseSmeDocumentsToBundle } from "./bseSmeDocuments.js";
 import {
   computeIpoStatus,
   getSubscriptionRefreshPhase,
@@ -10,6 +11,7 @@ import {
 import type { SyncStore } from "./firestore.js";
 import {
   applyListedLiteRecords,
+  applyNseIpoDetailsToBundle,
   applyPriceOverridesWithStats,
   applyRegistrarOverridesWithStats,
   areCanonicalSameCompanyWithDates,
@@ -75,9 +77,11 @@ import {
 } from "./sources.js";
 import type {
   BandRestoredNotice,
+  BseSmeDocumentFetchResult,
   CatalogTriggerReason,
   InvestorGainDailyTarget,
   IpoBundleItem,
+  NseIpoDetailRecord,
   IpoLiveBundleDoc,
   LiveNseSymbolTarget,
   RawIpoRecord,
@@ -316,6 +320,7 @@ export interface RunSyncDependencies {
     context?: FetchSourcesContext
   ) => Promise<SourceFetchResult[]>;
   fetchOfferDocuments?: (listTypes?: readonly SebiListType[]) => Promise<SebiOfferDocumentFetchResult>;
+  fetchBseSmeDocuments?: () => Promise<BseSmeDocumentFetchResult>;
   enrichProspectusSummaries?: (
     items: IpoBundleItem[],
     log?: (line: string) => void,
@@ -784,9 +789,27 @@ export async function runSyncPipeline(
     fileRegistrarOverrides,
     nowMs
   );
+  const allNseIpoDetails: NseIpoDetailRecord[] = [];
+  if (phases.runCatalog) {
+    for (const r of results) {
+      if (r.ok && r.nseIpoDetails && r.nseIpoDetails.length > 0) {
+        allNseIpoDetails.push(...r.nseIpoDetails);
+      }
+    }
+  }
+  const nseDetailApplied = phases.runCatalog && allNseIpoDetails.length > 0
+    ? applyNseIpoDetailsToBundle(
+        registrarResult.items,
+        allNseIpoDetails,
+        overrides,
+        fileRegistrarOverrides,
+        nowMs,
+        log
+      )
+    : { items: registrarResult.items, appliedIds: [], registrarMismatchCount: 0 };
   const issueSizeReconciled = reconcileIssueSizeChanges({
     previousItems: baseList,
-    nextItems: registrarResult.items,
+    nextItems: nseDetailApplied.items,
     recordedChanges: mergeResult.issueSizeChanged,
     ipoRecords: allIpoRecords,
     subRecords: allSubRecords,
@@ -828,8 +851,38 @@ export async function runSyncPipeline(
     nowMs,
     log
   );
+  let itemsAfterBseDocs = offerDocsResult.items;
+  if (phases.runCatalog && deps.fetchBseSmeDocuments) {
+    const hasSmeCandidates = itemsAfterBseDocs.some(
+      (item) => item.boardType === "SME" && !isListed(item, nowMs)
+    );
+    if (hasSmeCandidates) {
+      let fetchedBseDocs: BseSmeDocumentFetchResult | null = null;
+      try {
+        fetchedBseDocs = await deps.fetchBseSmeDocuments();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log(
+          JSON.stringify({
+            event: "bse_sme_documents",
+            ok: false,
+            status: 0,
+            first200chars: message.slice(0, 200)
+          })
+        );
+      }
+      if (fetchedBseDocs?.ok && fetchedBseDocs.documents.length > 0) {
+        itemsAfterBseDocs = applyBseSmeDocumentsToBundle(
+          itemsAfterBseDocs,
+          fetchedBseDocs.documents,
+          nowMs,
+          log
+        ).items;
+      }
+    }
+  }
   let docOverridesResult = {
-    items: offerDocsResult.items,
+    items: itemsAfterBseDocs,
     appliedIds: [] as string[],
     appliedEntries: [] as Array<{
       id: string;
@@ -846,7 +899,7 @@ export async function runSyncPipeline(
           : parseDocumentOverrides(deps.documentOverrides, log)
         : loadDocumentOverridesFromFile(deps.documentOverridesPath, log);
     docOverridesResult = applyDocumentOverridesToBundle(
-      offerDocsResult.items,
+      itemsAfterBseDocs,
       loadedDocumentOverrides,
       nowMs
     );

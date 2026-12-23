@@ -1,3 +1,4 @@
+import { fetchBseSmeDocuments } from "./bseSmeDocuments.js";
 import { FirebaseAdminStore, FIRESTORE_DATABASE_ID } from "./firestore.js";
 import { GeminiFallbackExtractor } from "./geminiFallback.js";
 import { PoliteHttpClient } from "./http.js";
@@ -53,6 +54,7 @@ async function main(): Promise<void> {
       ),
     fetchOfferDocuments: (listTypes) =>
       fetchSebiOfferDocuments(httpClient, console.log, listTypes ? { listTypes } : {}),
+    fetchBseSmeDocuments: () => fetchBseSmeDocuments(httpClient, console.log),
     enrichProspectusSummaries: (items, log, runNowMs, queuePosition) =>
       enrichBundleWithProspectusSummaries(items, {
         httpClient,

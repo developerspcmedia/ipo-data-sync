@@ -101,7 +101,7 @@ export function sanitizeSebiDocumentUrl(raw: string | null | undefined): string 
 
 /**
  * Classifies a SEBI detail page title according to the official list type:
- * - `draft` (`smid=10`): contains "DRHP" or "Draft Red Herring", excluding Addendum/Corrigendum/Notice/Price Band
+ * - `draft` (`smid=10`): contains "DRHP" or "Draft Red Herring" -> `drhpUrl`; else if "RHP" or "Red Herring" -> `rhpUrl` (SME RHPs appear in `smid=10`), excluding Addendum/Corrigendum/Notice/Price Band
  * - `rhp` (`smid=11`): contains "RHP" or "Red Herring" (not Draft/DRHP), excluding Addendum/Corrigendum/Notice/Price Band
  * - `final` (`smid=12`): contains "Prospectus" (not Draft/RHP/Red Herring), excluding Addendum/Corrigendum/Notice/Price Band
  */
@@ -126,7 +126,8 @@ export function classifySebiDocumentTitle(
   const hasProspectus = /\bprospectus\b/i.test(title);
 
   if (listType === "draft") {
-    return hasDrhp ? "drhpUrl" : null;
+    if (hasDrhp) return "drhpUrl";
+    return hasRhp ? "rhpUrl" : null;
   }
 
   if (listType === "rhp") {

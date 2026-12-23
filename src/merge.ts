@@ -82,7 +82,7 @@ import {
   MAX_BIDDING_WINDOW_DAYS
 } from "./validation.js";
 
-export const DEFAULT_MAX_IPOS_ACTIVE = 20;
+export const DEFAULT_MAX_IPOS_ACTIVE = 30;
 export const DEFAULT_MAX_IPOS_LISTED = 16;
 export const DEFAULT_MAX_IPOS = DEFAULT_MAX_IPOS_ACTIVE;
 export const MAX_UNDATED_PRICE_BAND_IPOS = 3;
@@ -4203,6 +4203,7 @@ export function selectRelevantIpos(
   stats: SelectionStats;
   droppedNonIpo: DroppedNonIpoNotice[];
   listedCapDroppedIds: string[];
+  activeDroppedByCap: Array<{ id: string; companyName: string }>;
 } {
   const effectiveActiveCap = parseMaxIposActive(maxIposActive);
   const effectiveListedCap = parseMaxIposListed(maxIposListed);
@@ -4416,15 +4417,25 @@ export function selectRelevantIpos(
   const listedBeforeCap = recentlyListedBucket.length;
   const beforeCap = activeBeforeCap + listedBeforeCap;
 
-  // Group 1: Active IPOs (LIVE -> awaiting listing -> upcoming dated -> max 3 undated price-band)
-  const prioritizedActive: IpoBundleItem[] = [
+  // Group 1: Active IPOs — LIVE and CLOSED-not-listed are NEVER dropped by active cap;
+  // only upcoming dated and undated price-band IPOs share the remaining slots up to effectiveActiveCap.
+  const protectedActive: IpoBundleItem[] = [
     ...liveBucket.map((e) => e.item),
-    ...awaitingBucket.map((e) => e.item),
+    ...awaitingBucket.map((e) => e.item)
+  ];
+  const droppableActive: IpoBundleItem[] = [
     ...upcomingDatedBucket.map((e) => e.item),
     ...keptUndated.map((e) => e.item)
   ];
-  const selectedActive = prioritizedActive.slice(0, effectiveActiveCap);
-  const droppedActiveOverCap = Math.max(0, prioritizedActive.length - selectedActive.length);
+  const remainingActiveSlots = Math.max(0, effectiveActiveCap - protectedActive.length);
+  const keptDroppableActive = droppableActive.slice(0, remainingActiveSlots);
+  const droppedActiveItems = droppableActive.slice(remainingActiveSlots);
+  const selectedActive: IpoBundleItem[] = [...protectedActive, ...keptDroppableActive];
+  const droppedActiveOverCap = droppedActiveItems.length;
+  const activeDroppedByCap = droppedActiveItems.map((item) => ({
+    id: item.id,
+    companyName: item.companyName
+  }));
 
   // Group 2: Recently listed IPOs (within last 14 days, most recent listingDate first, lite form)
   const prioritizedListed: IpoBundleItem[] = recentlyListedBucket.map((e) => e.item);
@@ -4455,7 +4466,7 @@ export function selectRelevantIpos(
       listedCount: selectedListed.length
     }
   );
-  return { ipos: selected, stats, droppedNonIpo, listedCapDroppedIds };
+  return { ipos: selected, stats, droppedNonIpo, listedCapDroppedIds, activeDroppedByCap };
 }
 
 /**
@@ -4493,6 +4504,7 @@ export function patchCatalogWithIncrementalUpdates(
   listingPriceNameMismatch: ListingPriceNameMismatchNotice[];
   listingPriceSuspectIds: string[];
   listedCapDroppedIds: string[];
+  activeDroppedByCap: Array<{ id: string; companyName: string }>;
   carriedByListingWindow: string[];
   allotmentCarriedOver: string[];
   listedFromIpowatch: string[];
@@ -4681,6 +4693,7 @@ export function patchCatalogWithIncrementalUpdates(
     listingPriceNameMismatch: [],
     listingPriceSuspectIds: [],
     listedCapDroppedIds: [],
+    activeDroppedByCap: [],
     carriedByListingWindow: [],
     allotmentCarriedOver: [],
     listedFromIpowatch: [],
@@ -4939,6 +4952,7 @@ export function mergeIpoCatalogWithStats(
   listingPriceNameMismatch: ListingPriceNameMismatchNotice[];
   listingPriceSuspectIds: string[];
   listedCapDroppedIds: string[];
+  activeDroppedByCap: Array<{ id: string; companyName: string }>;
   carriedByListingWindow: string[];
   allotmentCarriedOver: string[];
   listedFromIpowatch: string[];
@@ -6273,6 +6287,7 @@ export function mergeIpoCatalogWithStats(
     listingPriceNameMismatch,
     listingPriceSuspectIds,
     listedCapDroppedIds: selection.listedCapDroppedIds,
+    activeDroppedByCap: selection.activeDroppedByCap,
     carriedByListingWindow,
     allotmentCarriedOver,
     listedFromIpowatch,
@@ -6538,23 +6553,8 @@ export function applyNseIpoDetailsToBundle(
     let changed = false;
     const next: IpoBundleItem = { ...item };
 
-    const logOfferFact = (field: string, oldValue: unknown, newValue: unknown): void => {
-      log?.(
-        JSON.stringify({
-          event: "offerFactsFromNse",
-          id: item.id,
-          companyName: item.companyName,
-          symbol: detail.symbol,
-          field,
-          oldValue: oldValue ?? null,
-          newValue: newValue ?? null
-        })
-      );
-    };
-
     if (typeof detail.faceValue === "number" && Number.isFinite(detail.faceValue) && detail.faceValue > 0) {
       if (next.faceValue !== detail.faceValue) {
-        logOfferFact("faceValue", next.faceValue, detail.faceValue);
         next.faceValue = detail.faceValue;
         changed = true;
       }
@@ -6580,7 +6580,6 @@ export function applyNseIpoDetailsToBundle(
           })
         );
         if (next.freshIssueCr !== null || next.ofsCr !== null) {
-          logOfferFact("issueSizeSplit", { freshIssueCr: next.freshIssueCr ?? null, ofsCr: next.ofsCr ?? null }, { freshIssueCr: null, ofsCr: null });
           next.freshIssueCr = null;
           next.ofsCr = null;
           changed = true;
@@ -6589,11 +6588,6 @@ export function applyNseIpoDetailsToBundle(
         const nextFresh = detail.freshIssueCr;
         const nextOfs = detail.ofsCr;
         if (next.freshIssueCr !== nextFresh || next.ofsCr !== nextOfs) {
-          logOfferFact(
-            "issueSizeSplit",
-            { freshIssueCr: next.freshIssueCr ?? null, ofsCr: next.ofsCr ?? null },
-            { freshIssueCr: nextFresh, ofsCr: nextOfs }
-          );
           next.freshIssueCr = nextFresh;
           next.ofsCr = nextOfs;
           changed = true;
@@ -6605,7 +6599,6 @@ export function applyNseIpoDetailsToBundle(
       const prevJson = JSON.stringify(next.brlms ?? []);
       const nextJson = JSON.stringify(detail.brlms);
       if (prevJson !== nextJson) {
-        logOfferFact("brlms", next.brlms ?? [], detail.brlms);
         next.brlms = [...detail.brlms];
         changed = true;
       }
@@ -6614,7 +6607,6 @@ export function applyNseIpoDetailsToBundle(
     if (detail.bidCloseTimeIst?.trim()) {
       const val = detail.bidCloseTimeIst.trim();
       if (next.bidCloseTimeIst !== val) {
-        logOfferFact("bidCloseTimeIst", next.bidCloseTimeIst, val);
         next.bidCloseTimeIst = val;
         changed = true;
       }
@@ -6623,11 +6615,25 @@ export function applyNseIpoDetailsToBundle(
     if (detail.upiCutoffTimeIst?.trim()) {
       const val = detail.upiCutoffTimeIst.trim();
       if (next.upiCutoffTimeIst !== val) {
-        logOfferFact("upiCutoffTimeIst", next.upiCutoffTimeIst, val);
         next.upiCutoffTimeIst = val;
         changed = true;
       }
     }
+
+    // ONE offerFactsFromNse event per matched IPO (no cap)
+    log?.(
+      JSON.stringify({
+        event: "offerFactsFromNse",
+        id: item.id,
+        symbol: detail.symbol,
+        faceValue: next.faceValue ?? null,
+        freshIssueCr: next.freshIssueCr ?? null,
+        ofsCr: next.ofsCr ?? null,
+        brlmsCount: Array.isArray(next.brlms) ? next.brlms.length : 0,
+        bidCloseTimeIst: next.bidCloseTimeIst ?? null,
+        upiCutoffTimeIst: next.upiCutoffTimeIst ?? null
+      })
+    );
 
     // Registrar verification ONLY — never overwrite override or stored confirmed registrar!
     if (detail.detectedRegistrarName) {

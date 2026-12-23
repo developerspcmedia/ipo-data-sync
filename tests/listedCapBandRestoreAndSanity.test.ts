@@ -83,10 +83,10 @@ function parseJsonLogs(logs: string[]): Array<Record<string, unknown>> {
     .filter((obj): obj is Record<string, unknown> => obj !== null);
 }
 
-describe("1. Raised listed cap (MAX_IPOS_LISTED=16, MAX_IPOS_ACTIVE=20) and listedCapApplied", () => {
-  it("14 listed IPOs within 14 days produce 14 listed items (and keeps MAX_IPOS_ACTIVE=20)", async () => {
+describe("1. Raised listed cap (MAX_IPOS_LISTED=16, MAX_IPOS_ACTIVE=30) and listedCapApplied", () => {
+  it("14 listed IPOs within 14 days produce 14 listed items (and keeps MAX_IPOS_ACTIVE=30)", async () => {
     expect(DEFAULT_MAX_IPOS_LISTED).toBe(16);
-    expect(DEFAULT_MAX_IPOS_ACTIVE).toBe(20);
+    expect(DEFAULT_MAX_IPOS_ACTIVE).toBe(30);
 
     const names = [
       "Encube Ethicals",
@@ -122,7 +122,7 @@ describe("1. Raised listed cap (MAX_IPOS_LISTED=16, MAX_IPOS_ACTIVE=20) and list
 
     const selection = selectRelevantIpos(fourteenListed, DEC_14_2026_NOON_IST);
     expect(selection.stats.maxIposListed).toBe(16);
-    expect(selection.stats.maxIposActive).toBe(20);
+    expect(selection.stats.maxIposActive).toBe(30);
     expect(selection.stats.listedCount).toBe(14);
     expect(selection.ipos).toHaveLength(14);
     expect(selection.listedCapDroppedIds).toEqual([]);

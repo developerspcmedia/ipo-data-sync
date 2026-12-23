@@ -738,13 +738,17 @@ export async function fetchNseIpoDetailsForActiveIpos(
         lastAttempt = { series, status: res.status, body: res.body, error: res.error };
 
         if (res.ok && res.body) {
-          const parsed = parseNseIpoDetailJson(res.body, {
-            symbol: target.symbol,
-            series,
-            companyName: target.companyName,
-            boardType: target.boardType,
-            smeExchange: target.smeExchange
-          });
+          const parsed = parseNseIpoDetailJson(
+            res.body,
+            {
+              symbol: target.symbol,
+              series,
+              companyName: target.companyName,
+              boardType: target.boardType,
+              smeExchange: target.smeExchange
+            },
+            log
+          );
           if (parsed) {
             if (isSme) {
               setRememberedNseSmeSeries(series);

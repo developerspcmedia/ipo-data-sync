@@ -1586,6 +1586,17 @@ export async function runSyncPipeline(
     })
   );
 
+  // Log activeDroppedByCap for each non-LIVE/non-CLOSED active IPO dropped by the active cap
+  for (const dropped of mergeResult.activeDroppedByCap) {
+    log(
+      JSON.stringify({
+        event: "activeDroppedByCap",
+        id: dropped.id,
+        companyName: dropped.companyName
+      })
+    );
+  }
+
   // ONE listedLiteApplied event per run: count of listed IPOs written in minimal lite record form
   const listedLiteCount = finalizedIpos.filter((item) => isListedLiteItemShape(item)).length;
   log(
@@ -1717,6 +1728,11 @@ export async function runSyncPipeline(
               subUpdatedAtMs: item.subUpdatedAtMs,
               subscriptionSource: item.subscriptionSource ?? null,
               subscriptionScope: item.subscriptionScope ?? null,
+              faceValue: item.faceValue ?? null,
+              freshIssueCr: item.freshIssueCr ?? null,
+              ofsCr: item.ofsCr ?? null,
+              brlms: item.brlms ?? [],
+              bidCloseTimeIst: item.bidCloseTimeIst ?? null,
               sources: item.sources
             }
       )

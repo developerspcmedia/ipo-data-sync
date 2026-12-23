@@ -490,9 +490,9 @@ describe("Listed group classification by listingDate (IST) and listedByDate logg
     const combined = selectRelevantIpos([...twentyActive, shree], DEC_03_2026_0900_IST);
     expect(combined.stats.maxIposActive).toBe(DEFAULT_MAX_IPOS_ACTIVE);
     expect(combined.stats.maxIposListed).toBe(DEFAULT_MAX_IPOS_LISTED);
-    expect(combined.stats.activeCount).toBe(20);
+    expect(combined.stats.activeCount).toBe(DEFAULT_MAX_IPOS_ACTIVE);
     expect(combined.stats.listedCount).toBe(1);
-    expect(combined.ipos).toHaveLength(21);
+    expect(combined.ipos).toHaveLength(DEFAULT_MAX_IPOS_ACTIVE + 1);
     expect(combined.ipos.some((i) => i.id === shree.id)).toBe(true);
     expect(combined.stats.droppedByReason.overActiveCap).toBe(0);
     expect(combined.stats.droppedByReason.overListedCap).toBe(0);

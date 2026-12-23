@@ -661,11 +661,11 @@ describe("MAX_IPOS cap & priority ordering", () => {
     ];
 
     // Total eligible = 17 active (4 LIVE + 5 awaiting + 8 upcoming) + 7 recently listed = 24
-    // With two-group caps (MAX_IPOS_ACTIVE=20, MAX_IPOS_LISTED=16), all 17 active AND all 7 listed are kept.
+    // With two-group caps (MAX_IPOS_ACTIVE=30, MAX_IPOS_LISTED=16), all 17 active AND all 7 listed are kept.
     const { ipos, stats } = selectRelevantIpos(items, NOW_MS);
     expect(ipos).toHaveLength(24);
-    expect(stats.maxIpos).toBe(20);
-    expect(stats.maxIposActive).toBe(20);
+    expect(stats.maxIpos).toBe(30);
+    expect(stats.maxIposActive).toBe(30);
     expect(stats.maxIposListed).toBe(16);
     expect(stats.beforeCap).toBe(24);
     expect(stats.afterCap).toBe(24);
@@ -719,17 +719,18 @@ describe("MAX_IPOS cap & priority ordering", () => {
   it("supports overriding MAX_IPOS via environment variable", () => {
     process.env.MAX_IPOS = "15";
     expect(parseMaxIpos()).toBe(15);
-    expect(parseMaxIpos("invalid")).toBe(20);
-    expect(parseMaxIpos("0")).toBe(20);
+    expect(parseMaxIpos("invalid")).toBe(30);
+    expect(parseMaxIpos("0")).toBe(30);
 
     const items = Array.from({ length: 18 }, (_, idx) =>
       makeExistingItem({
-        id: `live-${idx}-mainboard`,
-        companyName: `Live ${idx} Ltd`,
-        normalizedKey: `live ${idx}`,
-        openDate: istDateOffset(0),
-        closeDate: istDateOffset(1 + (idx % 3)),
-        listingDate: istDateOffset(6)
+        id: `upcoming-${idx}-mainboard`,
+        companyName: `Upcoming ${idx} Ltd`,
+        normalizedKey: `upcoming ${idx}`,
+        status: "UPCOMING",
+        openDate: istDateOffset(1 + (idx % 3)),
+        closeDate: istDateOffset(4 + (idx % 3)),
+        listingDate: istDateOffset(9)
       })
     );
 
@@ -3167,6 +3168,11 @@ describe("Board type trust, real price band, total issue size, and stale-value c
       priceLow: 181,
       priceHigh: 191,
       issueSizeCr: 200.05,
+      faceValue: null,
+      freshIssueCr: null,
+      ofsCr: null,
+      brlms: [],
+      bidCloseTimeIst: null,
       listingPrice: null,
       lotSize: 78,
       totalSubX: 1.49,

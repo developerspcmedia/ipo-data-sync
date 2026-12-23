@@ -770,16 +770,20 @@ function roundTo4(value: number): number {
 
 function parseAmountToCr(segment: string): number | null {
   const withCurrency = segment.match(
-    /(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?|crs?)\b/i
+    /(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?|crs?|millions?|mn)\b/i
   );
   const match =
-    withCurrency ?? segment.match(/([\d,]+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?|crs?)\b/i);
+    withCurrency ??
+    segment.match(/([\d,]+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?|crs?|millions?|mn)\b/i);
   if (!match) return null;
   const rawNum = Number.parseFloat(match[1].replace(/,/g, ""));
   if (!Number.isFinite(rawNum) || rawNum <= 0) return null;
   const unit = match[2].toLowerCase();
   if (unit.startsWith("lakh") || unit.startsWith("lac")) {
     return roundTo4(rawNum / 100);
+  }
+  if (unit.startsWith("million") || unit === "mn") {
+    return roundTo4(rawNum / 10);
   }
   if (unit.startsWith("crore") || unit.startsWith("cr")) {
     return roundTo4(rawNum);
@@ -846,14 +850,22 @@ function parseNseFaceValue(rawValue: string): number | undefined {
   return parsed;
 }
 
-function parseNseBrlms(rawValue: string): string[] {
-  const text = stripHtml(rawValue).replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+function stripSurroundingQuotesAndSpaces(input: string): string {
+  return input.replace(/^[\s"'“”]+|[\s"'“”]+$/g, "").trim();
+}
+
+export function parseNseBrlms(rawValue: string): string[] {
+  const text = stripSurroundingQuotesAndSpaces(
+    stripHtml(rawValue).replace(/\u00a0/g, " ").replace(/\s+/g, " ")
+  );
   if (!text) return [];
   const parts = text.split(/[,;]|\s+and\s+/i);
   const seen = new Set<string>();
   const out: string[] = [];
   for (const part of parts) {
-    const cleaned = part.trim().replace(/\.+$/, "").trim();
+    const cleaned = stripSurroundingQuotesAndSpaces(
+      stripSurroundingQuotesAndSpaces(part).replace(/\.+$/, "")
+    );
     if (!cleaned) continue;
     const lower = cleaned.toLowerCase();
     if (lower === "-" || lower === "na" || lower === "n/a" || lower === "nil" || lower === "none") {
@@ -923,7 +935,8 @@ export function parseNseIpoDetailJson(
     companyName: string;
     boardType?: BoardType;
     smeExchange?: SmeExchange;
-  }
+  },
+  log?: (line: string) => void
 ): NseIpoDetailRecord | null {
   if (!jsonText || !jsonText.trim()) return null;
   let parsed: unknown;
@@ -981,6 +994,16 @@ export function parseNseIpoDetailJson(
       freshIssueCr = split.freshIssueCr;
       ofsCr = split.ofsCr;
       issueSizeParsed = split.parsed;
+      if (!split.parsed) {
+        log?.(
+          JSON.stringify({
+            event: "nse_issue_size_unparsed",
+            symbol,
+            series,
+            raw: rawValue.slice(0, 300)
+          })
+        );
+      }
       continue;
     }
 

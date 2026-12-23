@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PoliteHttpClient } from "../src/http.js";
-import { applyNseIpoDetailsToBundle, applyRegistrarOverridesWithStats } from "../src/merge.js";
-import { parseNseIpoDetailJson, parseNseIssueSizeSplit } from "../src/parsers/nse.js";
+import {
+  applyNseIpoDetailsToBundle,
+  applyRegistrarOverridesWithStats,
+  DEFAULT_MAX_IPOS_ACTIVE,
+  DEFAULT_MAX_IPOS_LISTED,
+  selectRelevantIpos
+} from "../src/merge.js";
+import { parseNseBrlms, parseNseIpoDetailJson, parseNseIssueSizeSplit } from "../src/parsers/nse.js";
 import { parseRegistrarOverrides } from "../src/registrars.js";
 import {
   buildNseIpoDetailReferer,
@@ -265,8 +271,19 @@ describe("applyNseIpoDetailsToBundle", () => {
     expect(res.appliedIds).toEqual(["harit-industries-sme"]);
 
     const events = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
-    expect(events.some((e) => e.event === "offerFactsFromNse" && e.field === "faceValue" && e.oldValue === 5 && e.newValue === 10)).toBe(true);
-    expect(events.some((e) => e.event === "offerFactsFromNse" && e.field === "issueSizeSplit")).toBe(true);
+    const offerEvents = events.filter((e) => e.event === "offerFactsFromNse");
+    expect(offerEvents).toHaveLength(1);
+    expect(offerEvents[0]).toEqual({
+      event: "offerFactsFromNse",
+      id: "harit-industries-sme",
+      symbol: "HARITIND",
+      faceValue: 10,
+      freshIssueCr: 69.9984,
+      ofsCr: null,
+      brlmsCount: 1,
+      bidCloseTimeIst: "16:00",
+      upiCutoffTimeIst: "17:00"
+    });
   });
 
   it("enforces ±1% issueSizeCr sanity check and sets both freshIssueCr and ofsCr to null on mismatch", () => {
@@ -498,5 +515,160 @@ describe("fetchNseIpoDetailsForActiveIpos & catalog-only wiring", () => {
     );
 
     expect(calledUrls.some((u) => u.includes("/api/ipo-detail"))).toBe(false);
+  });
+});
+
+describe("BRLM quotes, million/mn issue size, unparsed log, and active cap 30", () => {
+  it("strips surrounding quote characters and extra spaces from BRLM list", () => {
+    const raw =
+      '"JM Financial Limited, IIFL Capital Services Limited, Kotak Mahindra Capital Company Limited, UBS Securities India Private Limited"';
+    expect(parseNseBrlms(raw)).toEqual([
+      "JM Financial Limited",
+      "IIFL Capital Services Limited",
+      "Kotak Mahindra Capital Company Limited",
+      "UBS Securities India Private Limited"
+    ]);
+
+    expect(parseNseBrlms("“Alpha Capital”, 'Beta Securities', \"Gamma Ltd.\"")).toEqual([
+      "Alpha Capital",
+      "Beta Securities",
+      "Gamma Ltd"
+    ]);
+  });
+
+  it("parses million/mn units (Million / 10 = Cr) and logs nse_issue_size_unparsed without guessing when markers missing", () => {
+    expect(
+      parseNseIssueSizeSplit(
+        "Fresh Issue aggregating up to Rs. 500 Million and Offer for Sale aggregating up to Rs. 125.5 mn"
+      )
+    ).toEqual({
+      freshIssueCr: 50,
+      ofsCr: 12.55,
+      parsed: true
+    });
+
+    const longUnparsed = `Up to 10,00,000 Equity Shares of face value Rs. 10 each ${"x".repeat(320)}`;
+    const logs: string[] = [];
+    const parsed = parseNseIpoDetailJson(
+      JSON.stringify({
+        issueInfo: {
+          dataList: [{ title: "Issue Size", value: longUnparsed }]
+        }
+      }),
+      {
+        symbol: "NOGUESS",
+        series: "EQ",
+        companyName: "No Guess Limited"
+      },
+      (line) => logs.push(line)
+    );
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.issueSizeParsed).toBe(false);
+    expect(parsed!.freshIssueCr).toBeNull();
+    expect(parsed!.ofsCr).toBeNull();
+
+    const events = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(events).toEqual([
+      {
+        event: "nse_issue_size_unparsed",
+        symbol: "NOGUESS",
+        series: "EQ",
+        raw: longUnparsed.slice(0, 300)
+      }
+    ]);
+  });
+
+  it("keeps 30 of 31 active IPOs (DEFAULT_MAX_IPOS_ACTIVE=30, listed=16) and never drops LIVE or CLOSED-not-listed", () => {
+    expect(DEFAULT_MAX_IPOS_ACTIVE).toBe(30);
+    expect(DEFAULT_MAX_IPOS_LISTED).toBe(16);
+
+    // 10 LIVE + 5 CLOSED-not-listed + 16 UPCOMING = 31 active
+    const liveItems = Array.from({ length: 10 }, (_, idx) =>
+      makeActiveItem({
+        id: `live-${idx + 1}-mainboard`,
+        companyName: `Live Corp ${idx + 1}`,
+        boardType: "MAINBOARD",
+        status: "LIVE",
+        openDate: "21 Dec 2026",
+        closeDate: "23 Dec 2026",
+        allotmentDate: "24 Dec 2026",
+        listingDate: "28 Dec 2026"
+      })
+    );
+    const closedItems = Array.from({ length: 5 }, (_, idx) =>
+      makeActiveItem({
+        id: `closed-${idx + 1}-mainboard`,
+        companyName: `Closed Corp ${idx + 1}`,
+        boardType: "MAINBOARD",
+        status: "CLOSED",
+        openDate: "16 Dec 2026",
+        closeDate: "18 Dec 2026",
+        allotmentDate: "21 Dec 2026",
+        listingDate: "23 Dec 2026"
+      })
+    );
+    const upcomingItems = Array.from({ length: 16 }, (_, idx) => {
+      const openDay = 24 + Math.min(idx, 10);
+      const isJan = openDay > 31;
+      const openDate = isJan ? `0${openDay - 31} Jan 2027` : `${openDay} Dec 2026`;
+      const closeDate = isJan ? `0${openDay - 29} Jan 2027` : `${Math.min(31, openDay + 2)} Dec 2026`;
+      return makeActiveItem({
+        id: `upcoming-${String(idx + 1).padStart(2, "0")}-mainboard`,
+        companyName: `Upcoming Corp ${idx + 1}`,
+        boardType: "MAINBOARD",
+        status: "UPCOMING",
+        openDate,
+        closeDate,
+        allotmentDate: "",
+        listingDate: ""
+      });
+    });
+
+    const result = selectRelevantIpos([...liveItems, ...closedItems, ...upcomingItems], NOW_MS);
+    expect(result.stats.maxIposActive).toBe(30);
+    expect(result.stats.activeCount).toBe(30);
+    expect(result.stats.droppedByReason.overActiveCap).toBe(1);
+    expect(result.activeDroppedByCap).toHaveLength(1);
+    expect(result.activeDroppedByCap[0].id).toMatch(/^upcoming-/);
+
+    for (const live of liveItems) {
+      expect(result.ipos.some((i) => i.id === live.id)).toBe(true);
+    }
+    for (const closed of closedItems) {
+      expect(result.ipos.some((i) => i.id === closed.id)).toBe(true);
+    }
+
+    // Even when LIVE count alone exceeds 30, zero LIVE IPOs are dropped; only UPCOMING is dropped.
+    const thirtyOneLive = Array.from({ length: 31 }, (_, idx) =>
+      makeActiveItem({
+        id: `overflow-live-${idx + 1}-mainboard`,
+        companyName: `Overflow Live ${idx + 1}`,
+        boardType: "MAINBOARD",
+        status: "LIVE",
+        openDate: "21 Dec 2026",
+        closeDate: "23 Dec 2026",
+        allotmentDate: "24 Dec 2026",
+        listingDate: "28 Dec 2026"
+      })
+    );
+    const extraUpcoming = makeActiveItem({
+      id: "extra-upcoming-mainboard",
+      companyName: "Extra Upcoming Corp",
+      boardType: "MAINBOARD",
+      status: "UPCOMING",
+      openDate: "29 Dec 2026",
+      closeDate: "31 Dec 2026",
+      allotmentDate: "",
+      listingDate: ""
+    });
+    const overflowRes = selectRelevantIpos([...thirtyOneLive, extraUpcoming], NOW_MS);
+    expect(overflowRes.stats.activeCount).toBe(31);
+    expect(overflowRes.activeDroppedByCap).toEqual([
+      { id: "extra-upcoming-mainboard", companyName: "Extra Upcoming Corp" }
+    ]);
+    for (const live of thirtyOneLive) {
+      expect(overflowRes.ipos.some((i) => i.id === live.id)).toBe(true);
+    }
   });
 });

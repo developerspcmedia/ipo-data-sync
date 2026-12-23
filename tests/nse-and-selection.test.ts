@@ -615,9 +615,10 @@ describe("Two-group selection caps (MAX_IPOS_ACTIVE & MAX_IPOS_LISTED) and listi
         id: `act-${idx}-mainboard`,
         companyName: `Active ${idx} Corp`,
         normalizedKey: `active ${idx}`,
-        openDate: "03 Dec 2026",
-        closeDate: formatIstDate(DEC_04_2026_NOON_IST + (idx + 1) * DAY_MS),
-        listingDate: formatIstDate(DEC_04_2026_NOON_IST + (idx + 5) * DAY_MS)
+        status: "UPCOMING",
+        openDate: formatIstDate(DEC_04_2026_NOON_IST + (idx + 1) * DAY_MS),
+        closeDate: formatIstDate(DEC_04_2026_NOON_IST + (idx + 3) * DAY_MS),
+        listingDate: formatIstDate(DEC_04_2026_NOON_IST + (idx + 7) * DAY_MS)
       })
     );
     const listed = Array.from({ length: 4 }, (_, idx) => {
